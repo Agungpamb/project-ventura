@@ -3,7 +3,7 @@ import {
   FileSpreadsheet, Printer, Download, Filter, Search, 
   FileText, Edit3, Layers, User, MapPin, CheckCircle2, 
   Clock, AlertCircle, Building2, Trees, RefreshCw, X, ChevronRight, Eye,
-  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FileDown
+  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FileDown, Archive
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig } from '../types';
 import XLSX from 'xlsx-js-style';
@@ -13,6 +13,7 @@ import QuickParcelPickerModal from './QuickParcelPickerModal';
 import DeleteParcelModal from './DeleteParcelModal';
 import DriveFolderSyncModal from './DriveFolderSyncModal';
 import InventoryFormExportModal from './InventoryFormExportModal';
+import BatchInventoryExportModal from './BatchInventoryExportModal';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
 
@@ -78,9 +79,10 @@ export default function DaftarNominatifPanel({
   const [splitTarget, setSplitTarget] = useState<LandRecord | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<LandRecord | null>(null);
   const [recordForFormPdf, setRecordForFormPdf] = useState<LandRecord | null>(null);
+  const [isBatchFormModalOpen, setIsBatchFormModalOpen] = useState<boolean>(false);
   const [isDriveSyncModalOpen, setIsDriveSyncModalOpen] = useState<boolean>(false);
 
-  // Toggle selection for a record
+  // Toggle selection for a record (supports unlimited multi-select for Batch Form Invent, while Merge/Split still use 2/1)
   const toggleSelectRecord = (record: LandRecord) => {
     const key = getRecordUniqueKey(record);
     setSelectedRecordCodes(prev => {
@@ -88,11 +90,6 @@ export default function DaftarNominatifPanel({
       if (next.has(key)) {
         next.delete(key);
       } else {
-        // Max 2 items can be selected at a time
-        if (next.size >= 2) {
-          const first = Array.from(next)[0];
-          next.delete(first);
-        }
         next.add(key);
       }
       return next;
@@ -230,6 +227,38 @@ export default function DaftarNominatifPanel({
       return numA - numB;
     });
   }, [records, selectedDesa, selectedSpan, searchQuery]);
+
+  // Selected LandRecord list ordered cleanly for Batch Form Invent export
+  const selectedRecordsList = useMemo(() => {
+    if (selectedRecordCodes.size === 0) return [];
+    return records
+      .filter(r => selectedRecordCodes.has(getRecordUniqueKey(r)))
+      .sort((a, b) => {
+        if (a.DESA !== b.DESA) return (a.DESA || '').localeCompare(b.DESA || '');
+        if (a.SPAN !== b.SPAN) return (a.SPAN || '').localeCompare(b.SPAN || '');
+        const numA = parseInt(a.NOBID || '0') || 0;
+        const numB = parseInt(b.NOBID || '0') || 0;
+        return numA - numB;
+      });
+  }, [records, selectedRecordCodes]);
+
+  const allFilteredSelected = useMemo(() => {
+    if (filteredRecords.length === 0) return false;
+    return filteredRecords.every(r => selectedRecordCodes.has(getRecordUniqueKey(r)));
+  }, [filteredRecords, selectedRecordCodes]);
+
+  const toggleSelectAllFiltered = () => {
+    if (filteredRecords.length === 0) return;
+    setSelectedRecordCodes(prev => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        filteredRecords.forEach(r => next.delete(getRecordUniqueKey(r)));
+      } else {
+        filteredRecords.forEach(r => next.add(getRecordUniqueKey(r)));
+      }
+      return next;
+    });
+  };
 
   // Aggregate Info for Location Header
   const activeKecamatan = useMemo(() => {
@@ -1083,6 +1112,30 @@ export default function DaftarNominatifPanel({
               Download Excel (.xlsx)
             </button>
             <button
+              type="button"
+              onClick={() => {
+                if (selectedRecordCodes.size === 0) {
+                  alert('Centang minimal 1 bidang pada kolom PILIH di tabel terlebih dahulu untuk melakukan Download ZIP atau Push Batch Form Invent.');
+                  return;
+                }
+                setIsBatchFormModalOpen(true);
+              }}
+              className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all shadow-md border flex items-center gap-2 cursor-pointer ${
+                selectedRecordCodes.size > 0
+                  ? 'bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white border-sky-400/40 shadow-sky-600/25'
+                  : 'bg-slate-800 hover:bg-slate-700 text-sky-300 border-sky-500/30'
+              }`}
+              title="Download batch Form Invent (.zip) atau Push batch ke folder Google Drive masing-masing bidang yang dicentang"
+            >
+              <Archive className="w-4 h-4" />
+              <span>Batch Form Invent</span>
+              {selectedRecordCodes.size > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-white text-sky-900 text-[10px] font-black leading-none">
+                  {selectedRecordCodes.size}
+                </span>
+              )}
+            </button>
+            <button
               onClick={handleExportCSV}
               className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-xl transition-all shadow-md border border-white/10 flex items-center gap-1.5 cursor-pointer"
               title="Download format CSV"
@@ -1404,8 +1457,20 @@ export default function DaftarNominatifPanel({
             <thead className="sticky top-0 z-20 bg-slate-900 border-b border-white/10 shadow-lg">
               {/* HEADER ROW 1 */}
               <tr className="bg-slate-900 border-b border-white/10 text-[10px] font-black uppercase text-slate-300 text-center font-mono tracking-wider">
-                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 w-10 text-center no-print">
-                  <span className="text-[9px] block">PILIH</span>
+                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 w-12 text-center no-print">
+                  <button
+                    type="button"
+                    onClick={toggleSelectAllFiltered}
+                    className="inline-flex flex-col items-center justify-center gap-0.5 text-slate-300 hover:text-emerald-300 transition cursor-pointer"
+                    title={allFilteredSelected ? 'Batalkan centang semua bidang di daftar ini' : `Centang semua ${filteredRecords.length} bidang di daftar ini`}
+                  >
+                    {allFilteredSelected ? (
+                      <CheckSquare className="w-4 h-4 text-emerald-400" />
+                    ) : (
+                      <Square className="w-4 h-4" />
+                    )}
+                    <span className="text-[8px] leading-none">PILIH</span>
+                  </button>
                 </th>
                 <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 w-10">NO</th>
                 <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 min-w-[100px]">SPAN</th>
@@ -1972,31 +2037,45 @@ export default function DaftarNominatifPanel({
         </div>
       )}
 
-      {/* FLOATING ACTION BANNER UNTUK PECAH & GABUNG BIDANG */}
+      {/* FLOATING ACTION BANNER UNTUK BATCH FORM INVENT, PECAH & GABUNG BIDANG */}
       {selectedRecordCodes.size > 0 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-emerald-500/30 shadow-2xl backdrop-blur-xl px-5 py-3 rounded-2xl flex items-center gap-4 text-xs animate-fadeIn max-w-xl w-11/12 sm:w-auto">
-          <div className="flex items-center gap-2 text-white">
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-sky-500/40 shadow-2xl backdrop-blur-xl px-5 py-3 rounded-2xl flex flex-wrap sm:flex-nowrap items-center gap-3 sm:gap-4 text-xs animate-fadeIn max-w-3xl w-11/12 sm:w-auto no-print">
+          <div className="flex items-center gap-2 text-white min-w-0">
             <span className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold text-xs border border-emerald-500/30 shrink-0">
               {selectedRecordCodes.size}
             </span>
-            <div>
-              <div className="font-bold flex items-center gap-1.5">
-                <span>{selectedRecordCodes.size === 1 ? '1 Bidang Dipilih' : '2 Bidang Dipilih'}</span>
-                <span className="text-slate-400 font-mono text-[11px]">
-                  ({Array.from(selectedRecordCodes).map(k => records.find(r => getRecordUniqueKey(r) === k)?.NOBID).filter(Boolean).map(n => `No. ${n}`).join(' & ')})
+            <div className="min-w-0">
+              <div className="font-bold flex items-center gap-1.5 flex-wrap">
+                <span>{selectedRecordCodes.size} Bidang Dipilih</span>
+                <span className="text-slate-400 font-mono text-[11px] truncate max-w-[200px]">
+                  ({(() => {
+                    const nobids = selectedRecordsList.map(r => r.NOBID).filter(Boolean);
+                    const preview = nobids.slice(0, 4).map(n => `No. ${n}`).join(', ');
+                    return nobids.length > 4 ? `${preview} +${nobids.length - 4} lainnya` : preview;
+                  })()})
                 </span>
               </div>
               <p className="text-[10px] text-slate-400">
-                {selectedRecordCodes.size === 1 
-                  ? 'Pilih 1 bidang lagi untuk digabung, atau pecah bidang ini.' 
-                  : 'Siap untuk digabungkan menjadi 1 nomor induk.'}
+                {selectedRecordCodes.size === 1
+                  ? 'Bisa langsung Batch Form Invent, pecah bidang, atau centang bidang lainnya.'
+                  : selectedRecordCodes.size === 2
+                  ? 'Siap untuk Batch Form Invent (.zip / Drive) atau digabung jadi 1 nomor induk.'
+                  : 'Siap untuk Download Batch Form Invent (.zip) atau Push ke folder Drive masing-masing.'}
               </p>
             </div>
           </div>
 
           <div className="h-6 w-px bg-white/10 shrink-0 hidden sm:block" />
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsBatchFormModalOpen(true)}
+              className="px-3.5 py-1.5 bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-sky-600/25 cursor-pointer"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>Batch Form Invent ({selectedRecordCodes.size})</span>
+            </button>
             {selectedRecordCodes.size === 1 && (
               <button
                 type="button"
@@ -2161,6 +2240,35 @@ export default function DaftarNominatifPanel({
       <InventoryFormExportModal
         record={recordForFormPdf}
         onClose={() => setRecordForFormPdf(null)}
+        activeProjectId={activeProjectId}
+        activeProjectName={activeProjectName}
+        inventoryPdfConfig={inventoryPdfConfig}
+        loadedGeoJSONs={loadedGeoJSONs}
+        uploadsFolderId={
+          uploadsFolderId ||
+          projects?.find(p => p.id === activeProjectId)?.uploadsFolderId ||
+          projects?.find(p => p.id === activeProjectId)?.folderId ||
+          ''
+        }
+        accessToken={accessToken || null}
+        role={role}
+        onRequestGoogleAuth={onRequestGoogleAuth}
+        onUpdateRecord={onUpdateRecord}
+      />
+
+      {/* MODAL BATCH EKSPOR FORM INVENTARISASI (.ZIP / PUSH DRIVE PER FOLDER BIDANG) */}
+      <BatchInventoryExportModal
+        isOpen={isBatchFormModalOpen}
+        records={selectedRecordsList}
+        onClose={() => setIsBatchFormModalOpen(false)}
+        onRemoveRecord={(keyToRemove) => {
+          setSelectedRecordCodes(prev => {
+            const next = new Set(prev);
+            next.delete(keyToRemove);
+            if (next.size === 0) setIsBatchFormModalOpen(false);
+            return next;
+          });
+        }}
         activeProjectId={activeProjectId}
         activeProjectName={activeProjectName}
         inventoryPdfConfig={inventoryPdfConfig}
