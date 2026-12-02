@@ -3,7 +3,7 @@ import {
   FileSpreadsheet, Printer, Download, Filter, Search, 
   FileText, Edit3, Layers, User, MapPin, CheckCircle2, 
   Clock, AlertCircle, Building2, Trees, RefreshCw, X, ChevronRight, Eye,
-  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FileDown, Archive
+  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FileDown, Archive, Pin
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig } from '../types';
 import XLSX from 'xlsx-js-style';
@@ -54,6 +54,50 @@ export default function DaftarNominatifPanel({
 }: DaftarNominatifPanelProps) {
   // Table Container Height Mode for "Scroll dalam scroll" (Compact, Normal, Full)
   const [tableHeightMode, setTableHeightMode] = useState<'compact' | 'standard' | 'tall'>('standard');
+
+  // Freeze Columns Mode (Kolom 1 [PILIH] s/d Kolom IDENTITAS PEMILIK tetap diam saat scroll horizontal)
+  const [freezeColumns, setFreezeColumns] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('nominatif_freeze_columns_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
+  const toggleFreezeColumns = () => {
+    setFreezeColumns(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem('nominatif_freeze_columns_v1', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Exact pixel geometry for frozen columns (PILIH -> NO -> SPAN -> NO BIDANG -> PIHAK -> IDENTITAS PEMILIK)
+  const FREEZE_COLS = {
+    pilih: { width: 48, left: 0 },
+    no: { width: 44, left: 48 },
+    span: { width: 104, left: 92 },
+    nobid: { width: 76, left: 196 },
+    pihak: { width: 136, left: 272 },
+    identitas: { width: 230, left: 408 }
+  } as const;
+
+  const getFreezeStyle = (col: { width: number; left: number }): React.CSSProperties | undefined => {
+    if (!freezeColumns) return undefined;
+    return {
+      position: 'sticky',
+      left: `${col.left}px`,
+      width: `${col.width}px`,
+      minWidth: `${col.width}px`,
+      maxWidth: `${col.width}px`,
+      boxSizing: 'border-box'
+    };
+  };
 
   // Filters - Default desa is empty, user must pick a desa first to prevent browser lag!
   const [selectedDesa, setSelectedDesa] = useState<string>('');
@@ -1397,53 +1441,81 @@ export default function DaftarNominatifPanel({
           </div>
         ) : (
           <div className="flex flex-col">
-            {/* Scroll within Scroll Control Bar */}
-            <div className="px-4 py-2 bg-slate-900/90 border-b border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+            {/* Scroll within Scroll Control Bar & Freeze Columns Toggle */}
+            <div className="px-4 py-2 bg-slate-900/90 border-b border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs no-print">
               <div className="flex items-center gap-2 text-slate-400">
-                <span className="text-[11px] font-bold text-slate-300">Tampilan Scroll:</span>
+                <span className="text-[11px] font-bold text-slate-300">Tampilan Tabel:</span>
                 <span className="text-[10px] text-slate-400 font-mono">
-                  Scroll mandiri vertikal &amp; horizontal di dalam tabel (halaman tidak memanjang)
+                  {freezeColumns
+                    ? 'Kolom 1 s/d Identitas Pemilik dibekukan saat geser ke kanan'
+                    : 'Scroll bebas vertikal & horizontal di dalam tabel'}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 bg-slate-950/80 p-1 rounded-xl border border-white/10">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setTableHeightMode('compact')}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
-                    tableHeightMode === 'compact'
-                      ? 'bg-emerald-500 text-white shadow-sm'
-                      : 'text-slate-400 hover:text-white'
+                  onClick={toggleFreezeColumns}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                    freezeColumns
+                      ? 'bg-sky-600/25 text-sky-200 border-sky-400/50 hover:bg-sky-600/35 shadow-sm shadow-sky-500/20'
+                      : 'bg-slate-950/80 text-slate-400 border-white/10 hover:text-white'
                   }`}
-                  title="Tinggi Ringkas (400px)"
+                  title="Bekukan kolom PILIH, NO, SPAN, NO BIDANG, PIHAK BERHAK, hingga IDENTITAS PEMILIK saat scroll ke kanan"
                 >
-                  Ringkas (400px)
+                  <Pin className={`w-3.5 h-3.5 ${freezeColumns ? 'text-sky-300' : 'text-slate-500'}`} />
+                  <span>Freeze Kolom (1–Identitas): {freezeColumns ? 'ON' : 'OFF'}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setTableHeightMode('standard')}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
-                    tableHeightMode === 'standard'
-                      ? 'bg-emerald-500 text-white shadow-sm'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                  title="Tinggi Standar (580px)"
-                >
-                  Standar (580px)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTableHeightMode('tall')}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
-                    tableHeightMode === 'tall'
-                      ? 'bg-emerald-500 text-white shadow-sm'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                  title="Layar Penuh"
-                >
-                  Layar Penuh
-                </button>
+
+                <div className="flex items-center gap-1.5 bg-slate-950/80 p-1 rounded-xl border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setTableHeightMode('compact')}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                      tableHeightMode === 'compact'
+                        ? 'bg-emerald-500 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Tinggi Ringkas (400px)"
+                  >
+                    Ringkas (400px)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTableHeightMode('standard')}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                      tableHeightMode === 'standard'
+                        ? 'bg-emerald-500 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Tinggi Standar (580px)"
+                  >
+                    Standar (580px)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTableHeightMode('tall')}
+                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                      tableHeightMode === 'tall'
+                        ? 'bg-emerald-500 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                    title="Layar Penuh"
+                  >
+                    Layar Penuh
+                  </button>
+                </div>
               </div>
             </div>
+
+            <style>{`
+              @media print {
+                .nominatif-freeze-cell {
+                  position: static !important;
+                  left: auto !important;
+                  box-shadow: none !important;
+                }
+              }
+            `}</style>
 
             {/* SCROLLABLE TABLE */}
             <div className={`table-scroll-container overflow-auto border-t-0 border border-white/10 rounded-b-2xl scrollbar-thin scrollbar-thumb-slate-700 bg-slate-950/80 shadow-2xl ${
@@ -1453,11 +1525,17 @@ export default function DaftarNominatifPanel({
                 ? 'max-h-[580px]'
                 : 'max-h-[calc(100vh-220px)]'
             }`}>
-            <table className="w-full text-left text-xs border-collapse min-w-[2200px]">
+            <table className={`w-full text-left text-xs min-w-[2200px] ${freezeColumns ? 'border-separate border-spacing-0' : 'border-collapse'}`}>
             <thead className="sticky top-0 z-20 bg-slate-900 border-b border-white/10 shadow-lg">
               {/* HEADER ROW 1 */}
               <tr className="bg-slate-900 border-b border-white/10 text-[10px] font-black uppercase text-slate-300 text-center font-mono tracking-wider">
-                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 w-12 text-center no-print">
+                <th
+                  rowSpan={2}
+                  style={getFreezeStyle(FREEZE_COLS.pilih)}
+                  className={`py-2.5 px-2 border-r border-b border-white/10 w-12 text-center no-print ${
+                    freezeColumns ? 'nominatif-freeze-cell z-30 bg-slate-900 [html.light_&]:bg-slate-100' : ''
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={toggleSelectAllFiltered}
@@ -1472,11 +1550,53 @@ export default function DaftarNominatifPanel({
                     <span className="text-[8px] leading-none">PILIH</span>
                   </button>
                 </th>
-                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 w-10">NO</th>
-                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 min-w-[100px]">SPAN</th>
-                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 w-14">NO BIDANG</th>
-                <th rowSpan={2} className="py-2.5 px-2 border-r border-white/10 min-w-[120px]">PIHAK YANG BERHAK ATAS TANAH</th>
-                <th rowSpan={2} className="py-2.5 px-3 border-r border-white/10 min-w-[220px]">IDENTITAS PEMILIK</th>
+                <th
+                  rowSpan={2}
+                  style={getFreezeStyle(FREEZE_COLS.no)}
+                  className={`py-2.5 px-2 border-r border-b border-white/10 w-10 ${
+                    freezeColumns ? 'nominatif-freeze-cell z-30 bg-slate-900 [html.light_&]:bg-slate-100' : ''
+                  }`}
+                >
+                  NO
+                </th>
+                <th
+                  rowSpan={2}
+                  style={getFreezeStyle(FREEZE_COLS.span)}
+                  className={`py-2.5 px-2 border-r border-b border-white/10 min-w-[100px] ${
+                    freezeColumns ? 'nominatif-freeze-cell z-30 bg-slate-900 [html.light_&]:bg-slate-100' : ''
+                  }`}
+                >
+                  SPAN
+                </th>
+                <th
+                  rowSpan={2}
+                  style={getFreezeStyle(FREEZE_COLS.nobid)}
+                  className={`py-2.5 px-2 border-r border-b border-white/10 w-14 ${
+                    freezeColumns ? 'nominatif-freeze-cell z-30 bg-slate-900 [html.light_&]:bg-slate-100' : ''
+                  }`}
+                >
+                  NO BIDANG
+                </th>
+                <th
+                  rowSpan={2}
+                  style={getFreezeStyle(FREEZE_COLS.pihak)}
+                  className={`py-2.5 px-2 border-r border-b border-white/10 min-w-[120px] ${
+                    freezeColumns ? 'nominatif-freeze-cell z-30 bg-slate-900 [html.light_&]:bg-slate-100' : ''
+                  }`}
+                >
+                  PIHAK YANG BERHAK ATAS TANAH
+                </th>
+                <th
+                  rowSpan={2}
+                  style={getFreezeStyle(FREEZE_COLS.identitas)}
+                  className={`py-2.5 px-3 border-b border-white/10 min-w-[220px] ${
+                    freezeColumns
+                      ? 'nominatif-freeze-cell z-30 bg-slate-900 [html.light_&]:bg-slate-100 border-r-2 border-r-sky-500/50 [html.light_&]:border-r-slate-400 shadow-[4px_0_10px_-2px_rgba(0,0,0,0.45)]'
+                      : 'border-r border-white/10'
+                  }`}
+                >
+                  IDENTITAS PEMILIK
+                </th>
                 <th rowSpan={2} className="py-2.5 px-3 border-r border-white/10 min-w-[200px]">BUKTI PENGUASAAN / KEPEMILIKAN</th>
                 
                 {/* TANAH GROUP */}
@@ -1569,25 +1689,38 @@ export default function DaftarNominatifPanel({
                         }`}
                       >
                         {/* MAIN PARCEL COLUMNS (RowSpan for first sub-row) */}
-                        {isFirstSub && (
+                        {isFirstSub && (() => {
+                          const isRowSelected = selectedRecordCodes.has(getRecordUniqueKey(r));
+                          const frozenBgClass = isRowSelected
+                            ? 'bg-[#08241d] [html.light_&]:bg-emerald-50'
+                            : 'bg-slate-950 [html.light_&]:bg-white';
+                          const frozenCellClass = freezeColumns
+                            ? `nominatif-freeze-cell z-10 ${frozenBgClass}`
+                            : '';
+
+                          return (
                           <>
-                            {/* CHECKBOX PILIH UNTUK MUTASI (PECAH / GABUNG) */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 text-center border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top no-print">
+                            {/* CHECKBOX PILIH UNTUK BATCH FORM INVENT & MUTASI (PECAH / GABUNG) */}
+                            <td
+                              rowSpan={subRowsCount}
+                              style={getFreezeStyle(FREEZE_COLS.pilih)}
+                              className={`py-2.5 px-2 text-center border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top no-print ${frozenCellClass}`}
+                            >
                               <button
                                 type="button"
                                 onClick={() => toggleSelectRecord(r)}
                                 className={`p-1 rounded-md transition-all cursor-pointer inline-flex items-center justify-center ${
-                                  selectedRecordCodes.has(getRecordUniqueKey(r))
+                                  isRowSelected
                                     ? 'text-emerald-300 bg-emerald-500/20 ring-1 ring-emerald-500/50 scale-105'
                                     : 'text-slate-600 hover:text-slate-300 hover:bg-white/5'
                                 }`}
                                 title={
-                                  selectedRecordCodes.has(getRecordUniqueKey(r))
+                                  isRowSelected
                                     ? 'Batalkan pilihan bidang ini'
-                                    : 'Pilih bidang ini untuk digabung atau dipecah'
+                                    : 'Pilih bidang ini untuk Batch Form Invent, digabung, atau dipecah'
                                 }
                               >
-                                {selectedRecordCodes.has(getRecordUniqueKey(r)) ? (
+                                {isRowSelected ? (
                                   <CheckSquare className="w-4 h-4 text-emerald-400" />
                                 ) : (
                                   <Square className="w-4 h-4" />
@@ -1596,17 +1729,29 @@ export default function DaftarNominatifPanel({
                             </td>
 
                             {/* NO */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 text-center border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono text-slate-300 font-bold align-top">
+                            <td
+                              rowSpan={subRowsCount}
+                              style={getFreezeStyle(FREEZE_COLS.no)}
+                              className={`py-2.5 px-2 text-center border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono text-slate-300 font-bold align-top ${frozenCellClass}`}
+                            >
                               {idx + 1}
                             </td>
 
                             {/* SPAN */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono font-bold text-sky-300 text-center align-top">
+                            <td
+                              rowSpan={subRowsCount}
+                              style={getFreezeStyle(FREEZE_COLS.span)}
+                              className={`py-2.5 px-2 border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono font-bold text-sky-300 text-center align-top break-words ${frozenCellClass}`}
+                            >
                               {r.SPAN || '-'}
                             </td>
 
                             {/* NO BIDANG DENGAN BADGE MUTASI */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 text-center border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top">
+                            <td
+                              rowSpan={subRowsCount}
+                              style={getFreezeStyle(FREEZE_COLS.nobid)}
+                              className={`py-2.5 px-2 text-center border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top ${frozenCellClass}`}
+                            >
                               <div className="flex flex-col items-center gap-1">
                                 <span className="px-1.5 py-0.5 bg-slate-900 border border-white/10 rounded font-mono font-bold text-white">
                                   {r.NOBID || '-'}
@@ -1625,8 +1770,12 @@ export default function DaftarNominatifPanel({
                             </td>
 
                             {/* PIHAK YANG BERHAK ATAS TANAH */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-bold text-slate-200 text-center text-[11px] align-top">
-                              <span className={`px-2 py-1 rounded text-[10px] font-mono block ${
+                            <td
+                              rowSpan={subRowsCount}
+                              style={getFreezeStyle(FREEZE_COLS.pihak)}
+                              className={`py-2.5 px-2 border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-bold text-slate-200 text-center text-[11px] align-top ${frozenCellClass}`}
+                            >
+                              <span className={`px-2 py-1 rounded text-[10px] font-mono block break-words ${
                                 (r.STATUS_KEPEMILIKAN || '').includes('TKD') || (r.STATUS_KEPEMILIKAN || '').includes('PEMDES')
                                   ? 'bg-amber-500/10 text-amber-300 border border-amber-500/20'
                                   : 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20'
@@ -1636,12 +1785,20 @@ export default function DaftarNominatifPanel({
                             </td>
 
                             {/* IDENTITAS PEMILIK: Dalam 1 kontainer <td rowSpan> agar saat diblok/copy di web tidak menyeleksi kolom sebelah */}
-                            <td rowSpan={subRowsCount} className="p-0 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top uppercase select-text">
+                            <td
+                              rowSpan={subRowsCount}
+                              style={getFreezeStyle(FREEZE_COLS.identitas)}
+                              className={`p-0 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top uppercase select-text ${
+                                freezeColumns
+                                  ? `${frozenCellClass} border-r-2 border-r-sky-500/50 [html.light_&]:border-r-slate-400 shadow-[4px_0_10px_-2px_rgba(0,0,0,0.45)]`
+                                  : 'border-r border-white/10'
+                              }`}
+                            >
                               <div className="divide-y divide-white/10">
                                 {identitasLines.map((line, lIdx) => (
                                   <div
                                     key={lIdx}
-                                    className={`py-1.5 px-3 ${
+                                    className={`py-1.5 px-3 break-words ${
                                       lIdx === 0
                                         ? 'font-bold text-white text-xs'
                                         : 'text-[11px] text-slate-300 font-medium'
@@ -1654,7 +1811,7 @@ export default function DaftarNominatifPanel({
                             </td>
 
                             {/* BUKTI PENGUASAAN / KEPEMILIKAN: Dalam 1 kontainer <td rowSpan> agar saat diblok/copy di web tidak menyeleksi kolom sebelah */}
-                            <td rowSpan={subRowsCount} className="p-0 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top select-text">
+                            <td rowSpan={subRowsCount} className="p-0 border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 align-top select-text">
                               <div className="divide-y divide-white/10">
                                 {buktiLines.map((line, lIdx) => (
                                   <div
@@ -1674,21 +1831,22 @@ export default function DaftarNominatifPanel({
                             </td>
 
                             {/* TANAH: PENUTUP LAHAN */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-semibold text-slate-200 uppercase align-top">
+                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-semibold text-slate-200 uppercase align-top">
                               {r.PENUTUP_LAHAN || '-'}
                             </td>
 
                             {/* TANAH: STATUS */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono text-[10px] text-slate-300 uppercase align-top">
+                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono text-[10px] text-slate-300 uppercase align-top">
                               {r.STATUS_PENUTUP_LAHAN || r.STATUS_KEPEMILIKAN || 'TANAH MASYARAKAT'}
                             </td>
 
                             {/* TANAH: LUAS (M2) */}
-                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono font-black text-emerald-400 text-right align-top">
+                            <td rowSpan={subRowsCount} className="py-2.5 px-2 border-r border-white/10 border-t-2 border-t-slate-400/70 [html.light_&]:!border-t-slate-900 border-b-2 border-b-slate-400/70 [html.light_&]:!border-b-slate-900 font-mono font-black text-emerald-400 text-right align-top">
                               {r.LUAS ? `${r.LUAS} M²` : '0 M²'}
                             </td>
                           </>
-                        )}
+                          );
+                        })()}
 
                         {/* BANGUNAN: LUAS (M2) */}
                         <td className="py-2 px-2 border-r border-white/10 font-mono font-bold text-sky-300 text-right align-middle">
