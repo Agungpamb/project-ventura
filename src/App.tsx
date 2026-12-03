@@ -4798,7 +4798,7 @@ export default function App() {
         )
       ) : (
         /* 3. CORE APP VIEW (NAVBAR + VIEW PANEL) */
-        <div className="flex-1 flex flex-col md:flex-row max-w-full w-full p-4 sm:p-6 lg:p-8 gap-6 z-10 relative" id="sip_main_layout">
+        <div className="flex-1 flex flex-col md:flex-row max-w-full w-full p-4 sm:p-6 lg:p-8 gap-6 relative" id="sip_main_layout">
           
           {/* Backdrop overlay when sidebar is auto-hiding and opened */}
           {!isSidebarPinned && isSidebarHovered && (

@@ -1479,7 +1479,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
             <div
               className={
                 isFullPage
-                  ? 'fixed inset-0 z-[80] w-screen h-screen bg-slate-950 flex flex-col overflow-hidden'
+                  ? 'fixed inset-0 z-[9999] w-screen h-screen bg-slate-950 flex flex-col overflow-hidden'
                   : 'glass-card rounded-2xl overflow-hidden shadow-2xl border border-white/10 relative'
               }
             >
@@ -1628,8 +1628,8 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   style={isFullPage ? undefined : { minHeight: '500px' }}
                 />
 
-                {/* Quick Floating Full Page Button directly on Map Canvas (bottom-right, clear of Legenda at bottom-left) */}
-                {!isFullPage && (
+                {/* Quick Floating Full Page / Minimize Button directly on Map Canvas (bottom-right, clear of Legenda at bottom-left) */}
+                {!isFullPage ? (
                   <button
                     type="button"
                     onClick={() => setIsFullPage(true)}
@@ -1638,6 +1638,16 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   >
                     <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
                     <span>Layar Penuh</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsFullPage(false)}
+                    className="absolute bottom-5 right-5 z-[500] px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black border border-rose-300/40 shadow-2xl flex items-center gap-2 transition-all cursor-pointer"
+                    title="Kecilkan / Keluar dari Layar Penuh (Tekan Esc)"
+                  >
+                    <Minimize2 className="w-4 h-4" />
+                    <span>Minimize Peta (Esc)</span>
                   </button>
                 )}
 
