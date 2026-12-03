@@ -3,7 +3,7 @@ import L from 'leaflet';
 import { 
   Map as MapIcon, Layers, Radio, Globe, UploadCloud, Info, CheckCircle2, Clock, 
   XCircle, MapPin, Search, FileText, ChevronRight, Eye, EyeOff, Trash2, HelpCircle, X,
-  Navigation, ExternalLink, Image as ImageIcon, Loader2, Crosshair, AlertCircle
+  Navigation, ExternalLink, Image as ImageIcon, Loader2, Crosshair, AlertCircle, Maximize2, Minimize2
 } from 'lucide-react';
 import type { LandRecord } from '../types';
 import { db } from '../lib/firebase';
@@ -326,6 +326,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
   
   // States
   const [basemap, setBasemap] = useState<'osm' | 'satelit' | 'google'>('google');
+  const [isFullPage, setIsFullPage] = useState<boolean>(false);
   const isParentManagedGeoJSON = propLoadedGeoJSONs !== undefined;
   const [loadedGeoJSONs, setLoadedGeoJSONs] = useState<LoadedGeoJSON[]>(propLoadedGeoJSONs || []);
 
@@ -340,6 +341,40 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
   useEffect(() => {
     fittedLayersRef.current = [];
   }, [activeProjectId]);
+
+  // Full Page mode: lock body scroll, listen for Escape key, and refresh Leaflet viewport size cleanly
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullPage) {
+        setIsFullPage(false);
+      }
+    };
+
+    if (isFullPage) {
+      document.body.style.overflow = 'hidden';
+      window.addEventListener('keydown', handleKeyDown);
+    } else {
+      document.body.style.overflow = '';
+    }
+
+    const t1 = setTimeout(() => {
+      if (mapRef.current && (mapRef.current as any)._mapPane) {
+        mapRef.current.invalidateSize();
+      }
+    }, 60);
+    const t2 = setTimeout(() => {
+      if (mapRef.current && (mapRef.current as any)._mapPane) {
+        mapRef.current.invalidateSize();
+      }
+    }, 240);
+
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      document.body.style.overflow = '';
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isFullPage]);
   const [selectedRecord, setSelectedRecord] = useState<LandRecord | null>(null);
   const [recordToDelete, setRecordToDelete] = useState<LandRecord | null>(null);
   const [selectedFeatureProps, setSelectedFeatureProps] = useState<any | null>(null);
@@ -779,8 +814,25 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
     return `${(bytes / 1024).toFixed(0)} KB`;
   };
 
+  const isLineTapakTowerLayer = (layer?: { type?: string; name?: string }) =>
+    Boolean(layer && layer.type === 'jalur' && /tower|tapak|tiang/i.test(layer.name || ''));
+
+  const hasLineTapakTower = useMemo(
+    () => loadedGeoJSONs.some((l) => isLineTapakTowerLayer(l)),
+    [loadedGeoJSONs]
+  );
+
   // Custom styling generator for GeoJSON features
-  const getFeatureStyle = (type: 'bidang' | 'jalur' | 'tower', isHighlighted: boolean) => {
+  const getFeatureStyle = (type: 'bidang' | 'jalur' | 'tower', isHighlighted: boolean, isTapakLine = false) => {
+    if (isTapakLine) {
+      return {
+        color: isHighlighted ? '#fbbf24' : '#ef4444', // Crisp solid red for Line Tapak Tower (kotak + silang X)
+        weight: isHighlighted ? 3 : 2.2,
+        opacity: 0.95,
+        fillOpacity: 0
+      };
+    }
+
     if (type === 'jalur') {
       return {
         color: '#f97316', // Orange
@@ -942,36 +994,71 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
       }
 
       if (!leafLayer) {
+        const isTapakLine = isLineTapakTowerLayer(layer);
         leafLayer = L.geoJSON(layer.data, {
-          // Point layer style (Towers)
+          // Point layer style: Tower Point is transparent (label-only!) so it never covers the Line Tapak Tower (☒) cross
           pointToLayer: (feature, latlng) => {
-            if (layer.type === 'tower') {
-              const label = getTowerNum(feature.properties, layer) || 'T';
+            const props = feature?.properties || {};
+            const isTowerLike =
+              layer.type === 'tower' ||
+              /tower|tapak|tiang/i.test(layer.name || '') ||
+              Boolean(getTowerNum(props, layer));
+
+            if (isTowerLike) {
+              const label = getTowerNum(props, layer) || findPropertyCaseInsensitive(props, ['name', 'nama', 'label', 'kode', 'id']) || 'T';
               const towerHtml = `
-                <div class="flex flex-col items-center">
-                  <div class="w-7 h-7 rounded-full bg-amber-500 border-2 border-slate-950 text-slate-950 text-white font-bold text-[10px] flex items-center justify-center shadow-lg glow-amber hover:scale-110 transition-transform">
-                    🗼
-                  </div>
-                  <div class="mt-0.5 px-1 bg-slate-900/90 text-white font-mono text-[9px] font-bold rounded border border-white/20 whitespace-nowrap shadow-md">
+                <div class="flex flex-col items-center justify-center pointer-events-auto">
+                  <div class="px-1.5 py-0.5 bg-red-600/95 text-white font-mono text-[10px] font-black rounded border border-white/90 whitespace-nowrap shadow-md hover:scale-110 transition-transform leading-tight">
                     ${label}
                   </div>
                 </div>
               `;
               const icon = L.divIcon({
                 html: towerHtml,
-                className: 'custom-tower-marker',
-                iconSize: [40, 40],
-                iconAnchor: [20, 20]
+                className: 'custom-tower-label-only',
+                iconSize: [44, 20],
+                iconAnchor: [22, 22]
               });
 
-              return L.marker(latlng, { icon });
+              return L.marker(latlng, { icon, zIndexOffset: 500 });
             }
-            return L.marker(latlng);
+
+            // Generic visible Point/MultiPoint marker (never falls back to broken default Leaflet marker-icon.png)
+            const pointLabel = findPropertyCaseInsensitive(props, [
+              'label', 'name', 'nama', 'nobid', 'no_bidang', 'kode', 'code', 'titik', 'id'
+            ]);
+            if (pointLabel) {
+              const ptHtml = `
+                <div class="flex flex-col items-center justify-center">
+                  <div class="px-1.5 py-0.5 bg-slate-900/90 text-sky-200 font-mono text-[9px] font-bold rounded border border-sky-400/50 whitespace-nowrap shadow">
+                    ${pointLabel}
+                  </div>
+                </div>
+              `;
+              return L.marker(latlng, {
+                icon: L.divIcon({
+                  html: ptHtml,
+                  className: 'custom-point-marker',
+                  iconSize: [40, 18],
+                  iconAnchor: [20, 9]
+                }),
+                zIndexOffset: 450
+              });
+            }
+
+            return L.circleMarker(latlng, {
+              radius: 5,
+              fillColor: '#38bdf8',
+              color: '#ffffff',
+              weight: 1.5,
+              opacity: 0.9,
+              fillOpacity: 0.75
+            });
           },
 
           // Initial style
-          style: (feature) => {
-            return getFeatureStyle(layer.type, false);
+          style: () => {
+            return getFeatureStyle(layer.type, false, isTapakLine);
           },
 
           // Interaction logic
@@ -1247,42 +1334,54 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
             </p>
           </div>
 
-          {/* Basemap Toggle Buttons */}
-          <div className="flex items-center gap-2.5 bg-slate-900/60 p-1 rounded-xl border border-white/10 self-start md:self-center">
+          {/* Basemap Toggle Buttons & Full Page Trigger */}
+          <div className="flex flex-wrap items-center gap-2 self-start md:self-center">
+            <div className="flex items-center gap-1.5 bg-slate-900/60 p-1 rounded-xl border border-white/10">
+              <button
+                onClick={() => setBasemap('google')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  basemap === 'google'
+                    ? 'bg-amber-500 text-slate-950 font-bold shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title="Google Satellite Hybrid (Mendukung Zoom Sangat Detail)"
+              >
+                <Globe className="w-3.5 h-3.5 text-emerald-400" />
+                Satelit Google
+              </button>
+              <button
+                onClick={() => setBasemap('satelit')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  basemap === 'satelit'
+                    ? 'bg-amber-500 text-slate-950 font-bold shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title="Esri World Imagery"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                Satelit Esri
+              </button>
+              <button
+                onClick={() => setBasemap('osm')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  basemap === 'osm'
+                    ? 'bg-amber-500 text-slate-950 font-bold shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                Vektor OSM
+              </button>
+            </div>
+
             <button
-              onClick={() => setBasemap('google')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                basemap === 'google'
-                  ? 'bg-amber-500 text-slate-950 font-bold shadow-md'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title="Google Satellite Hybrid (Mendukung Zoom Sangat Detail)"
+              type="button"
+              onClick={() => setIsFullPage(true)}
+              className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-sky-600/25 border border-sky-400/40 transition-all cursor-pointer"
+              title="Tampilkan Peta Spasial dalam mode Layar Penuh (Full Page)"
             >
-              <Globe className="w-3.5 h-3.5 text-emerald-400" />
-              Satelit Google
-            </button>
-            <button
-              onClick={() => setBasemap('satelit')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                basemap === 'satelit'
-                  ? 'bg-amber-500 text-slate-950 font-bold shadow-md'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title="Esri World Imagery"
-            >
-              <Globe className="w-3.5 h-3.5" />
-              Satelit Esri
-            </button>
-            <button
-              onClick={() => setBasemap('osm')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                basemap === 'osm'
-                  ? 'bg-amber-500 text-slate-950 font-bold shadow-md'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Radio className="w-3.5 h-3.5" />
-              Vektor OSM
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>Layar Penuh</span>
             </button>
           </div>
         </div>
@@ -1375,20 +1474,176 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
         {/* Main Map Split Container */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           
-          {/* Left/Middle Column - Map Canvas (takes 2/3 on desktop) */}
+          {/* Left/Middle Column - Map Canvas (takes 2/3 on desktop, or 100% viewport in Full Page mode) */}
           <div className="lg:col-span-2 space-y-4">
-            <div className="glass-card rounded-2xl overflow-hidden shadow-2xl border border-white/10 relative">
-              
-              {/* Map Div */}
-              <div 
-                ref={mapContainerRef} 
-                className="w-full h-[550px] bg-slate-950 z-10" 
-                style={{ minHeight: '500px' }}
-              />
+            <div
+              className={
+                isFullPage
+                  ? 'fixed inset-0 z-[80] w-screen h-screen bg-slate-950 flex flex-col overflow-hidden'
+                  : 'glass-card rounded-2xl overflow-hidden shadow-2xl border border-white/10 relative'
+              }
+            >
+              {/* Full Page Floating Top Control Bar */}
+              {isFullPage && (
+                <div className="z-[450] bg-slate-950/95 backdrop-blur-md border-b border-white/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-500/30 text-amber-400 flex items-center justify-center shrink-0">
+                      <MapIcon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-black text-white truncate">
+                        PETA SPASIAL (GIS) — LAYAR PENUH
+                      </div>
+                      <div className="text-[10px] text-amber-300 font-mono truncate">
+                        {activeProjectName || 'Jalur Transmisi'}
+                      </div>
+                    </div>
+                  </div>
 
-              {/* Floating Quick Action Card: Menuju Lokasi via Google Maps (Tab Baru) */}
-              {(selectedRecord || selectedFeatureProps || selectedCoordinates) && (
-                <div className="absolute top-4 right-4 z-[400] glass-card-dark p-3 rounded-2xl shadow-2xl border border-amber-500/40 space-y-2.5 max-w-[280px] sm:max-w-xs animate-fadeIn backdrop-blur-md">
+                  {/* Quick Basemap, COG & GeoJSON Layer Toggles inside Full Page */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-xl border border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => setBasemap('google')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          basemap === 'google' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Google
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBasemap('satelit')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          basemap === 'satelit' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Esri
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBasemap('osm')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                          basemap === 'osm' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        OSM
+                      </button>
+                    </div>
+
+                    {/* Quick Layer Toggles */}
+                    {loadedGeoJSONs.map((g) => {
+                      const isTapakLn = isLineTapakTowerLayer(g);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => handleToggleVisibility(g.id)}
+                          className={`px-2.5 py-1 rounded-xl text-[10px] font-bold border transition cursor-pointer flex items-center gap-1 ${
+                            g.visible
+                              ? g.type === 'tower'
+                                ? 'bg-red-500/20 text-red-200 border-red-500/40'
+                                : isTapakLn
+                                ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                                : g.type === 'jalur'
+                                ? 'bg-orange-500/20 text-orange-300 border-orange-500/40'
+                                : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-slate-900 text-slate-500 border-white/10 line-through'
+                          }`}
+                          title={`Toggle layer ${g.name}`}
+                        >
+                          <Layers className="w-3 h-3" />
+                          <span>
+                            {g.type === 'tower'
+                              ? 'Label Tower'
+                              : isTapakLn
+                              ? 'Tapak Tower ☒'
+                              : g.type === 'jalur'
+                              ? 'Jalur'
+                              : 'Bidang'}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    {/* COG Toggle & Opacity inside Full Page */}
+                    {cogConfig?.fileId && (
+                      <div className="flex items-center gap-1.5 bg-slate-900 border border-sky-500/30 rounded-xl px-2 py-1">
+                        <button
+                          type="button"
+                          onClick={() => setCogEnabled((prev) => !prev)}
+                          className={`text-[10px] font-bold flex items-center gap-1 cursor-pointer ${
+                            cogEnabled ? 'text-sky-300' : 'text-slate-500'
+                          }`}
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>COG {cogEnabled ? 'ON' : 'OFF'}</span>
+                        </button>
+                        {cogEnabled && (
+                          <>
+                            <input
+                              type="range"
+                              min={10}
+                              max={100}
+                              step={5}
+                              value={Math.round(cogOpacity * 100)}
+                              onChange={(e) => setCogOpacity(Number(e.target.value) / 100)}
+                              className="w-16 accent-sky-400 cursor-pointer"
+                            />
+                            {cogMeta?.boundsLatLng?.isValid() && (
+                              <button
+                                type="button"
+                                onClick={handleZoomToCog}
+                                className="p-1 text-amber-300 hover:bg-white/10 rounded cursor-pointer"
+                                title="Zoom ke Foto Udara"
+                              >
+                                <Crosshair className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setIsFullPage(false)}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black flex items-center gap-1.5 shadow-md transition cursor-pointer"
+                      title="Keluar dari Mode Layar Penuh (Tekan Esc)"
+                    >
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      <span>Keluar (Esc)</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Map Viewport Wrapper */}
+              <div className={isFullPage ? 'relative flex-1 w-full min-h-0' : 'relative w-full'}>
+                {/* Map Div */}
+                <div
+                  ref={mapContainerRef}
+                  className={isFullPage ? 'w-full h-full bg-slate-950 z-10' : 'w-full h-[550px] bg-slate-950 z-10'}
+                  style={isFullPage ? undefined : { minHeight: '500px' }}
+                />
+
+                {/* Quick Floating Full Page Button directly on Map Canvas (bottom-right, clear of Legenda at bottom-left) */}
+                {!isFullPage && (
+                  <button
+                    type="button"
+                    onClick={() => setIsFullPage(true)}
+                    className="absolute bottom-4 right-4 z-[400] px-3 py-2 rounded-xl bg-slate-900/90 hover:bg-sky-600 text-white text-xs font-bold border border-white/20 shadow-xl backdrop-blur-md flex items-center gap-1.5 transition-all cursor-pointer"
+                    title="Buka Peta dalam Layar Penuh (Full Page)"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
+                    <span>Layar Penuh</span>
+                  </button>
+                )}
+
+                {/* Floating Quick Action Card: Menuju Lokasi via Google Maps (Tab Baru) */}
+                {(selectedRecord || selectedFeatureProps || selectedCoordinates) && (
+                  <div className="absolute top-4 right-4 z-[400] glass-card-dark p-3 rounded-2xl shadow-2xl border border-amber-500/40 space-y-2.5 max-w-[280px] sm:max-w-xs animate-fadeIn backdrop-blur-md">
                   <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-1.5">
                     <div className="flex items-center gap-1.5 text-xs font-black text-amber-400 min-w-0">
                       <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0 animate-pulse" />
@@ -1455,14 +1710,22 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   <span className="w-4 h-4 bg-blue-500/50 border border-blue-400 rounded animate-pulse"></span>
                   <span className="text-slate-300">Bidang Terpilih</span>
                 </div>
+                {hasLineTapakTower ? (
+                  <div className="flex items-center gap-2">
+                    <span className="w-4 h-4 border-2 border-red-500 flex items-center justify-center text-[9px] font-black text-red-400 leading-none">✕</span>
+                    <span className="text-slate-300">Tapak Tower (Line ☒)</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="w-4 h-0.5 border-t-2 border-dashed border-orange-500 block"></span>
+                    <span className="text-slate-300">Jalur Transmisi ROW</span>
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
-                  <span className="w-4 h-0.5 border-t-2 border-dashed border-orange-500 block"></span>
-                  <span className="text-slate-300">Jalur Transmisi ROW</span>
+                  <span className="px-1 py-0.5 bg-red-600 text-white font-mono text-[8px] font-black rounded border border-white/80 leading-none">T.1</span>
+                  <span className="text-slate-300">Label Nomor Tower</span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="w-4 h-4 rounded-full bg-amber-500 border border-slate-900 flex items-center justify-center text-[8px]">🗼</span>
-                  <span className="text-slate-300">Tapak Tower (Point)</span>
-                </div>
+              </div>
               </div>
             </div>
           </div>

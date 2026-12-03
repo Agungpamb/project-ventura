@@ -2090,7 +2090,8 @@ export async function generateInventoryPDF(
 
             let bestSeg: { p1: { lng: number; lat: number }; p2: { lng: number; lat: number }; distSq: number } | null = null;
             for (const cand of candidateGeoJSONs) {
-              const isJalur = cand.type === 'jalur' || /jalur|as_tower|astower|row|koridor|line/i.test(cand.name || '');
+              const isTapakLine = cand.type === 'jalur' && /tower|tapak|tiang/i.test(cand.name || '');
+              const isJalur = (cand.type === 'jalur' && !isTapakLine) || (/jalur|as_tower|astower|koridor/i.test(cand.name || '') && !isTapakLine);
               if (!isJalur || !cand.data?.features) continue;
 
               for (const f of cand.data.features) {
@@ -2431,10 +2432,14 @@ export async function generateInventoryPDF(
         });
       }
 
-      // 4b. Also draw As Tower (jalur) lines and Tapak Tower (tower) features from separate GeoJSON layers
+      // 4b. Also draw As Tower (jalur) / Line Tapak Tower (☒) and Tapak Tower (tower) features from separate GeoJSON layers
       if (cachedCandidateGeoJSONs && cachedCandidateGeoJSONs.length > 0) {
+        const hasLineTapakInPdf = cachedCandidateGeoJSONs.some(
+          c => c.type === 'jalur' && /tower|tapak|tiang/i.test(c.name || '')
+        );
         cachedCandidateGeoJSONs.forEach(cand => {
           if (cand.type === 'jalur' && cand.data?.features) {
+            const isTapakLine = /tower|tapak|tiang/i.test(cand.name || '');
             cand.data.features.forEach((f: any) => {
               const geom = f.geometry;
               if (!geom?.coordinates) return;
@@ -2444,8 +2449,13 @@ export async function generateInventoryPDF(
                   : geom.type === 'MultiLineString'
                   ? geom.coordinates
                   : [];
-              doc.setDrawColor(234, 88, 12); // Orange ROW / As Tower line
-              doc.setLineWidth(0.25);
+              if (isTapakLine) {
+                doc.setDrawColor(185, 28, 28); // Crisp red solid Line Tapak Tower (☒)
+                doc.setLineWidth(0.32);
+              } else {
+                doc.setDrawColor(234, 88, 12); // Orange ROW / As Tower line
+                doc.setLineWidth(0.25);
+              }
               lines.forEach(lineCoords => {
                 for (let i = 0; i < lineCoords.length - 1; i++) {
                   const a = lineCoords[i];
@@ -2498,12 +2508,15 @@ export async function generateInventoryPDF(
               const px = screenCenterX + rotX;
               const py = screenCenterY + rotY;
               if (px >= boxX + 2 && px <= boxX + boxW - 2 && py >= boxY + 2 && py <= boxY + boxH - 2) {
-                doc.setDrawColor(185, 28, 28);
-                doc.setFillColor(254, 226, 226);
-                doc.setLineWidth(0.35);
-                doc.rect(px - 2.2, py - 2.2, 4.4, 4.4, 'FD');
-                doc.line(px - 2.2, py - 2.2, px + 2.2, py + 2.2);
-                doc.line(px - 2.2, py + 2.2, px + 2.2, py - 2.2);
+                // Only draw synthetic 4.4x4.4 box when no CAD Line Tapak Tower (☒) is loaded
+                if (!hasLineTapakInPdf) {
+                  doc.setDrawColor(185, 28, 28);
+                  doc.setFillColor(254, 226, 226);
+                  doc.setLineWidth(0.35);
+                  doc.rect(px - 2.2, py - 2.2, 4.4, 4.4, 'FD');
+                  doc.line(px - 2.2, py - 2.2, px + 2.2, py + 2.2);
+                  doc.line(px - 2.2, py + 2.2, px + 2.2, py - 2.2);
+                }
 
                 const rawTw = findPropInObj(props, ['towernumb', 'tower_numb', 'tower', 'no_tower', 'nama', 'name', 'nomer']);
                 const tok = normalizeTowerToken(rawTw);

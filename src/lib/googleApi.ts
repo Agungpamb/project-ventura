@@ -2711,48 +2711,60 @@ export async function fetchDriveGeoJSONFiles(
       }
       const geomTypeStr = Array.from(geomTypes).join(', ') || 'Unknown';
 
-      // Smart classification based on Filename Keywords + Geometry Fallback
+      // Smart classification: Geometry type takes priority for pure Point / LineString layers
+      // so files prefixed with "KOMPENSASI ROW ..." are never misclassified as 'jalur' when they are Point/Tower!
       const lowerName = file.name.toLowerCase();
+      const hasPoint = geomTypes.has('Point') || geomTypes.has('MultiPoint');
+      const hasLine = geomTypes.has('LineString') || geomTypes.has('MultiLineString');
+      const hasPoly = geomTypes.has('Polygon') || geomTypes.has('MultiPolygon');
+      const nameSaysTower =
+        lowerName.includes('tower') ||
+        lowerName.includes('tapak') ||
+        lowerName.includes('tiang') ||
+        lowerName.includes('titik') ||
+        lowerName.includes('point');
+      const nameSaysBidang =
+        lowerName.includes('bidang') ||
+        lowerName.includes('warga') ||
+        lowerName.includes('persil') ||
+        lowerName.includes('tanah') ||
+        lowerName.includes('lahan') ||
+        lowerName.includes('parcel') ||
+        lowerName.includes('polygon');
+      const nameSaysJalur =
+        lowerName.includes('jalur') ||
+        lowerName.includes('as_tower') ||
+        lowerName.includes('astower') ||
+        lowerName.includes('koridor') ||
+        lowerName.includes('corridor') ||
+        lowerName.includes('line') ||
+        lowerName.includes('kabel') ||
+        lowerName.includes('polyline') ||
+        lowerName.includes('span') ||
+        lowerName.includes('row');
+
       let layerType: 'bidang' | 'jalur' | 'tower' = 'bidang';
 
-      if (
-        lowerName.includes('bidang') || 
-        lowerName.includes('warga') || 
-        lowerName.includes('persil') || 
-        lowerName.includes('tanah') || 
-        lowerName.includes('lahan') || 
-        lowerName.includes('parcel') ||
-        lowerName.includes('polygon')
-      ) {
-        layerType = 'bidang';
-      } else if (
-        lowerName.includes('jalur') || 
-        lowerName.includes('row') || 
-        lowerName.includes('koridor') || 
-        lowerName.includes('corridor') || 
-        lowerName.includes('span') || 
-        lowerName.includes('line') || 
-        lowerName.includes('kabel') ||
-        lowerName.includes('polyline')
-      ) {
-        layerType = 'jalur';
-      } else if (
-        lowerName.includes('tower') || 
-        lowerName.includes('tapak') || 
-        lowerName.includes('tiang') || 
-        lowerName.includes('titik') || 
-        lowerName.includes('point')
-      ) {
+      if (hasPoint && !hasPoly && !hasLine) {
+        // Pure Point / MultiPoint GeoJSON is ALWAYS 'tower' / point layer
         layerType = 'tower';
-      } else {
-        // Fallback by geometry type
-        if (geomTypes.has('Polygon') || geomTypes.has('MultiPolygon')) {
-          layerType = 'bidang';
-        } else if (geomTypes.has('LineString') || geomTypes.has('MultiLineString')) {
-          layerType = 'jalur';
-        } else if (geomTypes.has('Point') || geomTypes.has('MultiPoint')) {
-          layerType = 'tower';
-        }
+      } else if (hasLine && !hasPoly && !hasPoint) {
+        // Pure LineString / MultiLineString GeoJSON is ALWAYS 'jalur'
+        layerType = 'jalur';
+      } else if (hasPoly && !hasLine && !hasPoint) {
+        // Pure Polygon: 'tower' only if explicitly named tapak/tower without bidang keywords
+        layerType = nameSaysTower && !nameSaysBidang ? 'tower' : 'bidang';
+      } else if (nameSaysTower) {
+        // Check tower BEFORE row/jalur (since project prefixes often contain "ROW")
+        layerType = 'tower';
+      } else if (nameSaysBidang) {
+        layerType = 'bidang';
+      } else if (nameSaysJalur) {
+        layerType = 'jalur';
+      } else if (hasPoint) {
+        layerType = 'tower';
+      } else if (hasLine) {
+        layerType = 'jalur';
       }
 
       results.push({

@@ -587,7 +587,9 @@ export default function PetaBidangTanah({
 
         loadedGeoJSONs.forEach(layer => {
           if (!layer.data?.features) return;
-          const isJalur = layer.type === 'jalur' || /jalur|as_tower|astower|row|koridor|line/i.test(layer.name || '');
+          // Skip Line Tapak Tower (☒) layers so diagonal cross strokes are never mistaken for corridor bearing
+          const isTapakLine = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layer.name || '');
+          const isJalur = (layer.type === 'jalur' && !isTapakLine) || (/jalur|as_tower|astower|koridor/i.test(layer.name || '') && !isTapakLine);
           if (!isJalur) return;
 
           layer.data.features.forEach((f: any) => {
@@ -1195,11 +1197,16 @@ export default function PetaBidangTanah({
     const spanBidangBounds: L.LatLngBounds[] = [];
     const spanOtherBounds: L.LatLngBounds[] = [];
 
+    const hasLineTapakTower = loadedGeoJSONs.some(
+      l => l.type === 'jalur' && /tower|tapak|tiang/i.test(l.name || '')
+    );
+
     // Iterate through loaded GeoJSON layers
     loadedGeoJSONs.forEach(layer => {
       if (!layer.data?.features) return;
 
-      const isTowerLayer = layer.type === 'tower' || /tower|tapak|tw/i.test(layer.name || '') || /tower|tapak|tw/i.test(layer.id || '');
+      const isLineTapakTower = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layer.name || '');
+      const isTowerLayer = layer.type === 'tower' || (!isLineTapakTower && (/tower|tapak|tw/i.test(layer.name || '') || /tower|tapak|tw/i.test(layer.id || '')));
       const isJalurLayer = layer.type === 'jalur';
 
       layer.data.features.forEach((feature: any) => {
@@ -1265,6 +1272,20 @@ export default function PetaBidangTanah({
               fillColor: '#0284c7',
               fillOpacity: isHighlighted ? 0.7 : 0.35
             };
+          } else if (isLineTapakTower) {
+            // Crisp solid red lines for CAD Line Tapak Tower (kotak + silang X)
+            topStyle = {
+              color: '#dc2626',
+              weight: 2,
+              opacity: 0.95,
+              fillOpacity: 0
+            };
+            bottomStyle = {
+              color: '#ef4444',
+              weight: 2.2,
+              opacity: 0.95,
+              fillOpacity: 0
+            };
           } else if (isFeatureTower) {
             topStyle = {
               color: '#dc2626',
@@ -1316,26 +1337,36 @@ export default function PetaBidangTanah({
               if (isFeatureTower) {
                 const icon = L.divIcon({
                   className: 'custom-tower-marker-top',
-                  html: `
-                    <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                      <div class="w-5 h-5 border-2 border-red-600 bg-red-500/40 flex items-center justify-center shadow-md rounded-xs">
-                        <span class="text-red-700 font-extrabold text-[10px] leading-none">✕</span>
+                  html: hasLineTapakTower
+                    ? `
+                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                        <span class="bg-red-600/95 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
+                          ${towerLabel}
+                        </span>
                       </div>
-                      <span class="mt-0.5 bg-red-600 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
-                        ${towerLabel}
-                      </span>
-                    </div>
-                  `,
-                  iconSize: [32, 36],
-                  iconAnchor: [16, 18]
+                    `
+                    : `
+                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                        <div class="w-5 h-5 border-2 border-red-600 bg-red-500/40 flex items-center justify-center shadow-md rounded-xs">
+                          <span class="text-red-700 font-extrabold text-[10px] leading-none">✕</span>
+                        </div>
+                        <span class="mt-0.5 bg-red-600 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
+                          ${towerLabel}
+                        </span>
+                      </div>
+                    `,
+                  iconSize: hasLineTapakTower ? [40, 18] : [32, 36],
+                  iconAnchor: hasLineTapakTower ? [20, 20] : [16, 18]
                 });
                 return L.marker(latlng, { icon });
               }
               return L.circleMarker(latlng, { radius: 5, color: '#2563eb' });
             },
             onEachFeature: (feat, l) => {
-              if (isFeatureTower) {
-                if (feat.geometry?.type !== 'Point') {
+              if (isLineTapakTower) {
+                // Label comes cleanly from the Point As Tower layer (no duplicate labels on every line segment)
+              } else if (isFeatureTower) {
+                if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
                   const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; transition: transform 0.3s ease;" class="bg-red-600 text-white font-extrabold text-[9px] px-1.5 py-0.5 rounded shadow border border-white">${towerLabel}</div>`;
                   l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                 }
@@ -1390,26 +1421,36 @@ export default function PetaBidangTanah({
               if (isFeatureTower) {
                 const icon = L.divIcon({
                   className: 'custom-tower-marker-bottom',
-                  html: `
-                    <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                      <div class="w-5 h-5 border-2 border-red-500 bg-red-500/50 flex items-center justify-center shadow-lg rounded-xs">
-                        <span class="text-white font-extrabold text-[10px] leading-none">✕</span>
+                  html: hasLineTapakTower
+                    ? `
+                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                        <span class="bg-red-600/95 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
+                          ${towerLabel}
+                        </span>
                       </div>
-                      <span class="mt-0.5 bg-red-600 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
-                        ${towerLabel}
-                      </span>
-                    </div>
-                  `,
-                  iconSize: [32, 36],
-                  iconAnchor: [16, 18]
+                    `
+                    : `
+                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                        <div class="w-5 h-5 border-2 border-red-500 bg-red-500/50 flex items-center justify-center shadow-lg rounded-xs">
+                          <span class="text-white font-extrabold text-[10px] leading-none">✕</span>
+                        </div>
+                        <span class="mt-0.5 bg-red-600 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
+                          ${towerLabel}
+                        </span>
+                      </div>
+                    `,
+                  iconSize: hasLineTapakTower ? [40, 18] : [32, 36],
+                  iconAnchor: hasLineTapakTower ? [20, 20] : [16, 18]
                 });
                 return L.marker(latlng, { icon });
               }
               return L.circleMarker(latlng, { radius: 5, color: '#38bdf8' });
             },
             onEachFeature: (feat, l) => {
-              if (isFeatureTower) {
-                if (feat.geometry?.type !== 'Point') {
+              if (isLineTapakTower) {
+                // Label comes cleanly from the Point As Tower layer
+              } else if (isFeatureTower) {
+                if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
                   const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; transition: transform 0.3s ease;" class="bg-red-600 text-white font-extrabold text-[9px] px-1.5 py-0.5 rounded shadow border border-white">${towerLabel}</div>`;
                   l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                 }
