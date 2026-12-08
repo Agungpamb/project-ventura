@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   FolderSync,
   FolderPlus,
+  FolderInput,
   CheckCircle2,
   AlertTriangle,
   X,
@@ -17,14 +18,19 @@ import {
   GitMerge,
   CheckSquare,
   Square,
-  KeyRound
+  KeyRound,
+  MapPin
 } from 'lucide-react';
 import { type LandRecord } from '../types';
+import { getRecordUniqueKey } from '../lib/parcelManagement';
 import {
   auditProjectDriveFolders,
   executeUnifiedDriveFolderWorkflow,
+  executeBatchMoveParcelFolders,
   buildSanitizedParcelFolderName,
   extractDriveFolderId,
+  normalizeDesaFolderKey,
+  normalizeSpanFolderKey,
   type ParcelFolderAuditItem,
   type ParcelFolderAuditStatus
 } from '../lib/googleApi';
@@ -38,6 +44,8 @@ interface DriveFolderSyncModalProps {
   accessToken: string | null;
   initialDesa?: string;
   initialSpan?: string;
+  initialSelectedCodes?: string[];
+  initialOpenMovePanel?: boolean;
   onRequestGoogleAuth?: () => Promise<string | null>;
   onSaveUpdatedRecords: (newRecords: LandRecord[], logSummary: string) => Promise<void>;
 }
@@ -51,11 +59,18 @@ export default function DriveFolderSyncModal({
   accessToken,
   initialDesa = '',
   initialSpan = '',
+  initialSelectedCodes,
+  initialOpenMovePanel = false,
   onRequestGoogleAuth,
   onSaveUpdatedRecords
 }: DriveFolderSyncModalProps) {
-  const [selectedDesa, setSelectedDesa] = useState<string>(initialDesa && initialDesa !== '__ALL__' ? initialDesa : 'ALL');
-  const [selectedSpan, setSelectedSpan] = useState<string>(initialSpan || 'ALL');
+  const hasExplicitInitialSelection = Boolean(initialSelectedCodes && initialSelectedCodes.length > 0);
+  const [selectedDesa, setSelectedDesa] = useState<string>(
+    hasExplicitInitialSelection ? 'ALL' : (initialDesa && initialDesa !== '__ALL__' ? initialDesa : 'ALL')
+  );
+  const [selectedSpan, setSelectedSpan] = useState<string>(
+    hasExplicitInitialSelection ? 'ALL' : (initialSpan || 'ALL')
+  );
   const [createSubfolders, setCreateSubfolders] = useState<boolean>(true);
   // Default 'ID' because the spreadsheet column DRIVE_FOLDER_ID typically stores the raw Folder ID (e.g. 1h1iZXUpLNP8sGXcjei6Ij3hGb1I5RSJV)
   const [linkFormat, setLinkFormat] = useState<'URL' | 'ID'>('ID');
@@ -69,11 +84,25 @@ export default function DriveFolderSyncModal({
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ISSUE_ONLY' | ParcelFolderAuditStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Checkbox selection state (stores recordkey: r.CODE || r.ID_UNIK)
-  const [selectedCodes, setSelectedCodes] = useState<Set<string>>(new Set<string>());
+  // Admin-only Move Folder panel state
+  const [showMovePanel, setShowMovePanel] = useState<boolean>(initialOpenMovePanel);
+  const [moveMode, setMoveMode] = useState<'FOLLOW_DB' | 'EXPLICIT_TARGET'>('FOLLOW_DB');
+  const [moveTargetDesa, setMoveTargetDesa] = useState<string>('');
+  const [moveCustomDesa, setMoveCustomDesa] = useState<string>('');
+  const [moveTargetSpan, setMoveTargetSpan] = useState<string>('__KEEP_RECORD_SPAN__');
+  const [moveCustomSpan, setMoveCustomSpan] = useState<string>('');
+  const [moveUpdateDbFields, setMoveUpdateDbFields] = useState<boolean>(true);
+
+  // Checkbox selection state (stores record key from getRecordUniqueKey)
+  const [selectedCodes, setSelectedCodes] = useState<Set<string>>(() => {
+    if (initialSelectedCodes && initialSelectedCodes.length > 0) {
+      return new Set<string>(initialSelectedCodes);
+    }
+    return new Set<string>();
+  });
 
   const getRecordKey = (r: LandRecord): string => {
-    return r.CODE || r.ID_UNIK || `${r.DESA}_${r.SPAN}_${r.NOBID}`;
+    return getRecordUniqueKey(r);
   };
 
   // Extract unique Desas
@@ -95,6 +124,17 @@ export default function DriveFolderSyncModal({
     return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   }, [records, selectedDesa]);
 
+  // Extract unique Spans across target Desa for the Move Folder panel
+  const moveTargetDesaSpans = useMemo(() => {
+    const resolvedDesa = moveTargetDesa === '__CUSTOM__' ? moveCustomDesa.trim().toUpperCase() : moveTargetDesa.trim().toUpperCase();
+    const set = new Set<string>();
+    records.forEach(r => {
+      if (resolvedDesa && (r.DESA || '').trim().toUpperCase() !== resolvedDesa) return;
+      if (r.SPAN && r.SPAN.trim()) set.add(r.SPAN.trim().toUpperCase());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [records, moveTargetDesa, moveCustomDesa]);
+
   // Filtered records based on selected Desa & Span
   const scopedRecords = useMemo(() => {
     return records.filter(r => {
@@ -104,14 +144,25 @@ export default function DriveFolderSyncModal({
     });
   }, [records, selectedDesa, selectedSpan]);
 
-  // Default-select all records in scope when Desa/Span changes
+  // Default-select records in scope when Desa/Span changes (unless opened with explicit selection from Daftar Nominatif)
+  const [consumedInitialSelection, setConsumedInitialSelection] = useState<boolean>(false);
   useEffect(() => {
+    if (hasExplicitInitialSelection && !consumedInitialSelection) {
+      setSelectedCodes(new Set<string>(initialSelectedCodes));
+      setConsumedInitialSelection(true);
+      return;
+    }
     const initialSet = new Set<string>();
     scopedRecords.forEach(r => {
       initialSet.add(getRecordKey(r));
     });
     setSelectedCodes(initialSet);
   }, [selectedDesa, selectedSpan, scopedRecords.length]);
+
+  // Selected LandRecord objects for the Move Folder preview
+  const selectedRecordsPreview = useMemo(() => {
+    return records.filter(r => selectedCodes.has(getRecordKey(r)));
+  }, [records, selectedCodes]);
 
   // Build display rows: if auditItems is available, use auditItems; otherwise build pre-audit rows from scopedRecords
   const displayItems: ParcelFolderAuditItem[] = useMemo(() => {
@@ -165,6 +216,7 @@ export default function DriveFolderSyncModal({
     const counts = {
       total: source.length,
       SYNCED: 0,
+      WRONG_LOCATION: 0,
       NAME_MISMATCH: 0,
       DUPLICATE_FOLDERS: 0,
       MISSING_DB_LINK: 0,
@@ -306,18 +358,20 @@ export default function DriveFolderSyncModal({
       });
       setAuditItems(results);
 
+      const wrongLocationCount = results.filter(r => r.status === 'WRONG_LOCATION').length;
       const mismatchCount = results.filter(r => r.status === 'NAME_MISMATCH').length;
       const duplicateCount = results.filter(r => r.status === 'DUPLICATE_FOLDERS').length;
       const missingLinkCount = results.filter(r => r.status === 'MISSING_DB_LINK').length;
       const missingFolderCount = results.filter(r => r.status === 'MISSING_FOLDER').length;
       const brokenLinkCount = results.filter(r => r.status === 'BROKEN_LINK').length;
-      const totalIssues = mismatchCount + duplicateCount + missingLinkCount + missingFolderCount + brokenLinkCount;
+      const totalIssues =
+        wrongLocationCount + mismatchCount + duplicateCount + missingLinkCount + missingFolderCount + brokenLinkCount;
 
       if (totalIssues === 0) {
         setAuditFilter('ALL');
         setFeedback({
           type: 'success',
-          message: `Pemeriksaan selesai! Seluruh ${results.length} folder bidang pada cakupan ini sudah 100% sinkron dengan format <DESA>_<SPAN>_<NOBID>_<NAMA> dan tidak ada duplikat.`
+          message: `Pemeriksaan selesai! Seluruh ${results.length} folder bidang pada cakupan ini sudah 100% sinkron (lokasi Desa/Span & nama <DESA>_<SPAN>_<NOBID>_<NAMA> sesuai, tidak ada duplikat).`
         });
       } else {
         setAuditFilter('ALL');
@@ -334,7 +388,7 @@ export default function DriveFolderSyncModal({
 
         setFeedback({
           type: brokenLinkCount > 0 ? 'error' : 'warning',
-          message: `Hasil Pindai (${results.length} bidang): ${mismatchCount} nama tidak pas, ${duplicateCount} folder duplikat (siap digabung), ${missingLinkCount} folder sudah ada tapi belum masuk DB, ${missingFolderCount} belum ada folder, dan ${brokenLinkCount} ID tidak terbaca/terhapus. (${actionableSet.size} bidang otomatis dicentang, siap diproses batch).`
+          message: `Hasil Pindai (${results.length} bidang): ${wrongLocationCount} salah lokasi Desa/Span (siap dipindah), ${mismatchCount} nama tidak pas, ${duplicateCount} folder duplikat (siap digabung), ${missingLinkCount} folder sudah ada tapi belum masuk DB, ${missingFolderCount} belum ada folder, dan ${brokenLinkCount} ID tidak terbaca/terhapus. (${actionableSet.size} bidang otomatis dicentang, siap diproses batch).`
         });
       }
     } catch (err: any) {
@@ -386,7 +440,7 @@ export default function DriveFolderSyncModal({
         message: 'Menyimpan ID/Link folder terbaru ke Google Spreadsheet & Cloud Firestore...'
       });
 
-      const summaryLog = `[Admin Workflow Folder] Diproses ${targetCodes.size} bidang: ${result.renamedCount} di-rename, ${result.mergedFolderCount} folder duplikat digabung, ${result.linkedExistingCount} folder lama ditautkan, ${result.createdFromZeroCount} dibuat dari 0.`;
+      const summaryLog = `[Admin Workflow Folder] Diproses ${targetCodes.size} bidang: ${result.movedCount} dipindah Desa/Span, ${result.renamedCount} di-rename, ${result.mergedFolderCount} folder duplikat digabung, ${result.linkedExistingCount} folder lama ditautkan, ${result.createdFromZeroCount} dibuat dari 0.`;
 
       await onSaveUpdatedRecords(result.updatedRecords, summaryLog);
 
@@ -398,12 +452,136 @@ export default function DriveFolderSyncModal({
 
       setFeedback({
         type: 'success',
-        message: `Workflow Batch Selesai! Dari ${targetCodes.size} bidang terpilih: ${result.verifiedSyncedCount} sudah pas, ${result.renamedCount} folder di-edit namanya sesuai DESA_SPAN_NOBID_NAMA, ${result.mergedFolderCount} folder duplikat digabungkan, ${result.linkedExistingCount} folder yang sudah ada ditautkan ke DB, dan ${result.createdFromZeroCount} folder dibuat baru dari 0${result.failedCount > 0 ? ` (${result.failedCount} gagal)` : ''}.`
+        message: `Workflow Batch Selesai! Dari ${targetCodes.size} bidang terpilih: ${result.movedCount} folder dipindahkan ke Desa/Span baru (ID & berkas aman), ${result.renamedCount} di-rename sesuai DESA_SPAN_NOBID_NAMA, ${result.mergedFolderCount} folder duplikat digabungkan, ${result.linkedExistingCount} folder lama ditautkan ke DB, ${result.createdFromZeroCount} dibuat baru dari 0, dan ${result.verifiedSyncedCount} sudah pas${result.failedCount > 0 ? ` (${result.failedCount} gagal)` : ''}.`
       });
     } catch (err: any) {
       setFeedback({
         type: 'error',
         message: err?.message || 'Gagal menjalankan pemrosesan batch folder di Google Drive.'
+      });
+    } finally {
+      setIsProcessing(false);
+      setProgressInfo(null);
+    }
+  };
+
+  // Admin-only Move Folder Handler (Follow DB or Explicit Target Desa/Span)
+  const handleExecuteMoveFolders = async () => {
+    if (selectedCodes.size === 0) {
+      setFeedback({
+        type: 'warning',
+        message: 'Pilih / centang minimal 1 bidang pada tabel terlebih dahulu untuk dipindahkan foldernya.'
+      });
+      return;
+    }
+
+    const resolvedTargetDesa =
+      moveMode === 'FOLLOW_DB'
+        ? '__USE_DB__'
+        : moveTargetDesa === '__CUSTOM__'
+        ? moveCustomDesa.trim().toUpperCase()
+        : moveTargetDesa.trim().toUpperCase();
+
+    if (moveMode === 'EXPLICIT_TARGET' && !resolvedTargetDesa) {
+      setFeedback({
+        type: 'warning',
+        message: 'Pilih Desa Tujuan (atau ketik nama Desa baru) terlebih dahulu sebelum memindahkan folder.'
+      });
+      return;
+    }
+
+    const resolvedTargetSpan =
+      moveMode === 'FOLLOW_DB'
+        ? '__KEEP_RECORD_SPAN__'
+        : moveTargetSpan === '__CUSTOM__'
+        ? moveCustomSpan.trim().toUpperCase() || '__KEEP_RECORD_SPAN__'
+        : moveTargetSpan;
+
+    const confirmSummary =
+      moveMode === 'FOLLOW_DB'
+        ? `Pindahkan ${selectedCodes.size} folder bidang terpilih agar lokasinya di Google Drive mengikuti DESA & SPAN di Database saat ini?\n\nID Folder (DRIVE_FOLDER_ID) & seluruh file berkas/foto di dalamnya 100% TETAP AMAN dan tidak terhapus.`
+        : `Pindahkan ${selectedCodes.size} folder bidang terpilih ke:\n• Desa Tujuan: DESA ${normalizeDesaFolderKey(resolvedTargetDesa)}\n• Span Tujuan: ${resolvedTargetSpan === '__KEEP_RECORD_SPAN__' ? '(Tetap sesuai Span masing-masing bidang)' : `SPAN ${normalizeSpanFolderKey(resolvedTargetSpan)}`}\n• Update kolom DESA/CODE di DB: ${moveUpdateDbFields ? 'YA' : 'TIDAK (Drive saja)'}\n\nID Folder (DRIVE_FOLDER_ID) & seluruh berkas di dalamnya 100% TETAP AMAN.`;
+
+    if (!window.confirm(confirmSummary)) return;
+
+    setFeedback(null);
+    const token = await ensureValidGoogleToken();
+    if (!token) return;
+
+    setIsProcessing(true);
+    setProgressInfo({
+      current: 0,
+      total: selectedCodes.size,
+      message: 'Memindahkan folder bidang di Google Drive (ID Folder & seluruh file tetap dipertahankan)...'
+    });
+
+    try {
+      const result = await executeBatchMoveParcelFolders(
+        token,
+        uploadsFolderId,
+        records,
+        selectedCodes,
+        resolvedTargetDesa,
+        {
+          targetSpan: resolvedTargetSpan,
+          updateDatabaseFields: moveMode === 'EXPLICIT_TARGET' ? moveUpdateDbFields : false,
+          createSubfolders,
+          linkFormat,
+          onProgress: (current, total, message) => {
+            setProgressInfo({ current, total, message });
+          }
+        }
+      );
+
+      setProgressInfo({
+        current: selectedCodes.size,
+        total: selectedCodes.size,
+        message: 'Menyimpan perubahan ke Google Spreadsheet & Cloud Firestore...'
+      });
+
+      const targetLabel =
+        moveMode === 'FOLLOW_DB'
+          ? 'sesuai DESA/SPAN Database'
+          : `DESA ${normalizeDesaFolderKey(resolvedTargetDesa)}${resolvedTargetSpan !== '__KEEP_RECORD_SPAN__' ? ` / SPAN ${normalizeSpanFolderKey(resolvedTargetSpan)}` : ''}`;
+
+      const summaryLog = `[Admin Pindah Folder] ${selectedCodes.size} bidang → ${targetLabel}: ${result.movedCount} folder dipindah, ${result.renamedCount} di-rename, ${result.mergedFolderCount} duplikat digabung, ${result.createdNewCount} dibuat baru${result.failedCount > 0 ? `, ${result.failedCount} gagal` : ''}.`;
+
+      await onSaveUpdatedRecords(result.updatedRecords, summaryLog);
+
+      // Update view scope if Admin moved folders to a different Desa while filtered to the old Desa
+      let nextDesaScope = selectedDesa;
+      let nextSpanScope = selectedSpan;
+      if (moveMode === 'EXPLICIT_TARGET' && moveUpdateDbFields && resolvedTargetDesa) {
+        if (selectedDesa !== 'ALL' && selectedDesa !== resolvedTargetDesa) {
+          nextDesaScope = resolvedTargetDesa;
+          nextSpanScope = resolvedTargetSpan !== '__KEEP_RECORD_SPAN__' ? resolvedTargetSpan : 'ALL';
+          setSelectedDesa(nextDesaScope);
+          setSelectedSpan(nextSpanScope);
+        }
+      }
+
+      // Refresh audit table on the new/current scope
+      const updatedScoped = result.updatedRecords.filter(r => {
+        if (nextDesaScope !== 'ALL' && (r.DESA || '').trim().toUpperCase() !== nextDesaScope) return false;
+        if (nextSpanScope !== 'ALL' && (r.SPAN || '').trim().toUpperCase() !== nextSpanScope) return false;
+        return true;
+      });
+      if (updatedScoped.length > 0 && updatedScoped.length <= 200) {
+        const refreshedAudit = await auditProjectDriveFolders(token, uploadsFolderId, updatedScoped);
+        setAuditItems(refreshedAudit);
+      } else {
+        setAuditItems(null);
+      }
+
+      const detailErr = result.errors.length > 0 ? ` Detail gagal: ${result.errors.slice(0, 2).join(' | ')}` : '';
+      setFeedback({
+        type: result.failedCount > 0 ? 'warning' : 'success',
+        message: `Pindah Folder Selesai (${targetLabel})! ${result.movedCount} folder berhasil dipindahkan ke lokasi baru (ID Folder & seluruh file tetap aman), ${result.renamedCount} di-rename sesuai format baru, ${result.mergedFolderCount} duplikat digabung, ${result.createdNewCount} dibuat baru, ${result.alreadyInTargetCount} sudah berada di lokasi tujuan.${result.failedCount > 0 ? ` (${result.failedCount} gagal.${detailErr})` : ''}`
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'Gagal memindahkan folder bidang di Google Drive.'
       });
     } finally {
       setIsProcessing(false);
@@ -440,6 +618,12 @@ export default function DriveFolderSyncModal({
         return (
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
             <CheckCircle2 className="w-3 h-3" /> Sinkron
+          </span>
+        );
+      case 'WRONG_LOCATION':
+        return (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-indigo-500/25 text-indigo-200 border border-indigo-400/50">
+            <FolderInput className="w-3 h-3" /> Salah Lokasi (Pindah)
           </span>
         );
       case 'NAME_MISMATCH':
@@ -662,31 +846,269 @@ export default function DriveFolderSyncModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 {/* Tombol 1: Cek & Pindai Struktur Drive */}
                 <button
                   type="button"
                   disabled={isProcessing || scopeStats.total === 0}
                   onClick={() => handleRunFolderAudit()}
-                  className="px-4 py-3 bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 disabled:opacity-50 text-emerald-300 font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  className="px-3.5 py-3 bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 disabled:opacity-50 text-emerald-300 font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Search className="w-4 h-4 shrink-0" />
-                  <span>1. Cek & Pindai Struktur Drive ({scopeStats.total} Bidang)</span>
+                  <span>1. Pindai Drive ({scopeStats.total})</span>
                 </button>
 
-                {/* Tombol 2: Eksekusi Batch Terpilih (Menjalankan 4 Tahap Workflow) */}
+                {/* Tombol 2: Eksekusi Batch Terpilih (Pindah Salah Lokasi + Rename + Gabung + Buat) */}
                 <button
                   type="button"
                   disabled={isProcessing || selectedCodes.size === 0}
                   onClick={() => handleExecuteWorkflowBatch()}
-                  className="px-4 py-3 bg-gradient-to-r from-amber-500 to-emerald-500 hover:from-amber-400 hover:to-emerald-400 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition-all shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 cursor-pointer"
+                  className="px-3.5 py-3 bg-gradient-to-r from-amber-500 to-emerald-500 hover:from-amber-400 hover:to-emerald-400 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition-all shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4 shrink-0" />
-                  <span>2. Proses Batch Terpilih ({selectedCodes.size} Dicentang)</span>
+                  <span>2. Proses Batch ({selectedCodes.size})</span>
+                </button>
+
+                {/* Tombol 3: Panel Pindahkan Folder ke Desa/Span Lain (Khusus Admin) */}
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => setShowMovePanel(prev => !prev)}
+                  className={`px-3.5 py-3 border font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                    showMovePanel
+                      ? 'bg-indigo-500 text-white border-indigo-300 shadow-lg shadow-indigo-500/30'
+                      : 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border-indigo-400/40'
+                  }`}
+                  title="Khusus Admin: Pindahkan folder bidang antar Desa / Span di Google Drive tanpa mengubah DRIVE_FOLDER_ID & tanpa menghapus berkas"
+                >
+                  <FolderInput className="w-4 h-4 shrink-0" />
+                  <span>3. Pindah Folder ({selectedCodes.size})</span>
                 </button>
               </div>
             </div>
           </div>
+
+          {/* PANEL KHUSUS ADMIN: PINDAHKAN FOLDER ANTAR DESA / SPAN */}
+          {showMovePanel && (
+            <div className="bg-indigo-950/40 border border-indigo-400/40 rounded-2xl p-4 space-y-3.5 animate-fadeIn">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-indigo-400/20 pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300 shrink-0">
+                    <FolderInput className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-black text-white">Pindahkan Folder Bidang di Google Drive</h3>
+                      <span className="px-2 py-0.5 rounded-md bg-indigo-500 text-white text-[9px] font-black uppercase tracking-wider">
+                        Khusus Admin
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-indigo-200/85 mt-0.5">
+                      Memindahkan folder fisik dari Desa/Span lama ke Desa/Span baru via Google Drive API (<code className="text-emerald-300">DRIVE_FOLDER_ID</code> &amp; seluruh link berkas/foto di dalamnya 100% tetap aman).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => setShowMovePanel(false)}
+                  className="self-start sm:self-center px-2.5 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-800 text-slate-300 text-[11px] font-bold cursor-pointer"
+                >
+                  Tutup Form Pindah
+                </button>
+              </div>
+
+              {/* Pilih Mode Pemindahan */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                <label
+                  className={`p-3 rounded-xl border cursor-pointer transition-all flex items-start gap-2.5 ${
+                    moveMode === 'FOLLOW_DB'
+                      ? 'bg-indigo-500/20 border-indigo-400 text-white'
+                      : 'bg-slate-900/70 border-white/10 text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="drive_move_mode"
+                    checked={moveMode === 'FOLLOW_DB'}
+                    disabled={isProcessing}
+                    onChange={() => setMoveMode('FOLLOW_DB')}
+                    className="mt-1 text-indigo-500 focus:ring-indigo-500"
+                  />
+                  <div>
+                    <div className="text-xs font-black flex items-center gap-1.5">
+                      <span>Ikuti DESA &amp; SPAN di Database Saat Ini</span>
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] uppercase font-black">
+                        Direkomendasikan
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300/90 mt-0.5 leading-snug">
+                      Cocok bila kolom <code className="text-amber-300">DESA / SPAN / NOBID</code> sudah Anda ubah terlebih dahulu di Database. Folder Drive langsung dipindahkan ke Desa &amp; Span sesuai DB dan di-rename otomatis.
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`p-3 rounded-xl border cursor-pointer transition-all flex items-start gap-2.5 ${
+                    moveMode === 'EXPLICIT_TARGET'
+                      ? 'bg-indigo-500/20 border-indigo-400 text-white'
+                      : 'bg-slate-900/70 border-white/10 text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="drive_move_mode"
+                    checked={moveMode === 'EXPLICIT_TARGET'}
+                    disabled={isProcessing}
+                    onChange={() => setMoveMode('EXPLICIT_TARGET')}
+                    className="mt-1 text-indigo-500 focus:ring-indigo-500"
+                  />
+                  <div>
+                    <div className="text-xs font-black">Pilih Desa / Span Tujuan Manual</div>
+                    <p className="text-[11px] text-slate-300/90 mt-0.5 leading-snug">
+                      Pilih langsung Desa &amp; Span tujuan baru di bawah ini (bisa sekalian mengubah kolom <code className="text-amber-300">DESA / CODE</code> di Database dalam 1 klik).
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              {/* Form Tujuan Manual (jika mode EXPLICIT_TARGET) */}
+              {moveMode === 'EXPLICIT_TARGET' && (
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-slate-950/70 border border-white/10 rounded-xl p-3">
+                  <div className="md:col-span-4 space-y-1.5">
+                    <label className="text-[10px] font-extrabold text-indigo-300 uppercase block">
+                      Desa Tujuan (Wajib)
+                    </label>
+                    <select
+                      value={moveTargetDesa}
+                      disabled={isProcessing}
+                      onChange={(e) => {
+                        setMoveTargetDesa(e.target.value);
+                        setMoveTargetSpan('__KEEP_RECORD_SPAN__');
+                      }}
+                      className="w-full px-3 py-2 bg-slate-900 border border-indigo-400/40 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-indigo-400"
+                    >
+                      <option value="">-- Pilih Desa Tujuan --</option>
+                      {availableDesas.map(desa => (
+                        <option key={desa} value={desa}>
+                          DESA {desa}
+                        </option>
+                      ))}
+                      <option value="__CUSTOM__">+ Ketik Nama Desa Baru...</option>
+                    </select>
+                    {moveTargetDesa === '__CUSTOM__' && (
+                      <input
+                        type="text"
+                        value={moveCustomDesa}
+                        disabled={isProcessing}
+                        onChange={(e) => setMoveCustomDesa(e.target.value)}
+                        placeholder="Contoh: KEDUNGSARI"
+                        className="w-full px-3 py-2 bg-slate-900 border border-amber-400/50 rounded-xl text-xs font-bold text-white uppercase focus:outline-none focus:border-amber-400"
+                      />
+                    )}
+                  </div>
+
+                  <div className="md:col-span-4 space-y-1.5">
+                    <label className="text-[10px] font-extrabold text-indigo-300 uppercase block">
+                      Span Tujuan (Opsional)
+                    </label>
+                    <select
+                      value={moveTargetSpan}
+                      disabled={isProcessing}
+                      onChange={(e) => setMoveTargetSpan(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-white/15 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-indigo-400"
+                    >
+                      <option value="__KEEP_RECORD_SPAN__">Tetap Sesuai Span Masing-masing Bidang</option>
+                      {moveTargetDesaSpans.map(sp => (
+                        <option key={sp} value={sp}>
+                          SPAN {sp}
+                        </option>
+                      ))}
+                      <option value="__CUSTOM__">+ Ketik Nama Span Baru...</option>
+                    </select>
+                    {moveTargetSpan === '__CUSTOM__' && (
+                      <input
+                        type="text"
+                        value={moveCustomSpan}
+                        disabled={isProcessing}
+                        onChange={(e) => setMoveCustomSpan(e.target.value)}
+                        placeholder="Contoh: T.10 - T.11"
+                        className="w-full px-3 py-2 bg-slate-900 border border-amber-400/50 rounded-xl text-xs font-bold text-white uppercase focus:outline-none focus:border-amber-400"
+                      />
+                    )}
+                  </div>
+
+                  <div className="md:col-span-4 flex flex-col justify-center gap-1.5">
+                    <label className="flex items-start gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={moveUpdateDbFields}
+                        disabled={isProcessing}
+                        onChange={(e) => setMoveUpdateDbFields(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-600 text-indigo-500 focus:ring-indigo-500"
+                      />
+                      <span>
+                        Sekalian update kolom <strong>DESA, SPAN &amp; CODE</strong> di Database (Spreadsheet &amp; Firestore)
+                      </span>
+                    </label>
+                    <p className="text-[10px] text-slate-400 pl-6">
+                      Matikan centang ini jika Anda hanya ingin memindahkan foldernya di Google Drive tanpa mengubah data tabel.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Preview Bidang Terpilih & Tombol Eksekusi Pindah */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-950/75 border border-white/10 rounded-xl p-3">
+                <div className="space-y-1 flex-1 min-w-0">
+                  <div className="text-[11px] font-extrabold text-indigo-300 flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    <span>Bidang Terpilih untuk Dipindahkan ({selectedRecordsPreview.length} Bidang):</span>
+                  </div>
+                  {selectedRecordsPreview.length === 0 ? (
+                    <div className="text-[11px] text-amber-300">
+                      Belum ada bidang yang dicentang pada tabel di bawah. Centang minimal 1 bidang terlebih dahulu.
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedRecordsPreview.slice(0, 6).map((rec, i) => (
+                        <span
+                          key={`${getRecordKey(rec)}_${i}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-indigo-400/30 text-[10px] font-mono text-slate-200"
+                        >
+                          <span className="text-amber-300 font-bold">{rec.DESA || '-'}</span>
+                          <span>/</span>
+                          <span>{rec.SPAN || '-'}</span>
+                          <span>No.{rec.NOBID || '-'}</span>
+                          <span className="text-slate-400 truncate max-w-[120px]">({rec.NAMA || '-'})</span>
+                        </span>
+                      ))}
+                      {selectedRecordsPreview.length > 6 && (
+                        <span className="px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-200 text-[10px] font-bold">
+                          +{selectedRecordsPreview.length - 6} bidang lainnya
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={
+                    isProcessing ||
+                    selectedCodes.size === 0 ||
+                    (moveMode === 'EXPLICIT_TARGET' &&
+                      !(moveTargetDesa === '__CUSTOM__' ? moveCustomDesa.trim() : moveTargetDesa.trim()))
+                  }
+                  onClick={handleExecuteMoveFolders}
+                  className="px-5 py-2.5 bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 disabled:opacity-45 text-white font-black text-xs rounded-xl transition-all shadow-lg shadow-indigo-500/25 flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+                >
+                  <FolderInput className="w-4 h-4 shrink-0" />
+                  <span>Eksekusi Pindahkan Folder ({selectedCodes.size})</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Progress Bar when processing */}
           {isProcessing && progressInfo && (
@@ -775,6 +1197,17 @@ export default function DriveFolderSyncModal({
                       }`}
                     >
                       Perlu Tindakan ({auditSummary.issueTotal})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAuditFilter('WRONG_LOCATION')}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer ${
+                        auditFilter === 'WRONG_LOCATION'
+                          ? 'bg-indigo-400 text-slate-950'
+                          : 'bg-slate-900 text-indigo-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      Salah Lokasi / Pindah ({auditSummary.WRONG_LOCATION})
                     </button>
                     <button
                       type="button"
@@ -967,26 +1400,35 @@ export default function DriveFolderSyncModal({
                             >
                               {item.currentDriveFolderId ? (
                                 <div className="space-y-1">
-                                  <a
-                                    href={`https://drive.google.com/drive/folders/${item.currentDriveFolderId}`}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className={`inline-flex items-center gap-1.5 hover:underline ${
-                                      item.status === 'NAME_MISMATCH'
-                                        ? 'text-amber-300 font-bold'
-                                        : item.status === 'DUPLICATE_FOLDERS'
-                                        ? 'text-purple-300 font-bold'
-                                        : 'text-emerald-300'
-                                    }`}
-                                  >
-                                    <span>{item.currentDriveFolderName}</span>
-                                    <ExternalLink className="w-3 h-3 shrink-0" />
-                                  </a>
-                                  {item.duplicateFolderNames && item.duplicateFolderNames.length > 0 && (
-                                    <div className="text-[10px] text-purple-300">
-                                      + Duplikat: {item.duplicateFolderNames.join(', ')}
-                                    </div>
-                                  )}
+                                    <a
+                                      href={`https://drive.google.com/drive/folders/${item.currentDriveFolderId}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className={`inline-flex items-center gap-1.5 hover:underline ${
+                                        item.status === 'WRONG_LOCATION'
+                                          ? 'text-indigo-300 font-bold'
+                                          : item.status === 'NAME_MISMATCH'
+                                          ? 'text-amber-300 font-bold'
+                                          : item.status === 'DUPLICATE_FOLDERS'
+                                          ? 'text-purple-300 font-bold'
+                                          : 'text-emerald-300'
+                                      }`}
+                                    >
+                                      <span>{item.currentDriveFolderName}</span>
+                                      <ExternalLink className="w-3 h-3 shrink-0" />
+                                    </a>
+                                    {item.status === 'WRONG_LOCATION' && (
+                                      <div className="text-[10px] text-indigo-200/90 bg-indigo-500/15 border border-indigo-400/30 rounded-md px-2 py-0.5 inline-block">
+                                        Drive: <span className="text-rose-300 font-bold">{item.actualParentDesaName || '?'} / {item.actualParentSpanName || '?'}</span>
+                                        {' → '}
+                                        Target: <span className="text-emerald-300 font-bold">{item.expectedDesaFolderName || `DESA ${item.desa}`} / {item.expectedSpanFolderName || `SPAN ${item.span}`}</span>
+                                      </div>
+                                    )}
+                                    {item.duplicateFolderNames && item.duplicateFolderNames.length > 0 && (
+                                      <div className="text-[10px] text-purple-300">
+                                        + Duplikat: {item.duplicateFolderNames.join(', ')}
+                                      </div>
+                                    )}
                                 </div>
                               ) : (
                                 <span className="text-slate-500 italic">{item.currentDriveFolderName}</span>
@@ -1014,9 +1456,15 @@ export default function DriveFolderSyncModal({
                                   type="button"
                                   disabled={isProcessing}
                                   onClick={() => handleExecuteWorkflowBatch(new Set<string>([rowKey]))}
-                                  className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-500/40 rounded-lg text-[11px] font-bold transition-all cursor-pointer"
+                                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border ${
+                                    item.status === 'WRONG_LOCATION'
+                                      ? 'bg-indigo-500/25 hover:bg-indigo-500 text-indigo-200 hover:text-white border-indigo-400/50'
+                                      : 'bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border-amber-500/40'
+                                  }`}
                                 >
-                                  {item.status === 'NAME_MISMATCH'
+                                  {item.status === 'WRONG_LOCATION'
+                                    ? 'Pindah & Rename'
+                                    : item.status === 'NAME_MISMATCH'
                                     ? 'Rename Folder'
                                     : item.status === 'DUPLICATE_FOLDERS'
                                     ? 'Gabung & Sinkron'

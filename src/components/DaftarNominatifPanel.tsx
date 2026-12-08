@@ -3,7 +3,7 @@ import {
   FileSpreadsheet, Printer, Download, Filter, Search, 
   FileText, Edit3, Layers, User, MapPin, CheckCircle2, 
   Clock, AlertCircle, Building2, Trees, RefreshCw, X, ChevronRight, Eye,
-  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FileDown, Archive, Pin
+  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FolderInput, FileDown, Archive, Pin
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig } from '../types';
 import XLSX from 'xlsx-js-style';
@@ -125,6 +125,8 @@ export default function DaftarNominatifPanel({
   const [recordForFormPdf, setRecordForFormPdf] = useState<LandRecord | null>(null);
   const [isBatchFormModalOpen, setIsBatchFormModalOpen] = useState<boolean>(false);
   const [isDriveSyncModalOpen, setIsDriveSyncModalOpen] = useState<boolean>(false);
+  const [driveSyncInitialSelectedCodes, setDriveSyncInitialSelectedCodes] = useState<string[] | undefined>(undefined);
+  const [driveSyncOpenMovePanel, setDriveSyncOpenMovePanel] = useState<boolean>(false);
 
   // Toggle selection for a record (supports unlimited multi-select for Batch Form Invent, while Merge/Split still use 2/1)
   const toggleSelectRecord = (record: LandRecord) => {
@@ -1061,13 +1063,17 @@ export default function DaftarNominatifPanel({
 
           {/* Top Action Buttons */}
           <div className="flex flex-wrap items-center gap-2 self-start md:self-auto shrink-0">
-            {/* Tombol Khusus Admin: Generate Folder Inject & Cek Sinkronisasi Folder Drive */}
+            {/* Tombol Khusus Admin: Generate Folder Inject, Pindah Folder, & Cek Sinkronisasi Folder Drive */}
             {role === 'ADMIN' && (
               <button
                 type="button"
-                onClick={() => setIsDriveSyncModalOpen(true)}
+                onClick={() => {
+                  setDriveSyncInitialSelectedCodes(undefined);
+                  setDriveSyncOpenMovePanel(false);
+                  setIsDriveSyncModalOpen(true);
+                }}
                 className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 text-xs font-black rounded-xl transition-all shadow-md shadow-amber-500/20 border border-amber-300/40 flex items-center gap-2 cursor-pointer"
-                title="Khusus Admin: Buat otomatis folder Drive untuk data inject yang masih kosong & cek kesesuaian nama folder Drive dengan Database"
+                title="Khusus Admin: Buat otomatis folder Drive, pindahkan folder antar Desa/Span, & cek kesesuaian nama folder Drive dengan Database"
               >
                 <FolderSync className="w-4 h-4 text-slate-950" />
                 <span>Otomatisasi & Cek Folder Drive</span>
@@ -2234,6 +2240,21 @@ export default function DaftarNominatifPanel({
               <Archive className="w-3.5 h-3.5" />
               <span>Batch Form Invent ({selectedRecordCodes.size})</span>
             </button>
+            {role === 'ADMIN' && selectedRecordCodes.size >= 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDriveSyncInitialSelectedCodes(Array.from(selectedRecordCodes));
+                  setDriveSyncOpenMovePanel(true);
+                  setIsDriveSyncModalOpen(true);
+                }}
+                className="px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-indigo-600/25 cursor-pointer"
+                title="Khusus Admin: Pindahkan folder Google Drive bidang terpilih ke Desa/Span lain (ID Folder & seluruh file tetap aman)"
+              >
+                <FolderInput className="w-3.5 h-3.5" />
+                <span>Pindah Folder ({selectedRecordCodes.size})</span>
+              </button>
+            )}
             {selectedRecordCodes.size === 1 && (
               <button
                 type="button"
@@ -2443,11 +2464,15 @@ export default function DaftarNominatifPanel({
         onUpdateRecord={onUpdateRecord}
       />
 
-      {/* MODAL OTOMATISASI & SINKRONISASI FOLDER GOOGLE DRIVE (KHUSUS ADMIN) */}
+      {/* MODAL OTOMATISASI, PINDAH FOLDER, & SINKRONISASI FOLDER GOOGLE DRIVE (KHUSUS ADMIN) */}
       {role === 'ADMIN' && isDriveSyncModalOpen && (
         <DriveFolderSyncModal
           isOpen={isDriveSyncModalOpen}
-          onClose={() => setIsDriveSyncModalOpen(false)}
+          onClose={() => {
+            setIsDriveSyncModalOpen(false);
+            setDriveSyncInitialSelectedCodes(undefined);
+            setDriveSyncOpenMovePanel(false);
+          }}
           records={records}
           activeProjectName={activeProjectName}
           uploadsFolderId={
@@ -2459,6 +2484,8 @@ export default function DaftarNominatifPanel({
           accessToken={accessToken || null}
           initialDesa={selectedDesa && selectedDesa !== '__ALL__' ? selectedDesa : ''}
           initialSpan={selectedSpan && selectedSpan !== '__ALL__' ? selectedSpan : ''}
+          initialSelectedCodes={driveSyncInitialSelectedCodes}
+          initialOpenMovePanel={driveSyncOpenMovePanel}
           onRequestGoogleAuth={onRequestGoogleAuth}
           onSaveUpdatedRecords={async (newRecords, logSummary) => {
             if (onBatchUpdateRecords) {

@@ -10,6 +10,7 @@ import {
   compactPlantsArray,
   compactBuildingsArray
 } from '../types';
+import { buildConsistentParcelCode, getRecordUniqueKey } from './parcelManagement';
 
 // Constants
 export const SPREADSHEET_NAME = "Data_Pertanahan_Desa_SIP";
@@ -2785,7 +2786,8 @@ export async function fetchDriveGeoJSONFiles(
 }
 
 export type ParcelFolderAuditStatus =
-  | 'SYNCED'             // DRIVE_FOLDER_ID sudah ada, folder valid di Drive, struktur & nama sudah pas, tidak ada duplikat
+  | 'SYNCED'             // DRIVE_FOLDER_ID sudah ada, folder valid di Drive, lokasi Desa/Span & nama sudah pas, tidak ada duplikat
+  | 'WRONG_LOCATION'     // Folder sudah ada (ID DB valid), tetapi posisinya di Drive masih di folder Desa/Span lama -> perlu dipindahkan (ID & isi tetap aman)
   | 'NAME_MISMATCH'      // Folder ditemukan di Drive (dari ID DB atau di dalam Span), tetapi namanya belum sesuai <DESA>_<SPAN>_<NOBID>_<NAMA>
   | 'DUPLICATE_FOLDERS'  // Ditemukan >1 folder kembar untuk bidang/Desa/Span yang sama di dalam jalur -> perlu digabungkan (merge)
   | 'MISSING_DB_LINK'    // Folder sudah ada di Drive di dalam struktur Desa/Span, tetapi kolom DRIVE_FOLDER_ID di DB masih kosong
@@ -2802,6 +2804,12 @@ export interface ParcelFolderAuditItem {
   expectedFolderName: string;
   currentDriveFolderId: string;
   currentDriveFolderName: string;
+  actualParentSpanId?: string;
+  actualParentSpanName?: string;
+  actualParentDesaId?: string;
+  actualParentDesaName?: string;
+  expectedDesaFolderName?: string;
+  expectedSpanFolderName?: string;
   duplicateFolderIds: string[];
   duplicateFolderNames: string[];
   dbFolderValue: string;
@@ -3002,9 +3010,42 @@ export async function auditProjectDriveFolders(
   const spanFoldersByDesaAndSpanKey = new Map<string, Array<{ id: string; name: string }>>();
   const parcelFoldersBySpanId = new Map<string, Array<{ id: string; name: string; appProperties?: Record<string, string> }>>();
   const directFolderMetaById = new Map<string, { id: string; name: string; parents?: string[]; trashed?: boolean }>();
+  const folderMetaCache = new Map<string, { id: string; name: string; parents?: string[]; trashed?: boolean } | null>();
+
+  const getDriveFolderMetaCached = async (
+    folderId: string
+  ): Promise<{ id: string; name: string; parents?: string[]; trashed?: boolean } | null> => {
+    const cleanId = extractDriveFolderId(folderId);
+    if (!cleanId) return null;
+    if (folderMetaCache.has(cleanId)) {
+      return folderMetaCache.get(cleanId) || null;
+    }
+    const existingDirect = directFolderMetaById.get(cleanId);
+    if (existingDirect) {
+      folderMetaCache.set(cleanId, existingDirect);
+      return existingDirect;
+    }
+    try {
+      const res = await fetchWithTimeout(
+        `https://www.googleapis.com/drive/v3/files/${cleanId}?fields=id,name,parents,trashed&supportsAllDrives=true`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        10000
+      );
+      if (res.ok) {
+        const meta = await res.json();
+        if (meta && meta.id && !meta.trashed) {
+          folderMetaCache.set(cleanId, meta);
+          return meta;
+        }
+      }
+    } catch {}
+    folderMetaCache.set(cleanId, null);
+    return null;
+  };
 
   // Step A: For records that ALREADY have DRIVE_FOLDER_ID in the database, inspect their folder directly first!
-  // This also discovers the true Span & Desa parent folders even if uploadsFolderId wasn't set or used custom Desa/Span names.
+  // Also resolve each folder's TRUE parent Span & grandparent Desa metadata (cached per Span/Desa so it stays fast)
+  // to accurately detect folders that are still sitting inside an old Desa/Span (WRONG_LOCATION).
   const recordsWithDbId = records.filter(r => (r.DRIVE_FOLDER_ID || '').trim() !== '');
   for (let i = 0; i < recordsWithDbId.length; i++) {
     const r = recordsWithDbId[i];
@@ -3015,22 +3056,21 @@ export async function auditProjectDriveFolders(
       onProgress?.(
         i + 1,
         records.length,
-        `Memeriksa ID folder existing di Google Drive (${i + 1}/${recordsWithDbId.length})...`
+        `Memeriksa ID & lokasi folder existing di Google Drive (${i + 1}/${recordsWithDbId.length})...`
       );
     }
 
     try {
-      const checkRes = await fetchWithTimeout(
-        `https://www.googleapis.com/drive/v3/files/${cleanDbId}?fields=id,name,parents,trashed&supportsAllDrives=true`,
-        { headers: { Authorization: `Bearer ${accessToken}` } },
-        10000
-      );
-      if (checkRes.ok) {
-        const meta = await checkRes.json();
-        if (meta && meta.id && !meta.trashed) {
-          directFolderMetaById.set(cleanDbId, meta);
-          const parentSpanId = meta.parents?.[0];
-          if (parentSpanId && !parcelFoldersBySpanId.has(parentSpanId)) {
+      const meta = await getDriveFolderMetaCached(cleanDbId);
+      if (meta && meta.id && !meta.trashed) {
+        directFolderMetaById.set(cleanDbId, meta);
+        const parentSpanId = meta.parents?.[0];
+        if (parentSpanId) {
+          const parentSpanMeta = await getDriveFolderMetaCached(parentSpanId);
+          const parentDesaId = parentSpanMeta?.parents?.[0];
+          const parentDesaMeta = parentDesaId ? await getDriveFolderMetaCached(parentDesaId) : null;
+
+          if (!parcelFoldersBySpanId.has(parentSpanId)) {
             try {
               const siblings = await listDriveSubfoldersInParent(accessToken, parentSpanId);
               parcelFoldersBySpanId.set(parentSpanId, siblings);
@@ -3039,15 +3079,20 @@ export async function auditProjectDriveFolders(
                   directFolderMetaById.set(sib.id, { id: sib.id, name: sib.name, parents: [parentSpanId] });
                 }
               }
-              const desaKey = normalizeDesaFolderKey(r.DESA || 'DESA_LAIN');
-              const spanKey = normalizeSpanFolderKey(r.SPAN || 'SPAN_LAIN');
-              const compositeKey = `${desaKey}__${spanKey}`;
-              const existingSpans = spanFoldersByDesaAndSpanKey.get(compositeKey) || [];
-              if (!existingSpans.some(s => s.id === parentSpanId)) {
-                existingSpans.push({ id: parentSpanId, name: `SPAN ${spanKey}` });
-                spanFoldersByDesaAndSpanKey.set(compositeKey, existingSpans);
-              }
             } catch {}
+          }
+
+          // Only register parentSpanId under its TRUE Desa/Span keys (never blindly under r.DESA,
+          // because r.DESA may already have been moved to Desa B while the folder is still in Desa A!)
+          if (parentSpanMeta && parentDesaMeta && parentDesaMeta.id !== cleanUploadsRootId && parentSpanId !== cleanUploadsRootId) {
+            const actualDesaKey = normalizeDesaFolderKey(parentDesaMeta.name);
+            const actualSpanKey = normalizeSpanFolderKey(parentSpanMeta.name);
+            const actualCompKey = `${actualDesaKey}__${actualSpanKey}`;
+            const existingSpans = spanFoldersByDesaAndSpanKey.get(actualCompKey) || [];
+            if (!existingSpans.some(s => s.id === parentSpanId)) {
+              existingSpans.push({ id: parentSpanId, name: parentSpanMeta.name });
+              spanFoldersByDesaAndSpanKey.set(actualCompKey, existingSpans);
+            }
           }
         }
       }
@@ -3060,6 +3105,7 @@ export async function auditProjectDriveFolders(
       onProgress?.(0, records.length, 'Memindai struktur folder Desa & Span di Google Drive...');
       const desaFolders = await listDriveSubfoldersInParent(accessToken, cleanUploadsRootId);
       for (const df of desaFolders) {
+        folderMetaCache.set(df.id, { id: df.id, name: df.name, parents: [cleanUploadsRootId] });
         const normDesa = normalizeDesaFolderKey(df.name);
         const list = desaFoldersByNormKey.get(normDesa) || [];
         list.push({ id: df.id, name: df.name });
@@ -3072,6 +3118,7 @@ export async function auditProjectDriveFolders(
         for (const df of matchingDesaFolders) {
           const spanFolders = await listDriveSubfoldersInParent(accessToken, df.id);
           for (const sf of spanFolders) {
+            folderMetaCache.set(sf.id, { id: sf.id, name: sf.name, parents: [df.id] });
             const normSpan = normalizeSpanFolderKey(sf.name);
             const compositeKey = `${desaKey}__${normSpan}`;
             const list = spanFoldersByDesaAndSpanKey.get(compositeKey) || [];
@@ -3108,7 +3155,7 @@ export async function auditProjectDriveFolders(
     }
   }
 
-  // Step C: Evaluate each record according to the 4-stage workflow
+  // Step C: Evaluate each record according to the workflow (including WRONG_LOCATION detection!)
   const auditResults: ParcelFolderAuditItem[] = [];
 
   for (let i = 0; i < records.length; i++) {
@@ -3116,6 +3163,8 @@ export async function auditProjectDriveFolders(
     const expectedFolderName = buildSanitizedParcelFolderName(r);
     const cleanDesa = normalizeDesaFolderKey(r.DESA || 'DESA_LAIN');
     const cleanSpan = normalizeSpanFolderKey(r.SPAN || 'SPAN_LAIN');
+    const expectedDesaFolderName = `DESA ${cleanDesa}`;
+    const expectedSpanFolderName = `SPAN ${cleanSpan}`;
     const cleanNobid = sanitizeTextForDrive(r.NOBID || '001');
     const codePrefix = `${cleanDesa}_${cleanSpan}_${cleanNobid}_`;
     const exactCodeOnly = `${cleanDesa}_${cleanSpan}_${cleanNobid}`;
@@ -3139,7 +3188,7 @@ export async function auditProjectDriveFolders(
       }
     }
 
-    // Find all folders in the Span that match this parcel (to detect duplicates!)
+    // Find all folders in the target Span that match this parcel (to detect duplicates!)
     const matchingFoldersInSpan = allSpanParcelFolders.filter(pf =>
       doesFolderMatchRecord(pf, r, expectedFolderName, codePrefix, exactCodeOnly)
     );
@@ -3174,7 +3223,42 @@ export async function auditProjectDriveFolders(
       const isNameExact = primaryFolder.name.trim() === expectedFolderName;
       const isDbIdSynced = cleanDbFolderId === primaryFolder.id;
 
-      if (dupIds.length > 0) {
+      // Resolve actual parent Span & grandparent Desa folder names to detect WRONG_LOCATION
+      const primaryMeta = directFolderMetaById.get(primaryFolder.id);
+      const actualParentSpanId = primaryMeta?.parents?.[0] || '';
+      const actualParentSpanMeta = actualParentSpanId ? await getDriveFolderMetaCached(actualParentSpanId) : null;
+      const actualParentDesaId = actualParentSpanMeta?.parents?.[0] || '';
+      const actualParentDesaMeta = actualParentDesaId ? await getDriveFolderMetaCached(actualParentDesaId) : null;
+
+      let isWrongLocation = false;
+      if (cleanUploadsRootId && cleanUploadsRootId !== 'guest_bypass' && actualParentSpanId) {
+        if (actualParentSpanId === cleanUploadsRootId) {
+          isWrongLocation = true;
+        } else if (actualParentDesaMeta && actualParentDesaMeta.id === cleanUploadsRootId) {
+          // Folder sits directly under a Desa folder (missing Span folder level)
+          isWrongLocation = true;
+        } else if (actualParentSpanMeta) {
+          const actualSpanKey = normalizeSpanFolderKey(actualParentSpanMeta.name);
+          const actualDesaKey = actualParentDesaMeta ? normalizeDesaFolderKey(actualParentDesaMeta.name) : '';
+          if ((actualDesaKey && actualDesaKey !== cleanDesa) || (actualSpanKey && actualSpanKey !== cleanSpan)) {
+            isWrongLocation = true;
+          }
+        }
+      }
+
+      const locationMetaFields = {
+        actualParentSpanId: actualParentSpanId || undefined,
+        actualParentSpanName: actualParentSpanMeta?.name || undefined,
+        actualParentDesaId: actualParentDesaId || undefined,
+        actualParentDesaName: actualParentDesaMeta?.name || undefined,
+        expectedDesaFolderName,
+        expectedSpanFolderName
+      };
+
+      if (isWrongLocation) {
+        const currentLocText = actualParentDesaMeta
+          ? `${actualParentDesaMeta.name} / ${actualParentSpanMeta?.name || '?'}`
+          : actualParentSpanMeta?.name || 'Root Proyek';
         auditResults.push({
           record: r,
           code: r.CODE || exactCodeOnly,
@@ -3185,6 +3269,25 @@ export async function auditProjectDriveFolders(
           expectedFolderName,
           currentDriveFolderId: primaryFolder.id,
           currentDriveFolderName: primaryFolder.name,
+          ...locationMetaFields,
+          duplicateFolderIds: dupIds,
+          duplicateFolderNames: dupNames,
+          dbFolderValue: rawDbVal,
+          status: 'WRONG_LOCATION',
+          reason: `Folder di Drive masih berada di "${currentLocText}", sedangkan di database sudah masuk "${expectedDesaFolderName} / ${expectedSpanFolderName}". Siap dipindahkan${!isNameExact ? ' & di-rename' : ''}${dupIds.length > 0 ? ' + gabung duplikat' : ''} (ID Folder & seluruh file tetap aman).`
+        });
+      } else if (dupIds.length > 0) {
+        auditResults.push({
+          record: r,
+          code: r.CODE || exactCodeOnly,
+          desa: r.DESA || '-',
+          span: r.SPAN || '-',
+          nobid: r.NOBID || '-',
+          nama: r.NAMA || '-',
+          expectedFolderName,
+          currentDriveFolderId: primaryFolder.id,
+          currentDriveFolderName: primaryFolder.name,
+          ...locationMetaFields,
           duplicateFolderIds: dupIds,
           duplicateFolderNames: dupNames,
           dbFolderValue: rawDbVal,
@@ -3202,6 +3305,7 @@ export async function auditProjectDriveFolders(
           expectedFolderName,
           currentDriveFolderId: primaryFolder.id,
           currentDriveFolderName: primaryFolder.name,
+          ...locationMetaFields,
           duplicateFolderIds: [],
           duplicateFolderNames: [],
           dbFolderValue: rawDbVal,
@@ -3219,6 +3323,7 @@ export async function auditProjectDriveFolders(
           expectedFolderName,
           currentDriveFolderId: primaryFolder.id,
           currentDriveFolderName: primaryFolder.name,
+          ...locationMetaFields,
           duplicateFolderIds: [],
           duplicateFolderNames: [],
           dbFolderValue: rawDbVal,
@@ -3236,11 +3341,12 @@ export async function auditProjectDriveFolders(
           expectedFolderName,
           currentDriveFolderId: primaryFolder.id,
           currentDriveFolderName: primaryFolder.name,
+          ...locationMetaFields,
           duplicateFolderIds: [],
           duplicateFolderNames: [],
           dbFolderValue: rawDbVal,
           status: 'SYNCED',
-          reason: 'ID Folder di database, struktur folder, dan nama <DESA>_<SPAN>_<NOBID>_<NAMA> sudah 100% sesuai.'
+          reason: 'ID Folder di database, lokasi Desa/Span, dan nama <DESA>_<SPAN>_<NOBID>_<NAMA> sudah 100% sesuai.'
         });
       }
     } else if (dbIdBroken) {
@@ -3254,6 +3360,8 @@ export async function auditProjectDriveFolders(
         expectedFolderName,
         currentDriveFolderId: cleanDbFolderId,
         currentDriveFolderName: `ID: ${cleanDbFolderId.slice(0, 12)}... (Tidak Terbaca / Terhapus)`,
+        expectedDesaFolderName,
+        expectedSpanFolderName,
         duplicateFolderIds: [],
         duplicateFolderNames: [],
         dbFolderValue: rawDbVal,
@@ -3271,6 +3379,8 @@ export async function auditProjectDriveFolders(
         expectedFolderName,
         currentDriveFolderId: '',
         currentDriveFolderName: '(Belum Ada ID Folder)',
+        expectedDesaFolderName,
+        expectedSpanFolderName,
         duplicateFolderIds: [],
         duplicateFolderNames: [],
         dbFolderValue: '',
@@ -3394,6 +3504,7 @@ export async function executeUnifiedDriveFolderWorkflow(
   }
 ): Promise<{
   updatedRecords: LandRecord[];
+  movedCount: number;
   renamedCount: number;
   mergedFolderCount: number;
   createdFromZeroCount: number;
@@ -3409,12 +3520,14 @@ export async function executeUnifiedDriveFolderWorkflow(
   const targetIndices: number[] = [];
 
   updatedRecords.forEach((r, idx) => {
+    const uniqueKey = getRecordUniqueKey(r);
     const codeKey = r.CODE || `${normalizeDesaFolderKey(r.DESA)}_${normalizeSpanFolderKey(r.SPAN)}_${sanitizeTextForDrive(r.NOBID)}`;
-    if (selectedCodes.has(codeKey) || selectedCodes.has(r.ID_UNIK)) {
+    if (selectedCodes.has(uniqueKey) || selectedCodes.has(codeKey) || selectedCodes.has(r.ID_UNIK)) {
       targetIndices.push(idx);
     }
   });
 
+  let movedCount = 0;
   let renamedCount = 0;
   let mergedFolderCount = 0;
   let createdFromZeroCount = 0;
@@ -3507,35 +3620,56 @@ export async function executeUnifiedDriveFolderWorkflow(
       if (existingDirectMeta) {
         const primaryId = existingDirectMeta.id;
         let currentName = existingDirectMeta.name || '';
+        let didMove = false;
+        let didRename = false;
 
-        // If the folder is not inside our consolidated spanFolderId yet, move it into spanFolderId
-        if (spanFolderId && existingDirectMeta.parents && !existingDirectMeta.parents.includes(spanFolderId)) {
-          try {
-            const oldParent = existingDirectMeta.parents[0];
-            await fetchWithTimeout(
-              `https://www.googleapis.com/drive/v3/files/${primaryId}?addParents=${encodeURIComponent(spanFolderId)}&removeParents=${encodeURIComponent(oldParent)}&supportsAllDrives=true`,
-              {
-                method: 'PATCH',
-                headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-                body: JSON.stringify({})
-              },
-              12000
-            );
-          } catch {}
+        // If the folder is NOT inside our target consolidated spanFolderId yet (e.g. Desa A -> Desa B),
+        // move it atomically via addParents + removeParents (preserving DRIVE_FOLDER_ID and every file inside!).
+        const currentParents = Array.isArray(existingDirectMeta.parents) ? existingDirectMeta.parents.filter(Boolean) : [];
+        const needsMove = Boolean(spanFolderId && !currentParents.includes(spanFolderId));
+        const needsRename = currentName.trim() !== expectedFolderName;
+
+        if (needsMove && spanFolderId) {
+          const removeParentsParam = currentParents.length > 0 ? `&removeParents=${encodeURIComponent(currentParents.join(','))}` : '';
+          const patchBody: Record<string, string> = needsRename ? { name: expectedFolderName } : {};
+          const moveRes = await fetchWithTimeout(
+            `https://www.googleapis.com/drive/v3/files/${primaryId}?addParents=${encodeURIComponent(spanFolderId)}${removeParentsParam}&supportsAllDrives=true`,
+            {
+              method: 'PATCH',
+              headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify(patchBody)
+            },
+            15000
+          );
+          if (!moveRes.ok) {
+            await handleResponseError(moveRes, `Gagal memindahkan folder "${currentName}" ke DESA ${cleanDesa} / SPAN ${cleanSpan}`);
+          }
+          didMove = true;
+          movedCount++;
+          if (needsRename) {
+            didRename = true;
+            renamedCount++;
+            currentName = expectedFolderName;
+          }
         }
 
-        // Merge any duplicate parcel folders found in the Span into primaryId
+        // Merge any duplicate parcel folders found in the destination Span into primaryId
         const duplicates = matchingInSpan.filter(mf => mf.id !== primaryId);
         for (const dup of duplicates) {
           const merged = await mergeDriveFoldersRecursively(accessToken, primaryId, dup.id);
           if (merged) mergedFolderCount++;
         }
 
-        // Compare folder name with <DESA>_<SPAN>_<NOBID>_<NAMA> and rename if different
-        if (currentName.trim() !== expectedFolderName) {
+        // Compare folder name with <DESA>_<SPAN>_<NOBID>_<NAMA> and rename if different (and not already renamed during move)
+        if (!didRename && currentName.trim() !== expectedFolderName) {
           const ok = await renameFolderInDrive(accessToken, primaryId, expectedFolderName);
-          if (ok) renamedCount++;
-        } else if (duplicates.length === 0) {
+          if (ok) {
+            didRename = true;
+            renamedCount++;
+          }
+        }
+
+        if (!didMove && !didRename && duplicates.length === 0) {
           verifiedSyncedCount++;
         }
 
@@ -3626,12 +3760,299 @@ export async function executeUnifiedDriveFolderWorkflow(
 
   return {
     updatedRecords,
+    movedCount,
     renamedCount,
     mergedFolderCount,
     createdFromZeroCount,
     linkedExistingCount,
     verifiedSyncedCount,
     failedCount
+  };
+}
+
+/**
+ * Moves a single parcel's existing Google Drive folder to the target Desa & Span hierarchy
+ * using Drive API `addParents` + `removeParents`, preserving its exact `DRIVE_FOLDER_ID`
+ * and every uploaded file / subfolder link inside it.
+ * Also renames the folder to `<TARGET_DESA>_<TARGET_SPAN>_<NOBID>_<NAMA>` and merges any
+ * duplicate parcel folder already sitting in the destination Span.
+ */
+export async function moveParcelDriveFolder(
+  accessToken: string,
+  uploadsFolderId: string,
+  record: LandRecord,
+  targetDesaRaw: string,
+  targetSpanRaw: string,
+  options?: {
+    createSubfolders?: boolean;
+    resolvedSpanCache?: Map<string, string>;
+  }
+): Promise<{
+  folderId: string;
+  moved: boolean;
+  renamed: boolean;
+  mergedDuplicates: number;
+  createdNew: boolean;
+  finalFolderName: string;
+  targetDesaFolderName: string;
+  targetSpanFolderName: string;
+}> {
+  const cleanRoot = extractDriveFolderId(uploadsFolderId);
+  if (!cleanRoot || cleanRoot === 'guest_bypass') {
+    throw new Error('ID Folder Utama Berkas Proyek (uploadsFolderId) belum diatur di Manajemen Proyek.');
+  }
+
+  const cleanTargetDesaKey = normalizeDesaFolderKey(targetDesaRaw || record.DESA || 'DESA_LAIN');
+  const cleanTargetSpanKey = normalizeSpanFolderKey(targetSpanRaw || record.SPAN || 'SPAN_LAIN');
+  const targetDesaFolderName = `DESA ${cleanTargetDesaKey}`;
+  const targetSpanFolderName = `SPAN ${cleanTargetSpanKey}`;
+  const compKey = `${cleanTargetDesaKey}__${cleanTargetSpanKey}`;
+
+  const virtualTargetRecord: LandRecord = {
+    ...record,
+    DESA: (targetDesaRaw || record.DESA || '').trim(),
+    SPAN: (targetSpanRaw || record.SPAN || '').trim()
+  };
+  const expectedFolderName = buildSanitizedParcelFolderName(virtualTargetRecord);
+  const cleanNobid = sanitizeTextForDrive(virtualTargetRecord.NOBID || '001');
+  const codePrefix = `${cleanTargetDesaKey}_${cleanTargetSpanKey}_${cleanNobid}_`;
+  const exactCodeOnly = `${cleanTargetDesaKey}_${cleanTargetSpanKey}_${cleanNobid}`;
+
+  let spanFolderId = options?.resolvedSpanCache?.get(compKey) || '';
+  let mergedDuplicates = 0;
+  if (!spanFolderId) {
+    const hierarchy = await consolidateAndResolveDesaSpanHierarchy(
+      accessToken,
+      cleanRoot,
+      virtualTargetRecord.DESA,
+      virtualTargetRecord.SPAN
+    );
+    spanFolderId = hierarchy.spanFolderId;
+    mergedDuplicates += hierarchy.mergedDesaFolders + hierarchy.mergedSpanFolders;
+    options?.resolvedSpanCache?.set(compKey, spanFolderId);
+  }
+
+  const rawDbVal = (record.DRIVE_FOLDER_ID || '').trim();
+  const cleanDbId = rawDbVal ? extractDriveFolderId(rawDbVal) : '';
+
+  let existingMeta: { id: string; name: string; parents?: string[]; trashed?: boolean } | null = null;
+  if (cleanDbId) {
+    const checkRes = await fetchWithTimeout(
+      `https://www.googleapis.com/drive/v3/files/${cleanDbId}?fields=id,name,parents,trashed&supportsAllDrives=true`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      12000
+    );
+    if (checkRes.ok) {
+      const meta = await checkRes.json();
+      if (meta && meta.id && !meta.trashed) {
+        existingMeta = meta;
+      }
+    }
+  }
+
+  // Inspect destination Span for any duplicate folder matching the target parcel
+  const destSubfolders = await listDriveSubfoldersInParent(accessToken, spanFolderId);
+  const matchingInDest = destSubfolders.filter(pf =>
+    doesFolderMatchRecord(pf, virtualTargetRecord, expectedFolderName, codePrefix, exactCodeOnly)
+  );
+
+  let folderId = '';
+  let moved = false;
+  let renamed = false;
+  let createdNew = false;
+
+  if (existingMeta) {
+    folderId = existingMeta.id;
+    const currentParents = Array.isArray(existingMeta.parents) ? existingMeta.parents.filter(Boolean) : [];
+    const needsMove = !currentParents.includes(spanFolderId);
+    const needsRename = (existingMeta.name || '').trim() !== expectedFolderName;
+
+    if (needsMove) {
+      const removeParentsParam = currentParents.length > 0 ? `&removeParents=${encodeURIComponent(currentParents.join(','))}` : '';
+      const patchBody: Record<string, string> = needsRename ? { name: expectedFolderName } : {};
+      const moveRes = await fetchWithTimeout(
+        `https://www.googleapis.com/drive/v3/files/${folderId}?addParents=${encodeURIComponent(spanFolderId)}${removeParentsParam}&supportsAllDrives=true`,
+        {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchBody)
+        },
+        15000
+      );
+      if (!moveRes.ok) {
+        await handleResponseError(moveRes, `Gagal memindahkan folder "${existingMeta.name}" ke ${targetDesaFolderName} / ${targetSpanFolderName}`);
+      }
+      moved = true;
+      if (needsRename) renamed = true;
+    } else if (needsRename) {
+      const ok = await renameFolderInDrive(accessToken, folderId, expectedFolderName);
+      if (ok) renamed = true;
+    }
+
+    // Merge any duplicate parcel folders already sitting in the destination Span into folderId
+    for (const dup of matchingInDest) {
+      if (dup.id !== folderId) {
+        const merged = await mergeDriveFoldersRecursively(accessToken, folderId, dup.id);
+        if (merged) mergedDuplicates++;
+      }
+    }
+  } else if (matchingInDest.length > 0) {
+    const primary = matchingInDest.find(m => m.name.trim() === expectedFolderName) || matchingInDest[0];
+    folderId = primary.id;
+    for (const dup of matchingInDest) {
+      if (dup.id !== folderId) {
+        const merged = await mergeDriveFoldersRecursively(accessToken, folderId, dup.id);
+        if (merged) mergedDuplicates++;
+      }
+    }
+    if (primary.name.trim() !== expectedFolderName) {
+      const ok = await renameFolderInDrive(accessToken, folderId, expectedFolderName);
+      if (ok) renamed = true;
+    }
+  } else {
+    folderId = await findOrCreateFolder(accessToken, expectedFolderName, spanFolderId, record.ID_UNIK);
+    createdNew = true;
+  }
+
+  if (options?.createSubfolders ?? true) {
+    for (const subCat of PARCEL_SUBFOLDERS) {
+      await findOrCreateFolder(accessToken, subCat, folderId);
+    }
+  }
+
+  return {
+    folderId,
+    moved,
+    renamed,
+    mergedDuplicates,
+    createdNew,
+    finalFolderName: expectedFolderName,
+    targetDesaFolderName,
+    targetSpanFolderName
+  };
+}
+
+/**
+ * Admin-only batch relocation of selected parcel Drive folders to a target Desa (and optional target Span).
+ * - If `targetDesa === '__USE_DB__'`, each selected folder is moved to match its ALREADY-EDITED `record.DESA` & `record.SPAN` in DB.
+ * - Otherwise, moves each selected folder to `targetDesa` (and optional `targetSpan` or keeps each record's current `SPAN`),
+ *   and if `updateDatabaseFields` is true, updates `DESA`, optional `SPAN`, and `CODE` in DB while preserving `DRIVE_FOLDER_ID` and all file links.
+ */
+export async function executeBatchMoveParcelFolders(
+  accessToken: string,
+  uploadsFolderId: string,
+  allRecords: LandRecord[],
+  selectedCodes: Set<string>,
+  targetDesa: string,
+  options?: {
+    targetSpan?: string; // Empty or '__KEEP_RECORD_SPAN__' keeps each record's existing SPAN
+    updateDatabaseFields?: boolean;
+    createSubfolders?: boolean;
+    linkFormat?: 'URL' | 'ID';
+    onProgress?: (current: number, total: number, message: string) => void;
+  }
+): Promise<{
+  updatedRecords: LandRecord[];
+  movedCount: number;
+  renamedCount: number;
+  mergedFolderCount: number;
+  createdNewCount: number;
+  alreadyInTargetCount: number;
+  failedCount: number;
+  errors: string[];
+}> {
+  const useDbTarget = targetDesa === '__USE_DB__';
+  const cleanExplicitDesa = useDbTarget ? '' : targetDesa.trim().toUpperCase();
+  const cleanExplicitSpan =
+    !options?.targetSpan || options.targetSpan === '__KEEP_RECORD_SPAN__'
+      ? ''
+      : options.targetSpan.trim().toUpperCase();
+  const updateDatabaseFields = useDbTarget ? false : (options?.updateDatabaseFields ?? true);
+  const createSubfolders = options?.createSubfolders ?? true;
+  const linkFormat = options?.linkFormat ?? 'ID';
+
+  const updatedRecords = [...allRecords];
+  const targetIndices: number[] = [];
+
+  updatedRecords.forEach((r, idx) => {
+    const uniqueKey = getRecordUniqueKey(r);
+    const codeKey = r.CODE || `${normalizeDesaFolderKey(r.DESA)}_${normalizeSpanFolderKey(r.SPAN)}_${sanitizeTextForDrive(r.NOBID)}`;
+    if (selectedCodes.has(uniqueKey) || selectedCodes.has(codeKey) || selectedCodes.has(r.ID_UNIK)) {
+      targetIndices.push(idx);
+    }
+  });
+
+  const resolvedSpanCache = new Map<string, string>();
+  let movedCount = 0;
+  let renamedCount = 0;
+  let mergedFolderCount = 0;
+  let createdNewCount = 0;
+  let alreadyInTargetCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+
+  for (let step = 0; step < targetIndices.length; step++) {
+    const recIdx = targetIndices[step];
+    const r = updatedRecords[recIdx];
+    const destDesa = useDbTarget ? (r.DESA || '').trim() : cleanExplicitDesa;
+    const destSpan = cleanExplicitSpan || (r.SPAN || '').trim();
+
+    options?.onProgress?.(
+      step + 1,
+      targetIndices.length,
+      `Memindahkan (${step + 1}/${targetIndices.length}): No.${r.NOBID || '-'} ${r.NAMA || ''} → DESA ${destDesa} / ${destSpan}...`
+    );
+
+    try {
+      const moveRes = await moveParcelDriveFolder(accessToken, uploadsFolderId, r, destDesa, destSpan, {
+        createSubfolders,
+        resolvedSpanCache
+      });
+
+      if (moveRes.moved) movedCount++;
+      if (moveRes.renamed) renamedCount++;
+      if (moveRes.createdNew) createdNewCount++;
+      mergedFolderCount += moveRes.mergedDuplicates;
+      if (!moveRes.moved && !moveRes.renamed && !moveRes.createdNew && moveRes.mergedDuplicates === 0) {
+        alreadyInTargetCount++;
+      }
+
+      const rawDbVal = (r.DRIVE_FOLDER_ID || '').trim();
+      const finalDbVal =
+        rawDbVal ||
+        (linkFormat === 'URL' ? `https://drive.google.com/drive/folders/${moveRes.folderId}` : moveRes.folderId);
+
+      const nextDesa = updateDatabaseFields && destDesa ? destDesa : r.DESA;
+      const nextSpan = updateDatabaseFields && destSpan ? destSpan : r.SPAN;
+      const nextCode =
+        updateDatabaseFields && (nextDesa !== r.DESA || nextSpan !== r.SPAN)
+          ? buildConsistentParcelCode(nextDesa, nextSpan, r.NOBID || '', r.CODE)
+          : r.CODE;
+
+      updatedRecords[recIdx] = {
+        ...r,
+        DESA: nextDesa,
+        SPAN: nextSpan,
+        CODE: nextCode,
+        DRIVE_FOLDER_ID: finalDbVal,
+        _lastModified: Date.now()
+      };
+    } catch (err: any) {
+      failedCount++;
+      errors.push(`${r.DESA || '-'} No.${r.NOBID || '-'} (${r.NAMA || '-'}): ${err?.message || 'Gagal memindahkan folder'}`);
+      console.error(`Gagal memindahkan folder bidang ${r.CODE || r.NOBID}:`, err);
+    }
+  }
+
+  return {
+    updatedRecords,
+    movedCount,
+    renamedCount,
+    mergedFolderCount,
+    createdNewCount,
+    alreadyInTargetCount,
+    failedCount,
+    errors
   };
 }
 
