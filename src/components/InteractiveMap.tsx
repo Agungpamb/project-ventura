@@ -13,7 +13,8 @@ import {
   loadGeoJSONLayerDoc,
   deleteGeoJSONLayerFromFirestore,
   saveLayerToLocalStorage,
-  loadDeployedDefaultGeoJSONs
+  loadDeployedDefaultGeoJSONs,
+  loadGeoJSONLayersFromSnapshotDocs
 } from '../lib/geojsonStorage';
 import DeleteParcelModal from './DeleteParcelModal';
 import {
@@ -508,8 +509,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
     const unsubscribe = isParentManagedGeoJSON
       ? () => {}
       : onSnapshot(collection(db, 'geojson_layers'), async (snapshot) => {
-          const docPromises = snapshot.docs.map(docSnap => loadGeoJSONLayerDoc(docSnap));
-          const customLayers = await Promise.all(docPromises);
+          const customLayers = await loadGeoJSONLayersFromSnapshotDocs(snapshot.docs);
 
           const mergedMap = new Map<string, LoadedGeoJSON>();
           try {

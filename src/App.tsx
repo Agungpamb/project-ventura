@@ -20,7 +20,8 @@ import {
   saveLayerToLocalStorage,
   removeLayerFromLocalStorage,
   getDriveLayerDocId,
-  loadDeployedDefaultGeoJSONs
+  loadDeployedDefaultGeoJSONs,
+  loadGeoJSONLayersFromSnapshotDocs
 } from './lib/geojsonStorage';
 import {
   extractGoogleDriveFileId,
@@ -1052,8 +1053,7 @@ export default function App() {
     let isMounted = true;
 
     const syncLayers = async (snapshotDocs: any[]) => {
-      const docPromises = snapshotDocs.map(docSnap => loadGeoJSONLayerDoc(docSnap));
-      const customLayers = await Promise.all(docPromises);
+      const customLayers = await loadGeoJSONLayersFromSnapshotDocs(snapshotDocs);
 
       // 1. Fetch default deployed GeoJSON files from /public/geojson/
       const defaultDeployedLayers = await loadDeployedDefaultGeoJSONs();
@@ -3608,6 +3608,7 @@ export default function App() {
     }
 
     const runSync = async () => {
+      let syncStage: 'drive' | 'firestore' = 'drive';
       try {
         // Lightweight modifiedTime check when not forced (automatic background sync)
         if (!force) {
@@ -3704,6 +3705,7 @@ export default function App() {
             updatedAt: nowIso
           };
 
+          syncStage = 'firestore';
           await saveGeoJSONLayerToFirestore(savedLayer);
           saveLayerToLocalStorage(savedLayer);
           newLayers.push(savedLayer);
@@ -3746,12 +3748,23 @@ export default function App() {
       } catch (err: any) {
         console.error("Error syncing GeoJSON from Drive:", err);
         if (!silent) {
+          const rawMsg = String(err?.message || err || '');
+          const isFirestorePermErr =
+            syncStage === 'firestore' &&
+            (err?.code === 'permission-denied' || rawMsg.toLowerCase().includes('missing or insufficient permissions'));
+
+          const displayMsg = isFirestorePermErr
+            ? `File GeoJSON berhasil dibaca dari Google Drive, tetapi gagal disimpan ke Cloud Firestore (Missing or insufficient permissions).\n\nPenyebab: Aturan Firestore Security Rules di Firebase Console proyek "proyek-ventura" belum mengizinkan tulis ke koleksi "geojson_layers".\nSolusi: Buka Firebase Console → proyek-ventura → Firestore Database → Rules → tempel isi file firestore.rules lalu klik Publish.`
+            : syncStage === 'firestore'
+            ? `File GeoJSON berhasil dibaca dari Google Drive, tetapi gagal disimpan ke Cloud Firestore: ${rawMsg}`
+            : `Gagal menarik GeoJSON dari Google Drive: ${rawMsg}`;
+
           setSyncFeedback({
             type: 'error',
-            message: `Gagal menarik GeoJSON dari Google Drive: ${err?.message || err}`,
+            message: displayMsg,
             timestamp: Date.now()
           });
-          alert(`Gagal menarik GeoJSON: ${err?.message || err}`);
+          alert(displayMsg);
         }
       } finally {
         setIsSyncingDriveGeoJSON(prev => (prev === proj.id ? null : prev));

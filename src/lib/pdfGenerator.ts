@@ -6,7 +6,7 @@ import {
 } from '../types';
 import { db } from './firebase';
 import { collection, getDocs } from 'firebase/firestore';
-import { loadGeoJSONLayerDoc } from './geojsonStorage';
+import { loadGeoJSONLayersFromSnapshotDocs } from './geojsonStorage';
 import { getOfficialLogos } from './logoLoader';
 import {
   formatProjectedCoordinate,
@@ -1874,7 +1874,7 @@ export async function generateInventoryPDF(
       // 2. Also attempt to load any Firestore geojson_layers if available
       try {
         const snap = await getDocs(collection(db, 'geojson_layers'));
-        const loadedDocs = await Promise.all(snap.docs.map(d => loadGeoJSONLayerDoc(d).catch(() => null)));
+        const loadedDocs = await loadGeoJSONLayersFromSnapshotDocs(snap.docs);
         loadedDocs.forEach(l => {
           if (l && l.data && Array.isArray(l.data.features) && l.data.features.length > 0) {
             const exists = candidateGeoJSONs.some(c => c.id && c.id === l.id && c.data?.features?.length >= l.data.features.length);
