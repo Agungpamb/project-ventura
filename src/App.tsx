@@ -5960,8 +5960,13 @@ export default function App() {
                     onUpdateRecord={handleUpdateRecord} 
                     onDeleteRecord={handleDeleteRecord}
                     uploadsFolderId={projectUploadsFolderId || undefined}
+                    projects={projects}
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
+                    onSwitchProject={(newId) => {
+                      setActiveProjectId(newId);
+                      localStorage.setItem('project_ventura_active_project_id', newId);
+                    }}
                     inventoryPdfConfig={projects.find(p => p.id === activeProjectId)?.inventoryPdfConfig}
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     initialSelectedRecord={selectedRecordForEdit}

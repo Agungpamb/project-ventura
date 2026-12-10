@@ -17,6 +17,7 @@ import {
 } from '../types';
 import DocUpload from './DocUpload';
 import DeleteParcelModal from './DeleteParcelModal';
+import ParcelInputPreviewMap from './ParcelInputPreviewMap';
 import { type SignatureType } from './SignatureModal';
 import { getOrCreateParcelFolderHierarchy, uploadBase64ImageToDrive } from '../lib/googleApi';
 import { analyzeRecordPlantRepetition, consolidateRepeatedPlantsInRecord, parseInjectedPlantsText } from '../lib/parcelManagement';
@@ -986,6 +987,18 @@ export default function FormInput({
           </div>
         )}
       </div>
+
+      {/* Peta Konteks Bidang + Citra COG + Rotasi Form Invent + Pin + Note Tetangga */}
+      <ParcelInputPreviewMap
+        activeRecord={formData}
+        records={records}
+        loadedGeoJSONs={loadedGeoJSONs}
+        accessToken={accessToken}
+        activeProjectId={activeProjectId}
+        activeProjectName={activeProjectName}
+        activeProject={projects?.find(p => p.id === activeProjectId) || null}
+        onSelectNeighborRecord={(rec) => handleSelectForEdit(rec)}
+      />
 
       {/* Main Form Entry Card */}
       <div className="glass-card rounded-2xl shadow-xl overflow-hidden" id="sip_form_card">
