@@ -424,6 +424,7 @@ export default function ParcelInputPreviewMap({
   const baseTileLayerRef = useRef<L.TileLayer | null>(null);
   const cogLayerRef = useRef<CogDriveGridLayer | null>(null);
   const overlayGroupRef = useRef<L.LayerGroup | null>(null);
+  const selectedHighlightRef = useRef<L.Layer | null>(null);
   const lastAutoZoomKeyRef = useRef<string>('');
 
   // UI states
@@ -1157,8 +1158,13 @@ export default function ParcelInputPreviewMap({
       zoomDelta: 0.5,
       zoomControl: false, // We render upright custom controls outside the rotated container!
       attributionControl: false,
-      scrollWheelZoom: false
+      scrollWheelZoom: false,
+      keyboard: false // Prevent browser focus-scroll jumps inside oversized CSS-rotated container
     });
+    // Strip tabindex on Leaflet container so clicking the map never triggers browser scroll-into-view
+    try {
+      map.getContainer().removeAttribute('tabindex');
+    } catch {}
 
     const tileLayer = L.tileLayer('https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', {
       maxZoom: 21,
@@ -1176,6 +1182,12 @@ export default function ParcelInputPreviewMap({
           map.removeLayer(cogLayerRef.current);
         } catch {}
         cogLayerRef.current = null;
+      }
+      if (selectedHighlightRef.current) {
+        try {
+          map.removeLayer(selectedHighlightRef.current);
+        } catch {}
+        selectedHighlightRef.current = null;
       }
       try {
         map.stop();
@@ -1382,6 +1394,13 @@ export default function ParcelInputPreviewMap({
       const geoLayer = L.geoJSON(item.feature, {
         style: () => style,
         onEachFeature: (_feat, layerObj) => {
+          // Prevent Leaflet's default tabindex="0" on SVG paths from triggering browser focus-scroll jumps
+          layerObj.on('add', () => {
+            try {
+              const el = (layerObj as any).getElement?.();
+              if (el) el.removeAttribute('tabindex');
+            } catch {}
+          });
           if (item.displayLabel && (isNeighbor || isSameSpan)) {
             const labelHtml = isNeighbor
               ? `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; background: rgba(7, 89, 133, 0.94); color: #f0f9ff; border: 1.5px solid #7dd3fc;" class="px-1.5 py-0.5 rounded font-black text-[10px] shadow-md leading-none">${item.displayLabel}</div>`
@@ -1493,6 +1512,7 @@ export default function ParcelInputPreviewMap({
           fillColor: '#f59e0b',
           fillOpacity: showBoundaryFill ? 0.28 : 0.1
         }),
+        interactive: false,
         onEachFeature: (_feat, layerObj) => {
           const activeLabel = activeRecord.NOBID || matchedActiveEntry.displayLabel || '?';
           const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; background: #fbbf24; color: #020617; border: 2px solid #020617;" class="px-2 py-0.5 rounded-md font-black text-[11px] shadow-lg leading-none">★ ${activeLabel}</div>`;
@@ -1546,6 +1566,45 @@ export default function ParcelInputPreviewMap({
     setSelectedNeighborPopup(null);
   }, [matchedActiveEntry?.uid]);
 
+  // Highlight clicked neighbor parcel cleanly on map without moving/jumping the camera
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (selectedHighlightRef.current) {
+      try {
+        map.removeLayer(selectedHighlightRef.current);
+      } catch {}
+      selectedHighlightRef.current = null;
+    }
+
+    if (!isExpanded || !selectedNeighborPopup?.feature) return;
+
+    try {
+      const hl = L.geoJSON(selectedNeighborPopup.feature, {
+        interactive: false,
+        style: () => ({
+          color: '#ffffff',
+          weight: 4,
+          opacity: 1,
+          dashArray: '6 4',
+          fillColor: '#38bdf8',
+          fillOpacity: 0.24
+        })
+      }).addTo(map);
+      selectedHighlightRef.current = hl;
+    } catch {}
+
+    return () => {
+      if (selectedHighlightRef.current && mapRef.current) {
+        try {
+          mapRef.current.removeLayer(selectedHighlightRef.current);
+        } catch {}
+        selectedHighlightRef.current = null;
+      }
+    };
+  }, [isExpanded, selectedNeighborPopup]);
+
   const hasAnyGeoJSON = loadedGeoJSONs.some(l => Array.isArray(l?.data?.features) && l.data.features.length > 0);
   const parcelNeighborsOnly = adjacentNeighbors.filter(n => n.kind === 'parcel');
   const infraNeighborsOnly = adjacentNeighbors.filter(n => n.kind !== 'parcel');
@@ -1578,6 +1637,10 @@ export default function ParcelInputPreviewMap({
           background: transparent !important;
           border: none !important;
           box-shadow: none !important;
+        }
+        .preview-map-viewport .leaflet-interactive:focus,
+        .preview-map-viewport .leaflet-container:focus {
+          outline: none !important;
         }
       `}</style>
       {/* Compact Header Toolbar */}
@@ -1777,7 +1840,10 @@ export default function ParcelInputPreviewMap({
 
       {/* Map Body */}
       {isExpanded && (
-        <div className={`relative w-full ${mapViewportHeightClass} overflow-hidden flex items-center justify-center bg-slate-950`}>
+        <div
+          className={`preview-map-viewport relative w-full ${mapViewportHeightClass} flex items-center justify-center bg-slate-950`}
+          style={{ overflow: 'clip' }}
+        >
           {/* Oversized Rotated Container (exact Form Invent horizontal alignment pattern) */}
           <div
             className="w-[340%] h-[460%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
@@ -1950,20 +2016,17 @@ export default function ParcelInputPreviewMap({
                   : nb.kind === 'water'
                   ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 hover:bg-cyan-500/25'
                   : isSelected
-                  ? 'bg-sky-600 text-white-keep border-sky-400 font-black shadow-sm'
+                  ? 'bg-sky-600 text-white-keep border-sky-400 ring-2 ring-sky-400/50 shadow-sm'
                   : 'bg-sky-500/15 border-sky-500/45 text-sky-300 hover:bg-sky-500/25';
               return (
                 <button
                   key={nb.id}
                   type="button"
                   onClick={() => {
-                    setSelectedNeighborPopup(nb);
-                    if (mapRef.current) {
-                      mapRef.current.panTo([nb.centroid.lat, nb.centroid.lng], { animate: true });
-                    }
+                    setSelectedNeighborPopup(prev => (prev?.id === nb.id ? null : nb));
                   }}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] transition-all cursor-pointer ${chipColor}`}
-                  title={`Klik untuk lihat info • ${nb.nobid} (${nb.nama}) · Arah ${nb.compassDir} (${nb.screenDir} di peta)`}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${chipColor}`}
+                  title={`Klik untuk sorot & lihat info • ${nb.nobid} (${nb.nama}) · Arah ${nb.compassDir} (${nb.screenDir} di peta)`}
                 >
                   <span className="font-mono font-black">
                     {nb.kind === 'parcel' ? `No.${nb.nobid}` : nb.nobid}
