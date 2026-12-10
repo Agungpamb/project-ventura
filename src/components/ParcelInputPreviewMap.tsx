@@ -129,54 +129,136 @@ function wgs84ToWebMercator(lat: number, lng: number): { x: number; y: number } 
   return { x, y };
 }
 
-function normalizeTowerToken(raw: string): { canonicalId: string; displayName: string; sortNum: number } | null {
-  const s = String(raw || '').trim().toUpperCase();
-  if (!s) return null;
-  const tMatch = s.match(/^(?:TOWER\s*|T\.?\s*)(\d+)([A-Z]?)$/i);
-  if (tMatch) {
-    const num = parseInt(tMatch[1], 10);
-    const suf = (tMatch[2] || '').toUpperCase();
-    return { canonicalId: `T${num}${suf}`, displayName: `T.${num}${suf}`, sortNum: num };
+function normalizeTowerToken(raw: any): { canonicalId: string; displayName: string; sortNum: number; suffix: string } | null {
+  if (raw === undefined || raw === null) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+
+  // Check if Gardu Induk (GI)
+  if (/\bgi\b/i.test(str)) {
+    const cleanGi = str.replace(/\s+/g, ' ').trim();
+    const upperGi = cleanGi.toUpperCase();
+    const isStartGi = /jelok|awal|start/i.test(upperGi);
+    return {
+      canonicalId: 'GI_' + upperGi.replace(/[^A-Z0-9]/g, ''),
+      displayName: upperGi,
+      sortNum: isStartGi ? 0 : 99999,
+      suffix: ''
+    };
   }
-  const numOnly = s.match(/^(\d+)([A-Z]?)$/);
-  if (numOnly) {
-    const num = parseInt(numOnly[1], 10);
-    const suf = (numOnly[2] || '').toUpperCase();
-    return { canonicalId: `T${num}${suf}`, displayName: `T.${num}${suf}`, sortNum: num };
+
+  // Match T.40, T02, T-15A, Tower 15A, TWR 1, TPK 1, or plain number 40 (exact match with PetaBidangTanah.tsx)
+  const m = str.match(/^(?:t(?:ower|wr|pk|apak)?[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+  if (m) {
+    const numVal = parseInt(m[1], 10);
+    const numStr = String(isNaN(numVal) ? 0 : numVal);
+    const suffix = (m[2] || '').toUpperCase();
+    return {
+      canonicalId: `T.${numStr}${suffix}`,
+      displayName: `T.${numStr}${suffix}`,
+      sortNum: numVal,
+      suffix
+    };
   }
-  const cleanAlnum = s.replace(/[^A-Z0-9]/g, '');
-  if (!cleanAlnum) return null;
-  const embeddedNum = cleanAlnum.match(/(\d+)/);
-  return {
-    canonicalId: cleanAlnum,
-    displayName: s,
-    sortNum: embeddedNum ? parseInt(embeddedNum[1], 10) : 999999
-  };
+
+  return null;
 }
 
-function parseSpanEndpoints(spanName: string): { canonicalId: string; displayName: string; sortNum: number }[] {
+function parseSpanEndpoints(spanName: string): { canonicalId: string; displayName: string; sortNum: number; suffix: string }[] {
   if (!spanName) return [];
-  const cleaned = String(spanName).trim().toUpperCase().replace(/^SPAN\s+/i, '');
-  const parts = cleaned.split(/\s*(?:-|–|—|_|TO|KE|\/)\s*/i).map(p => p.trim()).filter(Boolean);
-  const endpoints: { canonicalId: string; displayName: string; sortNum: number }[] = [];
-  for (const part of parts) {
-    const tok = normalizeTowerToken(part);
-    if (tok && !endpoints.some(e => e.canonicalId === tok.canonicalId)) {
-      endpoints.push(tok);
+  const cleaned = String(spanName).trim().replace(/^span\s+/i, '').trim();
+  const parts = cleaned
+    .split(/\s*(?:[-–—/]|s\/d|sampai|to|ke)\s*/i)
+    .map(p => p.trim())
+    .filter(Boolean);
+
+  const parsed = parts
+    .map(p => normalizeTowerToken(p))
+    .filter((item): item is NonNullable<ReturnType<typeof normalizeTowerToken>> => item !== null);
+
+  const unique: typeof parsed = [];
+  for (const item of parsed) {
+    if (!unique.some(u => u.canonicalId === item.canonicalId)) {
+      unique.push(item);
     }
   }
-  return endpoints;
+
+  if (unique.length === 2) {
+    unique.sort((a, b) => {
+      if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+      return a.suffix.localeCompare(b.suffix);
+    });
+  }
+  return unique;
+}
+
+function extractTowerCandidateValues(props: any, layer?: LoadedGeoJSON): string[] {
+  if (!props || typeof props !== 'object') return [];
+  const candidates: string[] = [];
+  const pushVal = (v: any) => {
+    if (v === undefined || v === null) return;
+    const s = String(v).trim();
+    if (s && !candidates.includes(s)) candidates.push(s);
+  };
+
+  if (layer?.fieldMapping?.tower) {
+    pushVal(props[layer.fieldMapping.tower]);
+  }
+
+  const propKeys = Object.keys(props);
+  // 1. Explicit tower name/number attributes (exact match first, then substring match; NEVER tapak foundation size or desa!)
+  const explicitKeys = [
+    'towernumb',
+    'tower_numb',
+    'no_tower',
+    'tower_no',
+    'notower',
+    'id_tower',
+    'nomor_tower',
+    'kode_tower',
+    'tower_id',
+    'tower',
+    'twr'
+  ];
+  for (const k of explicitKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase() === k);
+    if (exact) pushVal(props[exact]);
+  }
+  for (const k of explicitKeys) {
+    const partial = propKeys.find(pk => pk.toLowerCase().includes(k) && !/luas|tapak|jarak|tinggi/i.test(pk));
+    if (partial) pushVal(props[partial]);
+  }
+
+  // 2. Number / label / name attributes
+  const secondaryKeys = ['nomer', 'nomor', 'no_twr', 'no', 'kode', 'label', 'namobj', 'nama', 'name'];
+  for (const k of secondaryKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase() === k);
+    if (exact) pushVal(props[exact]);
+  }
+
+  return candidates;
 }
 
 function extractFeatureTowerLabel(props: any, layer?: LoadedGeoJSON): string {
-  if (!props) return '';
-  if (layer?.fieldMapping?.nama && props[layer.fieldMapping.nama]) {
-    return String(props[layer.fieldMapping.nama]).trim();
+  const candidates = extractTowerCandidateValues(props, layer);
+  // Prefer the first candidate that parses as a real tower identifier (e.g. T.1, T.02A, GI ...)
+  for (const val of candidates) {
+    const tok = normalizeTowerToken(val);
+    if (tok) return tok.displayName;
   }
-  return (
-    findPropCaseInsensitive(props, ['tower', 'no_tower', 'notower', 'tapak', 'tiang', 'kode_tower', 'name', 'nama', 'label', 'kode', 'no']) ||
-    ''
-  );
+  return candidates[0] || '';
+}
+
+function alignDirectionWithHint(deg: number, hintDeg: number | null): number {
+  const norm = ((deg % 360) + 360) % 360;
+  if (hintDeg === null) return norm;
+  const diff = Math.abs((((norm - hintDeg) % 360) + 540) % 360 - 180);
+  return diff > 90 ? (norm + 180) % 360 : norm;
+}
+
+function angleDiffMod180(a: number, b: number): number {
+  const d = Math.abs((((a - b) % 180) + 180) % 180);
+  return Math.min(d, 180 - d);
 }
 
 function collectFeatureLngLatCoords(geometry: any): [number, number][] {
@@ -590,52 +672,192 @@ export default function ParcelInputPreviewMap({
     }
   }, [matchedActiveEntry]);
 
-  // Compute automatic horizontal rotation angle (Form Invent style: Tower Kecil Kiri -> Tower Besar Kanan)
+  // Base GeoJSON Rotation from ArcGIS ROTATE / ROTASI attribute (same formula as PetaBidangTanah.tsx)
+  const baseGeojsonRotasi = useMemo<number | null>(() => {
+    const targetDesaNorm = activeDesaNorm || matchedActiveEntry?.desaNorm || '';
+    const targetSpanNorm = activeSpanNorm || matchedActiveEntry?.spanNorm || '';
+
+    const extractRot = (props: any, layer?: LoadedGeoJSON): number | null => {
+      if (!props) return null;
+      const rotKey = layer?.fieldMapping?.rotasi
+        ? props[layer.fieldMapping.rotasi]
+        : findPropCaseInsensitive(props, ['rotasi', 'rotate', 'rotation', 'angle', 'sudut']);
+      if (rotKey === '' || rotKey === null || rotKey === undefined) return null;
+      const rotNum = Number(rotKey);
+      if (!isNaN(rotNum) && rotNum !== 0) {
+        return ((360 - (rotNum % 360)) + 360) % 360;
+      }
+      return null;
+    };
+
+    // 1. Check matched active feature first
+    if (matchedActiveEntry) {
+      const direct = extractRot(matchedActiveEntry.feature?.properties, matchedActiveEntry.layer);
+      if (direct !== null) return direct;
+    }
+
+    // 2. Check other features in the same Desa + Span
+    if (targetDesaNorm || targetSpanNorm) {
+      for (const item of indexedBidangFeatures) {
+        if (
+          (!targetDesaNorm || item.desaNorm === targetDesaNorm) &&
+          (!targetSpanNorm || item.spanNorm === targetSpanNorm)
+        ) {
+          const rot = extractRot(item.feature?.properties, item.layer);
+          if (rot !== null) return rot;
+        }
+      }
+    }
+
+    return null;
+  }, [activeDesaNorm, activeSpanNorm, matchedActiveEntry, indexedBidangFeatures]);
+
+  // Compute automatic horizontal rotation angle (exact PetaBidangTanah.tsx style: Tower Kecil Kiri -> Tower Besar Kanan)
   const autoRotationInfo = useMemo(() => {
     const targetSpanStr = activeRecord.SPAN || matchedActiveEntry?.spanRaw || '';
     const targetDesaNorm = activeDesaNorm || matchedActiveEntry?.desaNorm || '';
     const targetSpanNorm = activeSpanNorm || matchedActiveEntry?.spanNorm || '';
 
-    // 1. Primary: Match Tower Kecil & Tower Besar from Point/Tower GeoJSON layers
-    const endpoints = parseSpanEndpoints(targetSpanStr);
-    if (endpoints.length >= 2) {
-      const foundTowers: Array<{ canonicalId: string; displayName: string; sortNum: number; lat: number; lng: number }> = [];
-      loadedGeoJSONs.forEach(layer => {
-        if (!layer?.data?.features) return;
-        const isTowerLayer = layer.type === 'tower' || /tower|tapak|tiang|titik/i.test(layer.name || '');
-        if (!isTowerLayer) return;
+    // Precompute span parcels principal axis & centroid (used both for cross-line validation and fallback)
+    const spanParcelEntries = targetSpanNorm
+      ? indexedBidangFeatures.filter(
+          item => item.spanNorm === targetSpanNorm && (!targetDesaNorm || item.desaNorm === targetDesaNorm)
+        )
+      : [];
+    const effectiveSpanEntries =
+      spanParcelEntries.length >= 2
+        ? spanParcelEntries
+        : targetSpanNorm
+        ? indexedBidangFeatures.filter(item => item.spanNorm === targetSpanNorm)
+        : matchedActiveEntry
+        ? [matchedActiveEntry]
+        : [];
 
-        layer.data.features.forEach((f: any) => {
-          const gType = f?.geometry?.type || '';
-          if (gType === 'LineString' || gType === 'MultiLineString') return;
-          const label = extractFeatureTowerLabel(f.properties, layer);
-          const tok = normalizeTowerToken(label);
-          if (!tok) return;
-          const ep = endpoints.find(e => e.canonicalId === tok.canonicalId);
-          if (!ep || foundTowers.some(ft => ft.canonicalId === ep.canonicalId)) return;
+    const spanVertsMerc: { x: number; y: number }[] = [];
+    let sumLat = 0;
+    let sumLng = 0;
+    let centroidCount = 0;
+    for (const item of effectiveSpanEntries) {
+      sumLat += item.bbox.centroid.lat;
+      sumLng += item.bbox.centroid.lng;
+      centroidCount++;
+      const step = Math.max(1, Math.floor(item.pts.length / 24));
+      for (let i = 0; i < item.pts.length; i += step) {
+        spanVertsMerc.push(wgs84ToWebMercator(item.pts[i][1], item.pts[i][0]));
+      }
+    }
+    const refCenterLat =
+      centroidCount > 0 ? sumLat / centroidCount : matchedActiveEntry?.bbox.centroid.lat ?? null;
+    const refCenterLng =
+      centroidCount > 0 ? sumLng / centroidCount : matchedActiveEntry?.bbox.centroid.lng ?? null;
 
-          const pts = collectFeatureLngLatCoords(f.geometry);
-          const bb = getFeatureBBoxAndCentroid(pts);
-          if (bb) {
-            foundTowers.push({
-              canonicalId: ep.canonicalId,
-              displayName: ep.displayName,
-              sortNum: ep.sortNum,
-              lat: bb.centroid.lat,
-              lng: bb.centroid.lng
-            });
+    let spanAxisInfo: { deg: number; lengthM: number; aspectRatio: number } | null = null;
+    if (spanVertsMerc.length >= 2) {
+      let maxD = -1;
+      let p1 = spanVertsMerc[0];
+      let p2 = spanVertsMerc[1];
+      const step = Math.max(1, Math.floor(spanVertsMerc.length / 100));
+      for (let i = 0; i < spanVertsMerc.length; i += step) {
+        for (let j = i + 1; j < spanVertsMerc.length; j += step) {
+          const d = Math.hypot(spanVertsMerc[j].x - spanVertsMerc[i].x, spanVertsMerc[j].y - spanVertsMerc[i].y);
+          if (d > maxD) {
+            maxD = d;
+            p1 = spanVertsMerc[i];
+            p2 = spanVertsMerc[j];
           }
+        }
+      }
+      if (maxD > 1e-3) {
+        const ux = (p2.x - p1.x) / maxD;
+        const uy = (p2.y - p1.y) / maxD;
+        let minPerp = Infinity;
+        let maxPerp = -Infinity;
+        for (let i = 0; i < spanVertsMerc.length; i += step) {
+          const perp = -(spanVertsMerc[i].x - p1.x) * uy + (spanVertsMerc[i].y - p1.y) * ux;
+          if (perp < minPerp) minPerp = perp;
+          if (perp > maxPerp) maxPerp = perp;
+        }
+        const widthM = Math.max(1, maxPerp - minPerp);
+        const rawDeg = ((Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI + 360) % 360;
+        spanAxisInfo = {
+          deg: alignDirectionWithHint(rawDeg, baseGeojsonRotasi),
+          lengthM: maxD,
+          aspectRatio: maxD / widthM
+        };
+      }
+    }
+
+    // Collect all tower features once (matching PetaBidangTanah.tsx layer detection)
+    const allTowerFeatures: Array<{
+      lat: number;
+      lng: number;
+      merc: { x: number; y: number };
+      candidates: string[];
+      orderIdx: number;
+    }> = [];
+    let towerOrder = 0;
+    loadedGeoJSONs.forEach(layer => {
+      if (!layer?.data?.features) return;
+      const isTapakLine =
+        layer.type === 'jalur' && /tower|tapak|tiang/i.test(`${layer.name || ''} ${layer.id || ''}`);
+      if (isTapakLine) return;
+      const isTowerLayer =
+        layer.type === 'tower' ||
+        /tower|tapak|tiang|titik|tw/i.test(layer.name || '') ||
+        /tower|tapak|tw/i.test(layer.id || '');
+      if (!isTowerLayer || (layer.type === 'bidang' && !isTowerLayer)) return;
+
+      layer.data.features.forEach((f: any) => {
+        const gType = f?.geometry?.type || '';
+        if (gType === 'LineString' || gType === 'MultiLineString') return;
+        const pts = collectFeatureLngLatCoords(f.geometry);
+        const bb = getFeatureBBoxAndCentroid(pts);
+        if (!bb) return;
+        allTowerFeatures.push({
+          lat: bb.centroid.lat,
+          lng: bb.centroid.lng,
+          merc: wgs84ToWebMercator(bb.centroid.lat, bb.centroid.lng),
+          candidates: extractTowerCandidateValues(f.properties, layer),
+          orderIdx: towerOrder++
         });
       });
+    });
 
-      if (foundTowers.length >= 2) {
-        foundTowers.sort((a, b) => a.sortNum - b.sortNum);
+    // 1. Primary (PetaBidangTanah.tsx exact match): Match Tower Kecil & Tower Besar from Tower layers
+    const endpoints = parseSpanEndpoints(targetSpanStr);
+    if (endpoints.length >= 2 && allTowerFeatures.length >= 2) {
+      const targetIds = new Set(endpoints.map(e => e.canonicalId));
+      const foundTowersMap = new Map<
+        string,
+        { canonicalId: string; displayName: string; sortNum: number; suffix: string; merc: { x: number; y: number } }
+      >();
+
+      for (const tf of allTowerFeatures) {
+        for (const rawVal of tf.candidates) {
+          const tok = normalizeTowerToken(rawVal);
+          if (!tok) continue;
+          if (targetIds.has(tok.canonicalId) && !foundTowersMap.has(tok.canonicalId)) {
+            foundTowersMap.set(tok.canonicalId, {
+              canonicalId: tok.canonicalId,
+              displayName: tok.displayName,
+              sortNum: tok.sortNum,
+              suffix: tok.suffix,
+              merc: tf.merc
+            });
+            break;
+          }
+        }
+      }
+
+      if (foundTowersMap.size >= 2) {
+        const foundTowers = Array.from(foundTowersMap.values()).sort((a, b) => {
+          if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+          return a.suffix.localeCompare(b.suffix);
+        });
         const t1 = foundTowers[0];
         const t2 = foundTowers[foundTowers.length - 1];
-        const m1 = wgs84ToWebMercator(t1.lat, t1.lng);
-        const m2 = wgs84ToWebMercator(t2.lat, t2.lng);
-        const dx = m2.x - m1.x;
-        const dy = m2.y - m1.y;
+        const dx = t2.merc.x - t1.merc.x;
+        const dy = t2.merc.y - t1.merc.y;
         if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6) {
           const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
           return { deg, label: `${t1.displayName} → ${t2.displayName}` };
@@ -643,16 +865,62 @@ export default function ParcelInputPreviewMap({
       }
     }
 
-    // 2. Fallback: Nearest segment in Jalur ROW layer (excluding Line Tapak Tower ☒)
-    if (matchedActiveEntry) {
-      const cLng = matchedActiveEntry.bbox.centroid.lng;
-      const cLat = matchedActiveEntry.bbox.centroid.lat;
-      let bestSeg: { p1: [number, number]; p2: [number, number]; distSq: number } | null = null;
+    // 2. Fallback A: Nearest pair of tower points straddling the active parcel/span (works even when tower labels only store village names)
+    if (refCenterLat !== null && refCenterLng !== null && allTowerFeatures.length >= 2) {
+      const refMerc = wgs84ToWebMercator(refCenterLat, refCenterLng);
+      const nearbyTowers = allTowerFeatures
+        .map(tf => ({
+          ...tf,
+          distM: Math.hypot(tf.merc.x - refMerc.x, tf.merc.y - refMerc.y)
+        }))
+        .filter(tf => tf.distM <= 900)
+        .sort((a, b) => a.distM - b.distM)
+        .slice(0, 8);
+
+      let bestPair: { a: (typeof nearbyTowers)[0]; b: (typeof nearbyTowers)[0]; score: number } | null = null;
+      for (let i = 0; i < nearbyTowers.length; i++) {
+        for (let j = i + 1; j < nearbyTowers.length; j++) {
+          const a = nearbyTowers[i];
+          const b = nearbyTowers[j];
+          const pairDist = Math.hypot(b.merc.x - a.merc.x, b.merc.y - a.merc.y);
+          if (pairDist < 40 || pairDist > 1200) continue;
+          // Check that refMerc lies roughly between tower a and tower b
+          const vax = a.merc.x - refMerc.x;
+          const vay = a.merc.y - refMerc.y;
+          const vbx = b.merc.x - refMerc.x;
+          const vby = b.merc.y - refMerc.y;
+          const dot = (vax * vbx + vay * vby) / (Math.max(1, a.distM) * Math.max(1, b.distM));
+          if (dot > -0.35) continue; // Not on opposite sides of the span
+          const score = a.distM + b.distM;
+          if (!bestPair || score < bestPair.score) {
+            bestPair = { a, b, score };
+          }
+        }
+      }
+
+      if (bestPair) {
+        const first = bestPair.a.orderIdx <= bestPair.b.orderIdx ? bestPair.a : bestPair.b;
+        const second = first === bestPair.a ? bestPair.b : bestPair.a;
+        const rawDeg =
+          ((Math.atan2(second.merc.y - first.merc.y, second.merc.x - first.merc.x) * 180) / Math.PI + 360) % 360;
+        const deg = alignDirectionWithHint(rawDeg, baseGeojsonRotasi);
+        return { deg, label: 'Arah Antar Tower' };
+      }
+    }
+
+    // 3. Fallback B: Nearest long corridor segment in Jalur ROW layer (rejects short horizontal cross-lines / ROW endcaps!)
+    if (refCenterLat !== null && refCenterLng !== null) {
+      const refMerc = wgs84ToWebMercator(refCenterLat, refCenterLng);
+      let bestLongSeg: { deg: number; distM: number; lenM: number } | null = null;
+      let bestAnySeg: { deg: number; distM: number; lenM: number } | null = null;
 
       loadedGeoJSONs.forEach(layer => {
         if (!layer?.data?.features) return;
-        const isTapakLine = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layer.name || '');
-        const isJalur = (layer.type === 'jalur' && !isTapakLine) || (/jalur|as_tower|astower|koridor/i.test(layer.name || '') && !isTapakLine);
+        const nameAndId = `${layer.name || ''} ${layer.id || ''}`;
+        const isTapakLine = layer.type === 'jalur' && /tower|tapak|tiang/i.test(nameAndId);
+        const isJalur =
+          (layer.type === 'jalur' && !isTapakLine) ||
+          (/jalur|as_tower|astower|koridor/i.test(nameAndId) && !isTapakLine);
         if (!isJalur) return;
 
         layer.data.features.forEach((f: any) => {
@@ -665,69 +933,62 @@ export default function ParcelInputPreviewMap({
               const a = line[i];
               const b = line[i + 1];
               if (!a || !b || a.length < 2 || b.length < 2) continue;
-              const dx = Number(b[0]) - Number(a[0]);
-              const dy = Number(b[1]) - Number(a[1]);
-              const lenSq = dx * dx + dy * dy;
-              if (lenSq < 1e-12) continue;
-              const t = Math.max(0, Math.min(1, ((cLng - Number(a[0])) * dx + (cLat - Number(a[1])) * dy) / lenSq));
-              const dSq = Math.pow(cLng - (Number(a[0]) + t * dx), 2) + Math.pow(cLat - (Number(a[1]) + t * dy), 2);
-              if (!bestSeg || dSq < bestSeg.distSq) {
-                bestSeg = { p1: [Number(a[0]), Number(a[1])], p2: [Number(b[0]), Number(b[1])], distSq: dSq };
+              const m1 = wgs84ToWebMercator(Number(a[1]), Number(a[0]));
+              const m2 = wgs84ToWebMercator(Number(b[1]), Number(b[0]));
+              const dx = m2.x - m1.x;
+              const dy = m2.y - m1.y;
+              const lenM = Math.hypot(dx, dy);
+              if (lenM < 1) continue;
+
+              const t = Math.max(0, Math.min(1, ((refMerc.x - m1.x) * dx + (refMerc.y - m1.y) * dy) / (lenM * lenM)));
+              const distM = Math.hypot(refMerc.x - (m1.x + t * dx), refMerc.y - (m1.y + t * dy));
+              const rawDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+
+              // Cross-check against elongated span parcels axis so a perpendicular endcap / cross-line is never picked
+              if (spanAxisInfo && spanAxisInfo.lengthM >= 35 && spanAxisInfo.aspectRatio >= 1.55) {
+                if (angleDiffMod180(rawDeg, spanAxisInfo.deg) > 55) {
+                  continue;
+                }
+              }
+
+              if (lenM >= 35 && (!bestLongSeg || distM < bestLongSeg.distM)) {
+                bestLongSeg = { deg: rawDeg, distM, lenM };
+              }
+              if (!bestAnySeg || distM < bestAnySeg.distM) {
+                bestAnySeg = { deg: rawDeg, distM, lenM };
               }
             }
           }
         });
       });
 
-      if (bestSeg) {
-        const seg = bestSeg as { p1: [number, number]; p2: [number, number]; distSq: number };
-        const m1 = wgs84ToWebMercator(seg.p1[1], seg.p1[0]);
-        const m2 = wgs84ToWebMercator(seg.p2[1], seg.p2[0]);
-        const deg = ((Math.atan2(m2.y - m1.y, m2.x - m1.x) * 180) / Math.PI + 360) % 360;
+      const chosen = (bestLongSeg || bestAnySeg) as { deg: number; distM: number; lenM: number } | null;
+      if (chosen && chosen.distM <= 500) {
+        const deg = alignDirectionWithHint(chosen.deg, baseGeojsonRotasi);
         return { deg, label: 'Arah Jalur ROW' };
       }
     }
 
-    // 3. Fallback: Principal axis of all parcels in the same Span
-    const spanPts: { x: number; y: number }[] = [];
-    if (targetSpanNorm) {
-      indexedBidangFeatures.forEach(item => {
-        if (item.spanNorm === targetSpanNorm && (!targetDesaNorm || item.desaNorm === targetDesaNorm)) {
-          const m = wgs84ToWebMercator(item.bbox.centroid.lat, item.bbox.centroid.lng);
-          spanPts.push(m);
-        }
-      });
-    }
-    // If span has <2 parcels, fall back to active parcel vertices
-    if (spanPts.length < 2 && matchedActiveEntry) {
-      matchedActiveEntry.pts.forEach(([lng, lat]) => {
-        spanPts.push(wgs84ToWebMercator(lat, lng));
-      });
+    // 4. Fallback C: Principal Axis of all parcels in the same Span (exact PetaBidangTanah.tsx SPAN_POLYGON_AXIS)
+    if (spanAxisInfo && spanAxisInfo.lengthM > 5) {
+      return { deg: spanAxisInfo.deg, label: 'Sumbu Span' };
     }
 
-    if (spanPts.length >= 2) {
-      let maxD = -1;
-      let p1 = spanPts[0];
-      let p2 = spanPts[1];
-      const step = Math.max(1, Math.floor(spanPts.length / 80));
-      for (let i = 0; i < spanPts.length; i += step) {
-        for (let j = i + 1; j < spanPts.length; j += step) {
-          const d = Math.hypot(spanPts[j].x - spanPts[i].x, spanPts[j].y - spanPts[i].y);
-          if (d > maxD) {
-            maxD = d;
-            p1 = spanPts[i];
-            p2 = spanPts[j];
-          }
-        }
-      }
-      if (maxD > 1e-6) {
-        const deg = ((Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI + 360) % 360;
-        return { deg, label: 'Sumbu Span' };
-      }
+    // 5. Fallback D: GeoJSON ArcGIS ROTATE attribute
+    if (baseGeojsonRotasi !== null) {
+      return { deg: baseGeojsonRotasi, label: 'Rotasi GIS' };
     }
 
     return { deg: 0, label: 'Utara (0°)' };
-  }, [activeRecord.SPAN, activeDesaNorm, activeSpanNorm, matchedActiveEntry, loadedGeoJSONs, indexedBidangFeatures]);
+  }, [
+    activeRecord.SPAN,
+    activeDesaNorm,
+    activeSpanNorm,
+    matchedActiveEntry,
+    loadedGeoJSONs,
+    indexedBidangFeatures,
+    baseGeojsonRotasi
+  ]);
 
   const effectiveRotationAngle = useMemo(() => {
     if (!autoRotateEnabled) return 0;
@@ -1123,12 +1384,12 @@ export default function ParcelInputPreviewMap({
         onEachFeature: (_feat, layerObj) => {
           if (item.displayLabel && (isNeighbor || isSameSpan)) {
             const labelHtml = isNeighbor
-              ? `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="px-1.5 py-0.5 rounded bg-sky-950/90 border border-sky-300/80 text-sky-200 font-black text-[10px] shadow-md leading-none">${item.displayLabel}</div>`
-              : `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="px-1 py-0.5 rounded bg-slate-950/75 text-slate-200 font-bold text-[9px] leading-none">${item.displayLabel}</div>`;
+              ? `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; background: rgba(7, 89, 133, 0.94); color: #f0f9ff; border: 1.5px solid #7dd3fc;" class="px-1.5 py-0.5 rounded font-black text-[10px] shadow-md leading-none">${item.displayLabel}</div>`
+              : `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; background: rgba(15, 23, 42, 0.84); color: #f1f5f9; border: 1px solid rgba(226, 232, 240, 0.45);" class="px-1 py-0.5 rounded font-bold text-[9px] leading-none">${item.displayLabel}</div>`;
             layerObj.bindTooltip(labelHtml, {
               permanent: true,
               direction: 'center',
-              className: 'bg-transparent border-0 shadow-none p-0 pointer-events-none'
+              className: 'preview-map-clean-tooltip pointer-events-none'
             });
           }
 
@@ -1208,10 +1469,10 @@ export default function ParcelInputPreviewMap({
           L.geoJSON(feat, {
             pointToLayer: (_f, latlng) => {
               const icon = L.divIcon({
-                className: 'bg-transparent border-0',
+                className: 'preview-map-clean-divicon',
                 html: hasLineTapakTower
-                  ? `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;" class="flex items-center justify-center pointer-events-none"><span class="bg-red-600/95 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow border border-white whitespace-nowrap leading-none">${towerLabel}</span></div>`
-                  : `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;" class="flex flex-col items-center justify-center pointer-events-none"><span class="bg-red-600/95 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow border border-white whitespace-nowrap leading-none">${towerLabel}</span></div>`,
+                  ? `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;" class="flex items-center justify-center pointer-events-none"><span style="color: #ffffff;" class="bg-red-600/95 text-white-keep font-black text-[9px] px-1.5 py-0.5 rounded shadow border border-white whitespace-nowrap leading-none">${towerLabel}</span></div>`
+                  : `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;" class="flex flex-col items-center justify-center pointer-events-none"><span style="color: #ffffff;" class="bg-red-600/95 text-white-keep font-black text-[9px] px-1.5 py-0.5 rounded shadow border border-white whitespace-nowrap leading-none">${towerLabel}</span></div>`,
                 iconSize: [44, 18],
                 iconAnchor: [22, 9]
               });
@@ -1234,11 +1495,11 @@ export default function ParcelInputPreviewMap({
         }),
         onEachFeature: (_feat, layerObj) => {
           const activeLabel = activeRecord.NOBID || matchedActiveEntry.displayLabel || '?';
-          const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="px-2 py-0.5 rounded-md bg-amber-400 text-slate-950 font-black text-[11px] shadow-lg border-2 border-slate-950 leading-none">★ ${activeLabel}</div>`;
+          const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; background: #fbbf24; color: #020617; border: 2px solid #020617;" class="px-2 py-0.5 rounded-md font-black text-[11px] shadow-lg leading-none">★ ${activeLabel}</div>`;
           layerObj.bindTooltip(labelHtml, {
             permanent: true,
             direction: 'center',
-            className: 'bg-transparent border-0 shadow-none p-0 pointer-events-none'
+            className: 'preview-map-clean-tooltip pointer-events-none'
           });
         }
       });
@@ -1303,6 +1564,22 @@ export default function ParcelInputPreviewMap({
 
   return (
     <div className={wrapperClass}>
+      <style>{`
+        .preview-map-clean-tooltip {
+          background: transparent !important;
+          border: none !important;
+          box-shadow: none !important;
+          padding: 0 !important;
+        }
+        .preview-map-clean-tooltip::before {
+          display: none !important;
+        }
+        .preview-map-clean-divicon {
+          background: transparent !important;
+          border: none !important;
+          box-shadow: none !important;
+        }
+      `}</style>
       {/* Compact Header Toolbar */}
       <div className="px-3.5 py-2.5 bg-slate-950/90 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -1409,9 +1686,9 @@ export default function ParcelInputPreviewMap({
               <button
                 type="button"
                 onClick={() => setAutoRotateEnabled(prev => !prev)}
-                className={`px-2 py-1 rounded-lg border text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
+                className={`px-2 py-1 rounded-lg border text-[10px] font-extrabold flex items-center gap-1 transition-all cursor-pointer ${
                   autoRotateEnabled
-                    ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                    ? 'bg-sky-500/15 border-sky-500/45 text-sky-300'
                     : 'bg-slate-900 border-white/10 text-slate-400 hover:text-white'
                 }`}
                 title={`Auto-Rotasi Horizontal ala Form Invent (${autoRotationInfo.label}: ${effectiveRotationAngle.toFixed(0)}°)`}
@@ -1597,7 +1874,7 @@ export default function ParcelInputPreviewMap({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="px-1.5 py-0.5 rounded bg-sky-500/25 border border-sky-400/40 text-sky-200 font-black font-mono text-[10px]">
+                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 font-black font-mono text-[10px]">
                       No. {selectedNeighborPopup.nobid}
                     </span>
                     <span className="text-[10px] font-bold text-slate-400">
@@ -1634,7 +1911,7 @@ export default function ParcelInputPreviewMap({
                       setSelectedNeighborPopup(null);
                     }
                   }}
-                  className="mt-2.5 w-full py-1.5 px-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-[10px] flex items-center justify-center gap-1 transition-all cursor-pointer"
+                  className="mt-2.5 w-full py-1.5 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white-keep font-black text-[10px] flex items-center justify-center gap-1 transition-all cursor-pointer shadow-sm"
                 >
                   <ExternalLink className="w-3 h-3" />
                   <span>Buka Bidang Ini di Form</span>
@@ -1669,12 +1946,12 @@ export default function ParcelInputPreviewMap({
               const isSelected = selectedNeighborPopup?.id === nb.id;
               const chipColor =
                 nb.kind === 'road'
-                  ? 'bg-rose-500/15 border-rose-400/35 text-rose-200 hover:bg-rose-500/25'
+                  ? 'bg-rose-500/15 border-rose-500/45 text-rose-300 hover:bg-rose-500/25'
                   : nb.kind === 'water'
-                  ? 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200 hover:bg-cyan-500/25'
+                  ? 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 hover:bg-cyan-500/25'
                   : isSelected
-                  ? 'bg-sky-500 text-slate-950 border-sky-300 font-black'
-                  : 'bg-sky-500/15 border-sky-400/35 text-sky-100 hover:bg-sky-500/25';
+                  ? 'bg-sky-600 text-white-keep border-sky-400 font-black shadow-sm'
+                  : 'bg-sky-500/15 border-sky-500/45 text-sky-300 hover:bg-sky-500/25';
               return (
                 <button
                   key={nb.id}
@@ -1685,15 +1962,15 @@ export default function ParcelInputPreviewMap({
                       mapRef.current.panTo([nb.centroid.lat, nb.centroid.lng], { animate: true });
                     }
                   }}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] transition-all cursor-pointer ${chipColor}`}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] transition-all cursor-pointer ${chipColor}`}
                   title={`Klik untuk lihat info • ${nb.nobid} (${nb.nama}) · Arah ${nb.compassDir} (${nb.screenDir} di peta)`}
                 >
                   <span className="font-mono font-black">
                     {nb.kind === 'parcel' ? `No.${nb.nobid}` : nb.nobid}
                   </span>
-                  <span className="opacity-70">·</span>
-                  <span className="font-bold max-w-[130px] truncate">{nb.nama}</span>
-                  <span className="text-[9px] opacity-80 font-semibold">
+                  <span className="opacity-75">·</span>
+                  <span className="font-extrabold max-w-[160px] truncate">{nb.nama}</span>
+                  <span className="text-[10px] opacity-85 font-bold">
                     ({nb.compassDir})
                   </span>
                 </button>
