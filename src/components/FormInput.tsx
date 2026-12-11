@@ -19,7 +19,7 @@ import DocUpload from './DocUpload';
 import DeleteParcelModal from './DeleteParcelModal';
 import ParcelInputPreviewMap from './ParcelInputPreviewMap';
 import { type SignatureType } from './SignatureModal';
-import { getOrCreateParcelFolderHierarchy, uploadBase64ImageToDrive } from '../lib/googleApi';
+import { getOrCreateParcelFolderHierarchy, uploadBase64ImageToDrive, archiveReplacedParcelFiles } from '../lib/googleApi';
 import { analyzeRecordPlantRepetition, consolidateRepeatedPlantsInRecord, parseInjectedPlantsText } from '../lib/parcelManagement';
 
 const PREDEFINED_PENUTUP_LAHAN = [
@@ -250,6 +250,7 @@ export default function FormInput({
 
   // Signature handler: immediately updates form state and uploads transparent PNG to Drive subfolder if connected
   const handleSaveSignature = async (type: SignatureType, dataUrl: string) => {
+    const previousUrl = (formData as any)[type] as string | undefined;
     // 1. Immediately update local state
     setFormData(prev => ({ ...prev, [type]: dataUrl }));
 
@@ -271,6 +272,16 @@ export default function FormInput({
           formData,
           hierarchy.targetFolderId
         );
+
+        // Archive previous signature/stamp file (if any) into sibling folder "5. Arsip"
+        await archiveReplacedParcelFiles({
+          accessToken,
+          parcelFolderId: hierarchy.parcelFolderId,
+          targetFolderId: hierarchy.targetFolderId,
+          newFileId: uploadRes.fileId,
+          docTypeTag: type,
+          previousFileUrl: previousUrl
+        });
 
         setFormData(prev => ({
           ...prev,

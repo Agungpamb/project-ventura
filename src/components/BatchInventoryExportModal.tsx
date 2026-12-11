@@ -24,7 +24,9 @@ import {
   buildSanitizedFileName,
   findOrCreateFolder,
   getOrCreateParcelFolderHierarchy,
-  uploadFileToDrive
+  uploadFileToDrive,
+  archiveReplacedParcelFiles,
+  PARCEL_ARCHIVE_SUBFOLDER
 } from '../lib/googleApi';
 
 interface BatchInventoryExportModalProps {
@@ -421,6 +423,15 @@ export default function BatchInventoryExportModal({
             hierarchy.targetFolderId
           );
 
+          // Archive any older Form Invent PDF into sibling "5. Arsip"
+          const archiveRes = await archiveReplacedParcelFiles({
+            accessToken: validToken,
+            parcelFolderId: hierarchy.parcelFolderId,
+            targetFolderId: hierarchy.targetFolderId,
+            newFileId: uploadRes.fileId,
+            docTypeTag: 'FORM_INVENT'
+          });
+
           // Persist DRIVE_FOLDER_ID if newly created / missing
           if (onUpdateRecord && hierarchy.parcelFolderId && rec.DRIVE_FOLDER_ID !== hierarchy.parcelFolderId) {
             try {
@@ -439,7 +450,10 @@ export default function BatchInventoryExportModal({
             [key]: {
               status: 'success',
               fileName: pdfFileName,
-              message: 'Tersimpan di "4. Form Invent"',
+              message:
+                archiveRes.archivedCount > 0
+                  ? `Tersimpan di "4. Form Invent" (${archiveRes.archivedCount} lama → ${PARCEL_ARCHIVE_SUBFOLDER})`
+                  : 'Tersimpan di "4. Form Invent"',
               driveFileUrl: uploadRes?.webViewLink || undefined,
               driveFolderUrl: hierarchy.targetFolderId
                 ? `https://drive.google.com/drive/folders/${hierarchy.targetFolderId}`

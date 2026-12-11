@@ -18,7 +18,9 @@ import {
   buildSanitizedFileName,
   findOrCreateFolder,
   getOrCreateParcelFolderHierarchy,
-  uploadFileToDrive
+  uploadFileToDrive,
+  archiveReplacedParcelFiles,
+  PARCEL_ARCHIVE_SUBFOLDER
 } from '../lib/googleApi';
 
 interface InventoryFormExportModalProps {
@@ -185,6 +187,15 @@ export default function InventoryFormExportModal({
         hierarchy.targetFolderId
       );
 
+      // 4b. Archive any older Form Invent PDF into sibling "5. Arsip"
+      const archiveRes = await archiveReplacedParcelFiles({
+        accessToken: validToken,
+        parcelFolderId: hierarchy.parcelFolderId,
+        targetFolderId: hierarchy.targetFolderId,
+        newFileId: uploadRes.fileId,
+        docTypeTag: 'FORM_INVENT'
+      });
+
       // 5. Persist DRIVE_FOLDER_ID if changed/missing
       if (onUpdateRecord && hierarchy.parcelFolderId && record.DRIVE_FOLDER_ID !== hierarchy.parcelFolderId) {
         try {
@@ -197,9 +208,14 @@ export default function InventoryFormExportModal({
         }
       }
 
+      const archiveNote =
+        archiveRes.archivedCount > 0
+          ? ` (${archiveRes.archivedCount} versi lama otomatis dipindahkan ke "${PARCEL_ARCHIVE_SUBFOLDER}")`
+          : '';
+
       setFeedback({
         type: 'success',
-        text: `Berhasil! "${pdfFileName}" sudah tersimpan ke Google Drive (Subfolder 4. Form Invent).`,
+        text: `Berhasil! "${pdfFileName}" sudah tersimpan ke Google Drive (Subfolder 4. Form Invent).${archiveNote}`,
         driveFileUrl: uploadRes?.webViewLink || undefined,
         driveFolderUrl: hierarchy.targetFolderId
           ? `https://drive.google.com/drive/folders/${hierarchy.targetFolderId}`

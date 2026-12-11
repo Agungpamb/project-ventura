@@ -678,82 +678,103 @@ export async function saveRecordToSpreadsheet(
 /**
  * Searches for a folder or creates it under the specified parent.
  */
+// In-flight & session cache for Google Drive folder lookups so parallel uploads never create duplicate folders
+// and repeated uploads for the same Desa/Span/Bidang/Subfolder skip redundant Drive API round-trips.
+const driveFolderLookupCache = new Map<string, Promise<string>>();
+
+export function clearDriveFolderCache(): void {
+  driveFolderLookupCache.clear();
+}
+
 export async function findOrCreateFolder(
   accessToken: string,
   folderName: string,
   parentId?: string,
   idUnik?: string
 ): Promise<string> {
-  try {
-    const validParentId = parentId && /^[a-zA-Z0-9_-]{15,60}$/.test(parentId.trim()) ? parentId.trim() : undefined;
-    const parentQuery = validParentId ? `'${validParentId}' in parents` : "'root' in parents";
-    const escapedFolderName = folderName.replace(/'/g, "\\'");
-    let query = `name='${escapedFolderName}' and mimeType='application/vnd.google-apps.folder' and ${parentQuery} and trashed=false`;
-    
-    // If idUnik is provided, search by either clean folderName OR legacy idUnik prefix so existing folders are found and healed
-    if (idUnik) {
-      const escapedIdUnik = idUnik.replace(/'/g, "\\'");
-      query = `(name='${escapedFolderName}' or name contains '${escapedIdUnik}') and mimeType='application/vnd.google-apps.folder' and ${parentQuery} and trashed=false`;
-    }
-    
-    const response = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name, description, appProperties)`, {
-      headers: { Authorization: `Bearer ${accessToken}` }
-    });
-    
-    if (!response.ok) {
-      await handleResponseError(response, "Gagal mencari folder");
-    }
-    
-    const data = await response.json();
-    if (data.files && data.files.length > 0) {
-      const folderId = data.files[0].id;
-      const currentName = data.files[0].name || "";
-      const expectedName = folderName;
-      
-      // If the folder name is outdated or still has a legacy ID-..._ prefix, rename it on the fly to the clean name!
-      if (currentName !== expectedName) {
-        try {
-          await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${folderId}`, {
-            method: 'PATCH',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ name: expectedName })
-          });
-        } catch (renameErr) {
-          console.warn("Failed to rename folder, continuing anyway:", renameErr);
-        }
-      }
-      return folderId;
-    }
-    
-    // Create the folder using the clean folderName directly (without ID prefix)
-    const finalFolderName = folderName;
-    const createResponse = await fetchWithTimeout('https://www.googleapis.com/drive/v3/files', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        name: finalFolderName,
-        mimeType: 'application/vnd.google-apps.folder',
-        parents: validParentId ? [validParentId] : ['root'],
-        ...(idUnik ? { appProperties: { idUnik } } : {})
-      })
-    });
-    
-    if (!createResponse.ok) {
-      await handleResponseError(createResponse, "Gagal membuat folder baru");
-    }
-    
-    const folder = await createResponse.json();
-    return folder.id;
-  } catch (err) {
-    console.error("Error findOrCreateFolder:", err);
-    throw err;
+  const validParentId = parentId && /^[a-zA-Z0-9_-]{15,60}$/.test(parentId.trim()) ? parentId.trim() : undefined;
+  const cacheKey = `${validParentId || 'root'}::${folderName.trim().toLowerCase()}::${(idUnik || '').trim().toLowerCase()}`;
+
+  const cachedPromise = driveFolderLookupCache.get(cacheKey);
+  if (cachedPromise) {
+    return cachedPromise;
   }
+
+  const lookupPromise = (async () => {
+    try {
+      const parentQuery = validParentId ? `'${validParentId}' in parents` : "'root' in parents";
+      const escapedFolderName = folderName.replace(/'/g, "\\'");
+      let query = `name='${escapedFolderName}' and mimeType='application/vnd.google-apps.folder' and ${parentQuery} and trashed=false`;
+
+      // If idUnik is provided, search by either clean folderName OR legacy idUnik prefix so existing folders are found and healed
+      if (idUnik) {
+        const escapedIdUnik = idUnik.replace(/'/g, "\\'");
+        query = `(name='${escapedFolderName}' or name contains '${escapedIdUnik}') and mimeType='application/vnd.google-apps.folder' and ${parentQuery} and trashed=false`;
+      }
+
+      const response = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name, description, appProperties)`, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+
+      if (!response.ok) {
+        await handleResponseError(response, "Gagal mencari folder");
+      }
+
+      const data = await response.json();
+      if (data.files && data.files.length > 0) {
+        const folderId = data.files[0].id;
+        const currentName = data.files[0].name || "";
+        const expectedName = folderName;
+
+        // If the folder name is outdated or still has a legacy ID-..._ prefix, rename it on the fly to the clean name!
+        if (currentName !== expectedName) {
+          try {
+            await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${folderId}`, {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({ name: expectedName })
+            });
+          } catch (renameErr) {
+            console.warn("Failed to rename folder, continuing anyway:", renameErr);
+          }
+        }
+        return folderId;
+      }
+
+      // Create the folder using the clean folderName directly (without ID prefix)
+      const finalFolderName = folderName;
+      const createResponse = await fetchWithTimeout('https://www.googleapis.com/drive/v3/files', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          name: finalFolderName,
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: validParentId ? [validParentId] : ['root'],
+          ...(idUnik ? { appProperties: { idUnik } } : {})
+        })
+      });
+
+      if (!createResponse.ok) {
+        await handleResponseError(createResponse, "Gagal membuat folder baru");
+      }
+
+      const folder = await createResponse.json();
+      return folder.id;
+    } catch (err) {
+      driveFolderLookupCache.delete(cacheKey);
+      console.error("Error findOrCreateFolder:", err);
+      throw err;
+    }
+  })();
+
+  driveFolderLookupCache.set(cacheKey, lookupPromise);
+  return lookupPromise;
 }
 
 /**
@@ -846,6 +867,7 @@ export async function renameFolderInDrive(
       },
       body: JSON.stringify({ name: newName })
     });
+    if (res.ok) clearDriveFolderCache();
     return res.ok;
   } catch (e) {
     console.warn("Failed to rename folder in Drive:", e);
@@ -914,7 +936,7 @@ export async function uploadFileToDrive(
         'Content-Type': `multipart/related; boundary=${boundary}`
       },
       body: multipartRequestBody
-    }, 15000);
+    }, 60000);
     
     if (!response.ok && validFolderId) {
       console.warn("Upload with parent folder failed, retrying without parent folder...");
@@ -936,7 +958,7 @@ export async function uploadFileToDrive(
           'Content-Type': `multipart/related; boundary=${boundary}`
         },
         body: retryBody
-      }, 15000);
+      }, 60000);
     }
 
     if (!response.ok) {
@@ -967,6 +989,266 @@ export const PARCEL_SUBFOLDERS: ParcelSubfolderCategory[] = [
   '3. Dokumen',
   '4. Form Invent'
 ];
+
+export const PARCEL_ARCHIVE_SUBFOLDER = '5. Arsip';
+
+/**
+ * Extracts a Google Drive file ID from common Drive URLs or a raw Drive ID string.
+ */
+export function extractDriveFileIdFromUrl(urlOrId?: string | null): string | null {
+  if (!urlOrId || typeof urlOrId !== 'string') return null;
+  const trimmed = urlOrId.trim();
+  if (!trimmed || trimmed.startsWith('data:')) return null;
+  if (/^[a-zA-Z0-9_-]{15,60}$/.test(trimmed)) return trimmed;
+
+  const patterns = [
+    /\/file\/d\/([a-zA-Z0-9_-]{15,60})/,
+    /\/d\/([a-zA-Z0-9_-]{15,60})/,
+    /[?&]id=([a-zA-Z0-9_-]{15,60})/
+  ];
+  for (const re of patterns) {
+    const m = trimmed.match(re);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+function doesDriveFileNameMatchDocTag(fileName: string, docTypeTag: string): boolean {
+  if (!fileName || !docTypeTag) return false;
+  const upper = fileName.trim().toUpperCase();
+  // Never match files that are already tagged as archived
+  if (upper.startsWith('[ARSIP_')) return false;
+
+  const cleanTag = sanitizeTextForDrive(docTypeTag);
+  if (!cleanTag) return false;
+
+  if (cleanTag === 'DOKUMENTASI_BIDANG') {
+    return (
+      (upper.startsWith('DOKUMENTASI_BIDANG_') && !/^DOKUMENTASI_BIDANG_[23](_|\.)/.test(upper)) ||
+      (upper.startsWith('BIDANG_1_') && !upper.startsWith('BIDANG_1_RAW_'))
+    );
+  }
+  if (cleanTag === 'DOKUMENTASI_BIDANG_2') {
+    return upper.startsWith('DOKUMENTASI_BIDANG_2_') || upper.startsWith('BIDANG_2_');
+  }
+  if (cleanTag === 'DOKUMENTASI_BIDANG_3') {
+    return upper.startsWith('DOKUMENTASI_BIDANG_3_') || upper.startsWith('BIDANG_3_');
+  }
+  if (cleanTag === 'WAJAH_PEMILIK') {
+    return upper.startsWith('WAJAH_PEMILIK_') || upper.startsWith('WAJAH_PATOK_');
+  }
+  if (cleanTag.startsWith('PERALIHAN_')) {
+    return upper.startsWith('PERALIHAN_');
+  }
+  if (cleanTag === 'FORM_INVENT') {
+    return upper.startsWith('FORM_INVENT_') || upper.startsWith('FORM_INVENT.') || upper.includes('FORM_INVENT');
+  }
+  return upper.startsWith(`${cleanTag}_`) || upper.startsWith(`${cleanTag}.`);
+}
+
+function buildArchiveTimestampPrefix(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `[ARSIP_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}]`;
+}
+
+/**
+ * Automatically moves replaced older files of the same slot/type into sibling folder "5. Arsip"
+ * inside the parcel's Drive folder AFTER the new file has been uploaded safely.
+ * Works across all categories (1. Foto, 2. Berkas, 3. Dokumen, 4. Form Invent), even if the owner's name changed.
+ */
+export async function archiveReplacedParcelFiles(params: {
+  accessToken: string;
+  parcelFolderId: string;
+  targetFolderId: string;
+  newFileId: string;
+  docTypeTag: string;
+  previousFileUrl?: string | null;
+}): Promise<{ archivedCount: number; archiveFolderId: string | null }> {
+  const { accessToken, parcelFolderId, targetFolderId, newFileId, docTypeTag, previousFileUrl } = params;
+  if (!accessToken || !parcelFolderId || !targetFolderId || !newFileId) {
+    return { archivedCount: 0, archiveFolderId: null };
+  }
+
+  try {
+    const prevFileId = extractDriveFileIdFromUrl(previousFileUrl);
+    const toArchive = new Map<string, { id: string; name: string; parents: string[] }>();
+
+    // 1. Scan target category folder for older files matching the same slot tag or previous file ID
+    const listQuery = `'${targetFolderId}' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false`;
+    const listRes = await fetchWithTimeout(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(listQuery)}&fields=files(id,name,parents)&pageSize=100`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      15000
+    );
+
+    if (listRes.ok) {
+      const listData = await listRes.json();
+      const files: Array<{ id: string; name?: string; parents?: string[] }> = listData.files || [];
+      for (const f of files) {
+        if (!f.id || f.id === newFileId) continue;
+        const isPrevId = prevFileId && f.id === prevFileId;
+        const isMatchingTag = doesDriveFileNameMatchDocTag(f.name || '', docTypeTag);
+        if (isPrevId || isMatchingTag) {
+          toArchive.set(f.id, {
+            id: f.id,
+            name: f.name || 'FILE_LAMA',
+            parents: Array.isArray(f.parents) && f.parents.length > 0 ? f.parents : [targetFolderId]
+          });
+        }
+      }
+    }
+
+    // 2. If previousFileUrl points to a file inside parcelFolderId (e.g. older flat folder layout), also check it directly
+    if (prevFileId && prevFileId !== newFileId && !toArchive.has(prevFileId)) {
+      try {
+        const prevRes = await fetchWithTimeout(
+          `https://www.googleapis.com/drive/v3/files/${prevFileId}?fields=id,name,parents,trashed`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+          10000
+        );
+        if (prevRes.ok) {
+          const prevMeta = await prevRes.json();
+          const prevParents: string[] = Array.isArray(prevMeta.parents) ? prevMeta.parents : [];
+          if (
+            prevMeta.id &&
+            !prevMeta.trashed &&
+            (prevParents.includes(targetFolderId) || prevParents.includes(parcelFolderId))
+          ) {
+            toArchive.set(prevMeta.id, {
+              id: prevMeta.id,
+              name: prevMeta.name || 'FILE_LAMA',
+              parents: prevParents
+            });
+          }
+        }
+      } catch {
+        // Ignore if old file was already deleted or inaccessible
+      }
+    }
+
+    if (toArchive.size === 0) {
+      return { archivedCount: 0, archiveFolderId: null };
+    }
+
+    // 3. Lazily create/resolve sibling folder "5. Arsip" inside parcelFolderId (cached & deduped)
+    const archiveFolderId = await findOrCreateFolder(accessToken, PARCEL_ARCHIVE_SUBFOLDER, parcelFolderId);
+    const tsPrefix = buildArchiveTimestampPrefix();
+    let archivedCount = 0;
+
+    for (const file of toArchive.values()) {
+      if (file.parents.includes(archiveFolderId)) continue;
+      const removeParents = file.parents.join(',');
+      const archivedName = file.name.toUpperCase().startsWith('[ARSIP_')
+        ? file.name
+        : `${tsPrefix} ${file.name}`;
+
+      try {
+        const moveUrl = `https://www.googleapis.com/drive/v3/files/${file.id}?addParents=${encodeURIComponent(archiveFolderId)}&removeParents=${encodeURIComponent(removeParents)}&fields=id,name,parents`;
+        const moveRes = await fetchWithTimeout(
+          moveUrl,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ name: archivedName })
+          },
+          15000
+        );
+        if (moveRes.ok) {
+          archivedCount++;
+        } else {
+          console.warn(`Gagal memindahkan file lama ${file.name} ke 5. Arsip:`, await moveRes.text());
+        }
+      } catch (moveErr) {
+        console.warn(`Error arsipkan file lama ${file.name}:`, moveErr);
+      }
+    }
+
+    return { archivedCount, archiveFolderId };
+  } catch (err) {
+    console.warn("archiveReplacedParcelFiles gagal (non-fatal):", err);
+    return { archivedCount: 0, archiveFolderId: null };
+  }
+}
+
+/**
+ * Compresses large field photos (JPEG/PNG) in-browser before Drive upload.
+ * Never touches PDFs, transparent signatures, or already-small images.
+ */
+export async function compressPhotoFileForUpload(
+  file: File,
+  options?: { maxDimension?: number; quality?: number; minSizeBytes?: number }
+): Promise<File> {
+  const maxDimension = options?.maxDimension ?? 1800;
+  const quality = options?.quality ?? 0.82;
+  const minSizeBytes = options?.minSizeBytes ?? 450 * 1024; // Skip files already < 450 KB
+
+  if (!file || !file.type.startsWith('image/') || file.size < minSizeBytes) {
+    return file;
+  }
+
+  return new Promise<File>((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (width <= 0 || height <= 0) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        if (width > maxDimension || height > maxDimension) {
+          const ratio = Math.min(maxDimension / width, maxDimension / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            if (!blob || blob.size >= file.size * 0.92) {
+              resolve(file);
+              return;
+            }
+            const baseName = file.name.replace(/\.[^.]+$/, '');
+            const compressed = new File([blob], `${baseName}.jpg`, {
+              type: 'image/jpeg',
+              lastModified: Date.now()
+            });
+            resolve(compressed);
+          },
+          'image/jpeg',
+          quality
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
+}
 
 /**
  * Maps document tag/type to one of the 4 standard Google Drive subfolders

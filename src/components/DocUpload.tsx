@@ -1,8 +1,9 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   FileText, Upload, CheckCircle2, AlertCircle, ExternalLink, 
   Search, Loader2, FolderOpen, Info, ShieldAlert, MapPin, Check,
-  FileDown, Cloud, PenTool, Trash2, Layers, FolderCheck, Image as ImageIcon
+  FileDown, Cloud, PenTool, Trash2, Layers, FolderCheck, Image as ImageIcon,
+  X, Archive, Zap, RefreshCw, Images
 } from 'lucide-react';
 import { type LandRecord, type InventoryFormPdfConfig } from '../types';
 import { 
@@ -10,10 +11,12 @@ import {
   uploadFileToDrive, 
   getOrCreateParcelFolderHierarchy, 
   getCategoryForDocType,
-  uploadBase64ImageToDrive,
   buildSanitizedFileName,
+  archiveReplacedParcelFiles,
+  compressPhotoFileForUpload,
   type ParcelSubfolderCategory,
-  PARCEL_SUBFOLDERS
+  PARCEL_SUBFOLDERS,
+  PARCEL_ARCHIVE_SUBFOLDER
 } from '../lib/googleApi';
 import { generateInventoryPDF, getVendorPresetDefaults } from '../lib/pdfGenerator';
 import { getCoordinateProjectionOption } from '../lib/geoUtils';
@@ -63,6 +66,28 @@ interface DocTypeConfig {
   description: string;
   docType: DocType;
   isSignature?: boolean;
+}
+
+interface StagedSlotFile {
+  file: File;
+  previewUrl: string | null;
+  addedAt: number;
+}
+
+interface SlotUploadStatus {
+  state: 'idle' | 'queued' | 'uploading' | 'done' | 'error';
+  message?: string;
+  archivedCount?: number;
+}
+
+const COMPRESS_PREF_KEY = 'ventura_doc_upload_auto_compress';
+const MAX_PARALLEL_UPLOADS = 3;
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export default function DocUpload({ 
@@ -127,10 +152,49 @@ export default function DocUpload({
     return Array.from(new Set(nobids)).sort();
   }, [records, selectedDesa, selectedSpan]);
 
-  // Loading and error states
-  const [uploadingType, setUploadingType] = useState<DocType | null>(null);
+  // Loading, staging, parallel upload & drag-drop states
+  const [stagedFiles, setStagedFiles] = useState<Partial<Record<DocType, StagedSlotFile>>>({});
+  const [slotStatuses, setSlotStatuses] = useState<Partial<Record<DocType, SlotUploadStatus>>>({});
+  const [isBatchUploading, setIsBatchUploading] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ total: number; completed: number; failed: number; archivedTotal: number }>({
+    total: 0,
+    completed: 0,
+    failed: 0,
+    archivedTotal: 0
+  });
+  const [dragOverSlot, setDragOverSlot] = useState<DocType | null>(null);
+  const [dragOverPhotoBulk, setDragOverPhotoBulk] = useState(false);
+  const [autoCompressPhotos, setAutoCompressPhotos] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(COMPRESS_PREF_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [isDownloadingPDF, setIsDownloadingPDF] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const stagedFilesRef = useRef(stagedFiles);
+  stagedFilesRef.current = stagedFiles;
+
+  // Revoke any object URLs on unmount
+  useEffect(() => {
+    return () => {
+      (Object.values(stagedFilesRef.current) as Array<StagedSlotFile | undefined>).forEach((item) => {
+        if (item?.previewUrl) {
+          try { URL.revokeObjectURL(item.previewUrl); } catch {}
+        }
+      });
+    };
+  }, []);
+
+  const toggleAutoCompress = () => {
+    setAutoCompressPhotos((prev) => {
+      const next = !prev;
+      try { localStorage.setItem(COMPRESS_PREF_KEY, String(next)); } catch {}
+      return next;
+    });
+  };
 
   // Configuration for Category 1: Dokumentasi Lapangan dan Foto Warga
   const photoSlots: DocTypeConfig[] = [
@@ -170,6 +234,17 @@ export default function DocUpload({
   // Configuration for Category 3: Dokumen (Khusus TTD Digital dan Cap Resmi Desa)
   const dokumenSlots: DocTypeConfig[] = signatureSlots;
 
+  const allSlots = useMemo<DocTypeConfig[]>(
+    () => [...photoSlots, ...berkasSlots, ...dokumenSlots],
+    []
+  );
+
+  const slotByDocType = useMemo(() => {
+    const map = new Map<DocType, DocTypeConfig>();
+    allSlots.forEach((s) => map.set(s.docType, s));
+    return map;
+  }, [allSlots]);
+
   // Selected Record details
   const selectedRecord = useMemo(() => {
     return records.find(r => r.ID_UNIK === selectedRecordId) || null;
@@ -180,8 +255,8 @@ export default function DocUpload({
     if (searchMethod === 'manual') {
       const query = searchQuery.toLowerCase().trim();
       if (!query) return records;
-      return records.filter(r => 
-        r.CODE.toLowerCase().includes(query) || 
+      return records.filter(r =>
+        r.CODE.toLowerCase().includes(query) ||
         r.NAMA.toLowerCase().includes(query)
       );
     } else {
@@ -193,113 +268,423 @@ export default function DocUpload({
     }
   }, [records, searchQuery, searchMethod, selectedDesa, selectedSpan, selectedNobid]);
 
-  // Handle PDF/Image file upload directly into hierarchical Drive folders
-  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>, docType: DocType) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+  const clearAllStagedFiles = () => {
+    (Object.values(stagedFilesRef.current) as Array<StagedSlotFile | undefined>).forEach((item) => {
+      if (item?.previewUrl) {
+        try { URL.revokeObjectURL(item.previewUrl); } catch {}
+      }
+    });
+    setStagedFiles({});
+    setSlotStatuses({});
+    setBatchProgress({ total: 0, completed: 0, failed: 0, archivedTotal: 0 });
+  };
 
+  // Clear staging when switching selected parcel via preselectedRecordId prop
+  const prevRecordIdRef = useRef<string | null>(selectedRecordId);
+  useEffect(() => {
+    if (prevRecordIdRef.current !== selectedRecordId) {
+      prevRecordIdRef.current = selectedRecordId;
+      clearAllStagedFiles();
+    }
+  }, [selectedRecordId]);
+
+  const stagedEntries = useMemo(() => {
+    return (Object.entries(stagedFiles) as Array<[DocType, StagedSlotFile | undefined]>)
+      .filter((entry): entry is [DocType, StagedSlotFile] => Boolean(entry[1]))
+      .sort((a, b) => a[1].addedAt - b[1].addedAt);
+  }, [stagedFiles]);
+
+  const stagedCount = stagedEntries.length;
+
+  const stagedCountByCategory = useMemo(() => {
+    const counts: Record<ParcelSubfolderCategory, number> = {
+      '1. Dokumentasi Lapangan dan Foto Warga': 0,
+      '2. Berkas': 0,
+      '3. Dokumen': 0,
+      '4. Form Invent': 0
+    };
+    for (const [docType] of stagedEntries) {
+      const cat = getCategoryForDocType(docType);
+      counts[cat] = (counts[cat] || 0) + 1;
+    }
+    return counts;
+  }, [stagedEntries]);
+
+  const replacingExistingCount = useMemo(() => {
+    if (!selectedRecord) return 0;
+    let count = 0;
+    for (const [docType] of stagedEntries) {
+      const slot = slotByDocType.get(docType);
+      if (slot) {
+        const cur = selectedRecord[slot.key] as string | undefined;
+        if (cur && String(cur).trim() !== '') count++;
+      }
+    }
+    return count;
+  }, [selectedRecord, stagedEntries, slotByDocType]);
+
+  const validateFileForDocType = (file: File, docType: DocType): { ok: boolean; error?: string } => {
+    const slot = slotByDocType.get(docType);
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const mime = (file.type || '').toLowerCase();
+
+    if (slot?.isSignature) {
+      const isImg = mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp'].includes(ext);
+      if (!isImg) {
+        return { ok: false, error: `Format ${slot.label} harus berupa gambar (PNG/JPG).` };
+      }
+      return { ok: true };
+    }
+
+    const isImageOrPdf =
+      docType === 'KTP' ||
+      docType.startsWith('Dokumentasi_Bidang') ||
+      docType === 'Wajah_Pemilik';
+
+    if (isImageOrPdf) {
+      const allowedMimes = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+      const allowedExts = ['pdf', 'jpg', 'jpeg', 'png', 'webp'];
+      if (!allowedMimes.includes(mime) && !allowedExts.includes(ext)) {
+        return {
+          ok: false,
+          error: `Format ${docType.replace(/_/g, ' ')} harus berupa PDF atau Gambar (JPG, JPEG, PNG).`
+        };
+      }
+      return { ok: true };
+    }
+
+    if (mime !== 'application/pdf' && ext !== 'pdf') {
+      return {
+        ok: false,
+        error: `Slot "${slot?.label || docType.replace(/_/g, ' ')}" hanya menerima file berformat PDF.`
+      };
+    }
+    return { ok: true };
+  };
+
+  // Stage a single file into a slot (Opsi B: tampung dulu, tidak langsung upload)
+  const stageFileForSlot = (docType: DocType, file: File) => {
+    if (!selectedRecord) {
+      setStatusMessage({ type: 'error', text: 'Mohon pilih data lahan terlebih dahulu.' });
+      return false;
+    }
+    if (isBatchUploading) {
+      setStatusMessage({ type: 'error', text: 'Tunggu antrean upload saat ini selesai sebelum mengubah file.' });
+      return false;
+    }
+
+    const check = validateFileForDocType(file, docType);
+    if (!check.ok) {
+      setStatusMessage({ type: 'error', text: check.error || 'Format file tidak sesuai.' });
+      return false;
+    }
+
+    const isImg = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp)$/i.test(file.name);
+    const previewUrl = isImg ? URL.createObjectURL(file) : null;
+
+    setStagedFiles((prev) => {
+      const existing = prev[docType];
+      if (existing?.previewUrl) {
+        try { URL.revokeObjectURL(existing.previewUrl); } catch {}
+      }
+      return {
+        ...prev,
+        [docType]: { file, previewUrl, addedAt: Date.now() }
+      };
+    });
+    setSlotStatuses((prev) => ({
+      ...prev,
+      [docType]: { state: 'idle' }
+    }));
+    setStatusMessage(null);
+    return true;
+  };
+
+  const unstageSlot = (docType: DocType) => {
+    if (isBatchUploading) return;
+    setStagedFiles((prev) => {
+      const existing = prev[docType];
+      if (existing?.previewUrl) {
+        try { URL.revokeObjectURL(existing.previewUrl); } catch {}
+      }
+      const next = { ...prev };
+      delete next[docType];
+      return next;
+    });
+    setSlotStatuses((prev) => {
+      const next = { ...prev };
+      delete next[docType];
+      return next;
+    });
+  };
+
+  // Bulk stage multiple photos into Tab 1 photo slots (great for Explorer multi-drag & Mobile gallery multi-select!)
+  const handleBulkStagePhotos = (fileList: FileList | File[]) => {
+    if (!selectedRecord) {
+      setStatusMessage({ type: 'error', text: 'Mohon pilih data lahan terlebih dahulu.' });
+      return;
+    }
+    if (isBatchUploading) return;
+
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    // Order preference: unstaged & not-yet-uploaded first, then unstaged already-uploaded
+    const currentStaged = stagedFilesRef.current;
+    const emptySlots = photoSlots.filter(
+      (s) => !currentStaged[s.docType] && !String(selectedRecord[s.key] || '').trim()
+    );
+    const uploadedUnstagedSlots = photoSlots.filter(
+      (s) => !currentStaged[s.docType] && String(selectedRecord[s.key] || '').trim() !== ''
+    );
+    const fallbackAllSlots = photoSlots;
+
+    const orderedTargets =
+      emptySlots.length + uploadedUnstagedSlots.length > 0
+        ? [...emptySlots, ...uploadedUnstagedSlots]
+        : fallbackAllSlots;
+
+    let added = 0;
+    const rejected: string[] = [];
+
+    for (const file of files) {
+      if (added >= orderedTargets.length) break;
+      const targetSlot = orderedTargets[added];
+      const check = validateFileForDocType(file, targetSlot.docType);
+      if (!check.ok) {
+        rejected.push(file.name);
+        continue;
+      }
+      stageFileForSlot(targetSlot.docType, file);
+      added++;
+    }
+
+    const overflow = Math.max(0, files.length - rejected.length - added);
+    if (rejected.length > 0) {
+      setStatusMessage({
+        type: 'error',
+        text: `${added} foto masuk antrean. ${rejected.length} file dilewati karena format tidak valid (${rejected.slice(0, 2).join(', ')}).`
+      });
+    } else if (overflow > 0) {
+      setStatusMessage({
+        type: 'success',
+        text: `${added} foto berhasil dimasukkan ke slot Foto Lapangan (maksimal 4 slot foto; ${overflow} file berlebih tidak dimasukkan). Cek preview lalu klik "Upload Semua".`
+      });
+    } else if (added > 0) {
+      setStatusMessage({
+        type: 'success',
+        text: `${added} foto masuk daftar siap upload! Periksa pratinjau tiap slot, lalu klik "Upload Semua Berkas".`
+      });
+    }
+  };
+
+  const handleSlotInputChange = (event: React.ChangeEvent<HTMLInputElement>, docType: DocType) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      stageFileForSlot(docType, file);
+    }
+    event.target.value = '';
+  };
+
+  // Batch Parallel Upload (3 concurrent) + Folder Cache + Auto-Compress + Auto-Archive ("5. Arsip") + Atomic DB Merge
+  const handleUploadAllStaged = async () => {
     if (!selectedRecord) {
       setStatusMessage({ type: 'error', text: 'Mohon pilih data lahan terlebih dahulu.' });
       return;
     }
 
-    // Validation
-    const isImageOrPdf = docType === 'KTP' || 
-      docType.startsWith('Dokumentasi_Bidang') || 
-      docType === 'Wajah_Pemilik' ||
-      docType.startsWith('TTD_') ||
-      docType === 'CAP_DESA';
+    const jobs = stagedEntries
+      .map(([docType, staged]) => ({
+        docType,
+        staged,
+        slot: slotByDocType.get(docType)
+      }))
+      .filter((j): j is { docType: DocType; staged: StagedSlotFile; slot: DocTypeConfig } => Boolean(j.slot));
 
-    if (isImageOrPdf) {
-      const allowedTypes = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png'];
-      if (!allowedTypes.includes(file.type)) {
-        setStatusMessage({ type: 'error', text: `Format ${docType.replace(/_/g, ' ')} harus berupa PDF atau Gambar (JPG, JPEG, PNG).` });
-        return;
-      }
-    } else {
-      if (file.type !== 'application/pdf') {
-        setStatusMessage({ type: 'error', text: 'Hanya file berformat PDF yang diizinkan untuk diunggah pada slot ini.' });
-        return;
-      }
-    }
+    if (jobs.length === 0 || isBatchUploading) return;
 
-    setUploadingType(docType);
+    const targetRecord = selectedRecord;
+    setIsBatchUploading(true);
     setStatusMessage(null);
+    setBatchProgress({ total: jobs.length, completed: 0, failed: 0, archivedTotal: 0 });
+
+    // Mark all jobs as queued initially
+    setSlotStatuses((prev) => {
+      const next = { ...prev };
+      jobs.forEach((j) => {
+        next[j.docType] = { state: 'queued', message: 'Menunggu giliran...' };
+      });
+      return next;
+    });
+
+    const succeededPatches: Array<{
+      docType: DocType;
+      key: keyof LandRecord;
+      webViewLink: string;
+      parcelFolderId: string;
+      archivedCount: number;
+    }> = [];
+    const failedMessages: string[] = [];
 
     try {
-      // 1. Root upload folder
-      const mainFolderId = uploadsFolderId || await findOrCreateFolder(accessToken, "SIP_Berkas_Pertanahan_Desa");
+      // 1. Resolve root folder once (cached across the whole session)
+      const mainFolderId =
+        uploadsFolderId || (await findOrCreateFolder(accessToken, 'SIP_Berkas_Pertanahan_Desa'));
 
-      // 2. Resolve hierarchical category folder:
-      // [mainFolderId] -> [DESA] -> [SPAN] -> [CODE] -> [targetCategory]
-      const category = getCategoryForDocType(docType);
-      const hierarchy = await getOrCreateParcelFolderHierarchy(
-        accessToken,
-        mainFolderId,
-        selectedRecord,
-        category
-      );
+      // 2. Worker pool with concurrency = MAX_PARALLEL_UPLOADS (3 files at a time)
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < jobs.length) {
+          const idx = cursor++;
+          const job = jobs[idx];
+          const { docType, staged, slot } = job;
 
-      // 3. Upload file to target category folder
-      const finalDocTypeLabel = docType === 'Peralihan_Hak' 
-        ? `Peralihan_${(selectedRecord.JENIS_PERALIHAN_HAK || 'HAK').replace(/[\s\/\\?%*:|"<>-]/g, '_')}`
-        : docType;
+          setSlotStatuses((prev) => ({
+            ...prev,
+            [docType]: { state: 'uploading', message: 'Mengunggah ke Drive...' }
+          }));
 
-      const uploadResult = await uploadFileToDrive(
-        accessToken,
-        file,
-        finalDocTypeLabel,
-        selectedRecord,
-        hierarchy.targetFolderId
-      );
+          try {
+            // Optional client-side photo compression (never touches PDFs or transparent signatures!)
+            let fileToUpload = staged.file;
+            if (autoCompressPhotos && !slot.isSignature && fileToUpload.type.startsWith('image/')) {
+              fileToUpload = await compressPhotoFileForUpload(fileToUpload);
+            }
 
-      // 4. Update corresponding link field & save parcel folder ID
-      const updatedRecord = { ...selectedRecord };
-      updatedRecord.DRIVE_FOLDER_ID = hierarchy.parcelFolderId; // locked to parcel folder
-      (updatedRecord as any)[docType === 'Peralihan_Hak' ? 'LINK_PERALIHAN_HAK' : docType.startsWith('TTD_') || docType === 'CAP_DESA' ? docType : `LINK_${docType.toUpperCase()}`] = uploadResult.webViewLink;
+            // Resolve hierarchical category folder (in-flight deduped + cached -> 0 duplicate folders!)
+            const category = getCategoryForDocType(docType);
+            const hierarchy = await getOrCreateParcelFolderHierarchy(
+              accessToken,
+              mainFolderId,
+              targetRecord,
+              category
+            );
 
-      // Handle specific slot keys
-      if (docType === 'KTP') updatedRecord.LINK_KTP = uploadResult.webViewLink;
-      else if (docType === 'KK') updatedRecord.LINK_KK = uploadResult.webViewLink;
-      else if (docType === 'Alas_Hak') updatedRecord.LINK_ALAS_HAK = uploadResult.webViewLink;
-      else if (docType === 'Peralihan_Hak') updatedRecord.LINK_PERALIHAN_HAK = uploadResult.webViewLink;
-      else if (docType === 'Jual_Beli') updatedRecord.LINK_JUAL_BELI = uploadResult.webViewLink;
-      else if (docType === 'Keterangan_Waris') updatedRecord.LINK_KETERANGAN_WARIS = uploadResult.webViewLink;
-      else if (docType === 'Kuasa_Waris') updatedRecord.LINK_KUASA_WARIS = uploadResult.webViewLink;
-      else if (docType === 'Surat_Kuasa') updatedRecord.LINK_SURAT_KUASA = uploadResult.webViewLink;
-      else if (docType === 'Ket_Beda_Nama') updatedRecord.LINK_KET_BEDA_NAMA = uploadResult.webViewLink;
-      else if (docType === 'Wakaf') updatedRecord.LINK_WAKAF = uploadResult.webViewLink;
-      else if (docType === 'Klaim_Tanaman') updatedRecord.LINK_KLAIM_TANAMAN = uploadResult.webViewLink;
-      else if (docType === 'Klaim_Bangunan') updatedRecord.LINK_KLAIM_BANGUNAN = uploadResult.webViewLink;
-      else if (docType === 'Dokumen_Lain') updatedRecord.LINK_DOKUMEN_LAIN = uploadResult.webViewLink;
-      else if (docType === 'Dokumentasi_Bidang') updatedRecord.LINK_DOKUMENTASI_BIDANG = uploadResult.webViewLink;
-      else if (docType === 'Dokumentasi_Bidang_2') updatedRecord.LINK_DOKUMENTASI_BIDANG_2 = uploadResult.webViewLink;
-      else if (docType === 'Dokumentasi_Bidang_3') updatedRecord.LINK_DOKUMENTASI_BIDANG_3 = uploadResult.webViewLink;
-      else if (docType === 'Wajah_Pemilik') updatedRecord.LINK_WAJAH_PEMILIK = uploadResult.webViewLink;
-      else if (docType === 'TTD_PEMILIK') updatedRecord.TTD_PEMILIK = uploadResult.webViewLink;
-      else if (docType === 'TTD_SAKSI_1') updatedRecord.TTD_SAKSI_1 = uploadResult.webViewLink;
-      else if (docType === 'TTD_SAKSI_2') updatedRecord.TTD_SAKSI_2 = uploadResult.webViewLink;
-      else if (docType === 'TTD_TIM_1') updatedRecord.TTD_TIM_1 = uploadResult.webViewLink;
-      else if (docType === 'TTD_TIM_2') updatedRecord.TTD_TIM_2 = uploadResult.webViewLink;
-      else if (docType === 'TTD_KADES') updatedRecord.TTD_KADES = uploadResult.webViewLink;
-      else if (docType === 'CAP_DESA') updatedRecord.CAP_DESA = uploadResult.webViewLink;
+            const finalDocTypeLabel =
+              docType === 'Peralihan_Hak'
+                ? `Peralihan_${(targetRecord.JENIS_PERALIHAN_HAK || 'HAK').replace(/[\s\/\\?%*:|"<>-]/g, '_')}`
+                : docType;
 
-      // 5. Update parent records & save to Google Sheets
-      await onUpdateRecord(updatedRecord);
+            const uploadResult = await uploadFileToDrive(
+              accessToken,
+              fileToUpload,
+              finalDocTypeLabel,
+              targetRecord,
+              hierarchy.targetFolderId
+            );
 
-      setStatusMessage({ 
-        type: 'success', 
-        text: `Berkas ${docType.replace(/_/g, ' ')} berhasil diunggah ke Google Drive di folder: ${selectedRecord.DESA} ➔ ${selectedRecord.SPAN} ➔ ${selectedRecord.CODE} ➔ ${category}!` 
-      });
+            // Archive previous file(s) for this slot into sibling folder "5. Arsip" AFTER upload succeeds
+            const previousUrl = targetRecord[slot.key] as string | undefined;
+            const archiveRes = await archiveReplacedParcelFiles({
+              accessToken,
+              parcelFolderId: hierarchy.parcelFolderId,
+              targetFolderId: hierarchy.targetFolderId,
+              newFileId: uploadResult.fileId,
+              docTypeTag: finalDocTypeLabel,
+              previousFileUrl: previousUrl
+            });
+
+            succeededPatches.push({
+              docType,
+              key: slot.key,
+              webViewLink: uploadResult.webViewLink,
+              parcelFolderId: hierarchy.parcelFolderId,
+              archivedCount: archiveRes.archivedCount
+            });
+
+            // Remove succeeded slot from staging & revoke preview URL
+            setStagedFiles((prev) => {
+              const cur = prev[docType];
+              if (cur?.previewUrl) {
+                try { URL.revokeObjectURL(cur.previewUrl); } catch {}
+              }
+              const next = { ...prev };
+              delete next[docType];
+              return next;
+            });
+
+            setSlotStatuses((prev) => ({
+              ...prev,
+              [docType]: {
+                state: 'done',
+                archivedCount: archiveRes.archivedCount,
+                message:
+                  archiveRes.archivedCount > 0
+                    ? `Berhasil • ${archiveRes.archivedCount} file lama masuk ${PARCEL_ARCHIVE_SUBFOLDER}`
+                    : 'Berhasil diunggah'
+              }
+            }));
+
+            setBatchProgress((prev) => ({
+              ...prev,
+              completed: prev.completed + 1,
+              archivedTotal: prev.archivedTotal + archiveRes.archivedCount
+            }));
+          } catch (err: any) {
+            console.error(`Gagal upload slot ${docType}:`, err);
+            const errText = err?.message || `Gagal mengunggah ${slot.label}`;
+            failedMessages.push(`${slot.label}: ${errText}`);
+            setSlotStatuses((prev) => ({
+              ...prev,
+              [docType]: { state: 'error', message: errText }
+            }));
+            setBatchProgress((prev) => ({
+              ...prev,
+              failed: prev.failed + 1
+            }));
+          }
+        }
+      };
+
+      const workerCount = Math.min(MAX_PARALLEL_UPLOADS, jobs.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+      // 3. Atomic single batch save to parent state & Google Sheets/DB (zero overwrite race conditions!)
+      if (succeededPatches.length > 0) {
+        const updatedRecord: LandRecord = { ...targetRecord };
+        let resolvedParcelFolderId = targetRecord.DRIVE_FOLDER_ID;
+        for (const patch of succeededPatches) {
+          (updatedRecord as any)[patch.key] = patch.webViewLink;
+          if (patch.parcelFolderId) {
+            resolvedParcelFolderId = patch.parcelFolderId;
+          }
+        }
+        if (resolvedParcelFolderId) {
+          updatedRecord.DRIVE_FOLDER_ID = resolvedParcelFolderId;
+        }
+        await onUpdateRecord(updatedRecord);
+      }
+
+      const totalArchived = succeededPatches.reduce((sum, p) => sum + p.archivedCount, 0);
+      const archiveNote =
+        totalArchived > 0
+          ? ` (${totalArchived} file lama otomatis diarsipkan ke folder "${PARCEL_ARCHIVE_SUBFOLDER}")`
+          : '';
+
+      if (failedMessages.length === 0) {
+        setStatusMessage({
+          type: 'success',
+          text: `Mantap! ${succeededPatches.length} berkas berhasil diunggah paralel ke Google Drive${archiveNote}.`
+        });
+      } else if (succeededPatches.length > 0) {
+        setStatusMessage({
+          type: 'error',
+          text: `${succeededPatches.length} berkas berhasil disimpan${archiveNote}, namun ${failedMessages.length} berkas gagal. File yang gagal masih tersimpan di antrean — klik "Upload Semua" untuk mencoba lagi.`
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: `Gagal mengunggah ${failedMessages.length} berkas. Periksa koneksi & izin Google Drive, lalu klik "Upload Semua" untuk mencoba lagi.`
+        });
+      }
     } catch (err: any) {
       console.error(err);
-      setStatusMessage({ 
-        type: 'error', 
-        text: err.message || `Gagal mengunggah berkas ${docType}. Pastikan izin Google Drive aktif.` 
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Gagal memulai proses upload batch. Pastikan izin Google Drive aktif.'
       });
     } finally {
-      setUploadingType(null);
-      event.target.value = '';
+      setIsBatchUploading(false);
     }
   };
 
@@ -365,7 +750,7 @@ export default function DocUpload({
       );
 
       // 3. Upload file to "4. Form Invent" subfolder with sanitized tag FORM_INVENT
-      await uploadFileToDrive(
+      const uploadRes = await uploadFileToDrive(
         accessToken,
         pdfFile,
         "FORM_INVENT",
@@ -373,14 +758,28 @@ export default function DocUpload({
         hierarchy.targetFolderId
       );
 
+      // 3b. Archive any older Form Invent PDF(s) in "4. Form Invent" into sibling "5. Arsip"
+      const archiveRes = await archiveReplacedParcelFiles({
+        accessToken,
+        parcelFolderId: hierarchy.parcelFolderId,
+        targetFolderId: hierarchy.targetFolderId,
+        newFileId: uploadRes.fileId,
+        docTypeTag: 'FORM_INVENT'
+      });
+
       // 4. Update parent records to ensure DRIVE_FOLDER_ID is saved
       const updatedRecord = { ...selectedRecord };
       updatedRecord.DRIVE_FOLDER_ID = hierarchy.parcelFolderId;
       await onUpdateRecord(updatedRecord);
 
+      const archiveNote =
+        archiveRes.archivedCount > 0
+          ? ` (${archiveRes.archivedCount} Form Invent versi lama otomatis dipindahkan ke "${PARCEL_ARCHIVE_SUBFOLDER}")`
+          : '';
+
       setStatusMessage({
         type: 'success',
-        text: `✨ Formulir Inventarisasi (${pdfFileName}) berhasil disimpan langsung ke Google Drive di folder: ${selectedRecord.DESA} ➔ ${selectedRecord.SPAN} ➔ 4. Form Invent!`
+        text: `✨ Formulir Inventarisasi (${pdfFileName}) berhasil disimpan langsung ke Google Drive di folder: ${selectedRecord.DESA} ➔ ${selectedRecord.SPAN} ➔ 4. Form Invent!${archiveNote}`
       });
     } catch (err: any) {
       console.error(err);
@@ -393,108 +792,236 @@ export default function DocUpload({
     }
   };
 
-  // Render a document or signature slot
+  // Render a document or signature slot (supports Click, Drag & Drop, Staging Preview, and Per-Slot Status)
   const renderSlot = (slot: DocTypeConfig) => {
     if (!selectedRecord) return null;
     const linkValue = selectedRecord[slot.key] as string;
     const isUploaded = !!linkValue && String(linkValue).trim() !== '';
     const slotDocType = slot.docType;
-    const isSlotUploading = uploadingType === slotDocType;
-    
-    const isImageAndPdf = slot.key === 'LINK_KTP' || 
-      String(slot.key).startsWith('LINK_DOKUMENTASI_BIDANG') || 
+    const staged = stagedFiles[slotDocType];
+    const slotStatus = slotStatuses[slotDocType];
+    const isSlotUploading = slotStatus?.state === 'uploading';
+    const isSlotQueued = slotStatus?.state === 'queued';
+    const isSlotError = slotStatus?.state === 'error';
+    const isSlotDone = slotStatus?.state === 'done';
+    const isDragOver = dragOverSlot === slotDocType;
+
+    const isImageAndPdf =
+      slot.key === 'LINK_KTP' ||
+      String(slot.key).startsWith('LINK_DOKUMENTASI_BIDANG') ||
       slot.key === 'LINK_WAJAH_PEMILIK' ||
       slot.isSignature;
-      
-    const acceptTypes = slot.isSignature 
-      ? 'image/*' 
-      : isImageAndPdf 
-        ? 'application/pdf,image/jpeg,image/jpg,image/png' 
-        : 'application/pdf';
-    
-    const uploadLabel = slot.isSignature 
-      ? 'Ambil Foto / File HP' 
-      : (isImageAndPdf ? 'Unggah Berkas' : 'Unggah PDF');
+
+    const acceptTypes = slot.isSignature
+      ? 'image/*'
+      : isImageAndPdf
+      ? 'application/pdf,image/jpeg,image/jpg,image/png,image/webp'
+      : 'application/pdf';
+
+    const pickLabel = slot.isSignature
+      ? 'Pilih Foto / TTD'
+      : isImageAndPdf
+      ? 'Pilih File'
+      : 'Pilih PDF';
+
+    const cardBorderClass = isDragOver
+      ? 'border-2 border-dashed border-amber-500 bg-amber-50/90 dark:bg-amber-500/15 ring-2 ring-amber-400/40'
+      : isSlotError
+      ? 'border-rose-400 dark:border-rose-500/50 bg-rose-50/50 dark:bg-rose-950/20'
+      : staged
+      ? 'border-sky-400 dark:border-sky-500/50 bg-sky-50/50 dark:bg-sky-950/20'
+      : isSlotDone
+      ? 'border-emerald-400/80 dark:border-emerald-500/40 bg-emerald-50/30 dark:bg-emerald-950/15'
+      : 'border-slate-200 dark:border-white/5 bg-white dark:bg-slate-900/45';
 
     return (
-      <div key={slot.key} className="p-4 rounded-xl border border-slate-200 dark:border-white/5 bg-white dark:bg-slate-900/45 shadow-xs flex flex-col gap-3">
+      <div
+        key={slot.key}
+        onDragEnter={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!isBatchUploading) setDragOverSlot(slotDocType);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!isBatchUploading && dragOverSlot !== slotDocType) setDragOverSlot(slotDocType);
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDragOverSlot((cur) => (cur === slotDocType ? null : cur));
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverSlot(null);
+          if (isBatchUploading) return;
+          const droppedFile = e.dataTransfer?.files?.[0];
+          if (droppedFile) {
+            stageFileForSlot(slotDocType, droppedFile);
+          }
+        }}
+        className={`p-4 rounded-xl border shadow-xs flex flex-col gap-3 transition-all ${cardBorderClass}`}
+      >
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-1 max-w-md">
-            <h4 className="text-xs font-bold text-slate-900 dark:text-slate-200 tracking-tight flex items-center gap-1.5">
-              {slot.label}
-              {isUploaded && (
+          <div className="space-y-1 max-w-md min-w-0">
+            <h4 className="text-xs font-bold text-slate-900 dark:text-slate-200 tracking-tight flex flex-wrap items-center gap-1.5">
+              <span>{slot.label}</span>
+              {isUploaded && !staged && (
                 <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 dark:text-emerald-300 dark:bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-300 dark:border-emerald-500/20 flex items-center gap-1">
                   <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
                   Tersedia
                 </span>
               )}
+              {staged && !isSlotUploading && !isSlotQueued && !isSlotError && (
+                <span className="text-[10px] font-extrabold text-sky-800 bg-sky-100 dark:text-sky-300 dark:bg-sky-500/15 px-2 py-0.5 rounded-full border border-sky-300 dark:border-sky-500/35 flex items-center gap-1">
+                  <Upload className="w-3 h-3" />
+                  {isUploaded ? 'Siap Ganti' : 'Siap Upload'}
+                </span>
+              )}
+              {isSlotQueued && (
+                <span className="text-[10px] font-bold text-amber-800 bg-amber-100 dark:text-amber-300 dark:bg-amber-500/15 px-2 py-0.5 rounded-full border border-amber-300 dark:border-amber-500/30">
+                  Menunggu...
+                </span>
+              )}
+              {isSlotUploading && (
+                <span className="text-[10px] font-bold text-amber-800 bg-amber-100 dark:text-amber-300 dark:bg-amber-500/15 px-2 py-0.5 rounded-full border border-amber-300 dark:border-amber-500/30 flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Mengunggah...
+                </span>
+              )}
+              {isSlotDone && !staged && (
+                <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 dark:text-emerald-300 dark:bg-emerald-500/15 px-2 py-0.5 rounded-full border border-emerald-300 dark:border-emerald-500/30">
+                  {slotStatus.archivedCount && slotStatus.archivedCount > 0
+                    ? `Terkirim · ${slotStatus.archivedCount} diarsipkan`
+                    : 'Baru Terkirim ✓'}
+                </span>
+              )}
+              {isSlotError && (
+                <span className="text-[10px] font-bold text-rose-800 bg-rose-100 dark:text-rose-300 dark:bg-rose-500/15 px-2 py-0.5 rounded-full border border-rose-300 dark:border-rose-500/30 flex items-center gap-1">
+                  <AlertCircle className="w-3 h-3" />
+                  Gagal (Tersimpan di Antrean)
+                </span>
+              )}
             </h4>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">{slot.description}</p>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+              {isDragOver
+                ? `Lepaskan file di sini untuk mengisi slot "${slot.label}"...`
+                : slot.description}
+            </p>
           </div>
 
           <div className="shrink-0 self-end sm:self-auto flex items-center gap-2">
-
-            {isUploaded ? (
-              <div className="flex items-center gap-2">
-                <a 
-                  href={linkValue} 
-                  target="_blank" 
-                  referrerPolicy="no-referrer"
-                  rel="noopener noreferrer"
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300 dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-slate-200 dark:border-white/10 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors shadow-xs"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
-                  Buka File
-                </a>
-                <label className="px-3 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300 dark:bg-amber-500/10 dark:hover:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/25 text-xs font-semibold rounded-lg border flex items-center gap-1.5 cursor-pointer transition-colors shadow-xs">
-                  <Upload className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
-                  Ganti
-                  <input 
-                    type="file" 
-                    accept={acceptTypes}
-                    onChange={(e) => handleFileUpload(e, slotDocType)}
-                    className="hidden" 
-                    disabled={uploadingType !== null}
-                  />
-                </label>
-              </div>
-            ) : (
-              <label className={`px-4 py-2 text-xs font-semibold rounded-xl flex items-center gap-1.5 cursor-pointer border shadow-xs transition-all ${
-                isSlotUploading 
-                  ? 'bg-slate-100 text-slate-400 border-slate-200 dark:bg-slate-950 dark:text-slate-500 dark:border-white/5 cursor-not-allowed' 
-                  : 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold border-amber-500 glow-amber'
-              }`}>
-                {isSlotUploading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin text-amber-600 dark:text-amber-400" />
-                    Mengunggah...
-                  </>
-                ) : (
-                  <>
-                    <Upload className="w-4 h-4" />
-                    {uploadLabel}
-                  </>
-                )}
-                <input 
-                  type="file" 
-                  accept={acceptTypes}
-                  onChange={(e) => handleFileUpload(e, slotDocType)}
-                  className="hidden" 
-                  disabled={uploadingType !== null}
-                />
-              </label>
+            {isUploaded && (
+              <a
+                href={linkValue}
+                target="_blank"
+                referrerPolicy="no-referrer"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300 dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-slate-200 dark:border-white/10 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors shadow-xs"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
+                Buka File
+              </a>
             )}
+
+            <label
+              className={`px-3.5 py-1.5 text-xs font-bold rounded-xl flex items-center gap-1.5 border shadow-xs transition-all ${
+                isBatchUploading
+                  ? 'bg-slate-100 text-slate-400 border-slate-200 dark:bg-slate-950 dark:text-slate-500 dark:border-white/5 cursor-not-allowed'
+                  : isUploaded || staged
+                  ? 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 dark:text-amber-300 dark:border-amber-500/30 cursor-pointer'
+                  : 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-500 glow-amber cursor-pointer'
+              }`}
+              title="Klik untuk pilih file, atau tarik (drag & drop) file dari Windows Explorer ke kartu ini"
+            >
+              {isSlotUploading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Mengunggah...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-3.5 h-3.5" />
+                  {staged ? 'Ganti Pilihan' : isUploaded ? 'Ganti File' : pickLabel}
+                </>
+              )}
+              <input
+                type="file"
+                accept={acceptTypes}
+                onChange={(e) => handleSlotInputChange(e, slotDocType)}
+                className="hidden"
+                disabled={isBatchUploading}
+              />
+            </label>
           </div>
         </div>
 
-        {/* Mini preview for images & signatures */}
-        {isUploaded && (linkValue.startsWith('data:image/') || isImageAndPdf) && (
+        {/* Staged file preview box (Opsi B: review filename & thumbnail before pressing "Upload Semua") */}
+        {staged && (
+          <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/35 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {staged.previewUrl ? (
+                <div className="w-11 h-11 rounded-md overflow-hidden border border-sky-400/40 bg-slate-950/10 shrink-0 flex items-center justify-center">
+                  <img
+                    src={staged.previewUrl}
+                    alt={staged.file.name}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              ) : (
+                <div className="w-11 h-11 rounded-md border border-sky-400/40 bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0 flex items-center justify-center">
+                  <FileText className="w-5 h-5" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-[11px] font-extrabold text-slate-900 dark:text-white truncate" title={staged.file.name}>
+                  {staged.file.name}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-300 mt-0.5">
+                  <span className="font-mono font-bold">{formatFileSize(staged.file.size)}</span>
+                  {autoCompressPhotos && !slot.isSignature && staged.file.type.startsWith('image/') && staged.file.size >= 450 * 1024 && (
+                    <span className="text-emerald-700 dark:text-emerald-300 font-semibold">• Akan dikompres otomatis</span>
+                  )}
+                  {isUploaded && (
+                    <span className="inline-flex items-center gap-0.5 text-amber-800 dark:text-amber-300 font-bold">
+                      <Archive className="w-3 h-3" />
+                      File lama otomatis ke {PARCEL_ARCHIVE_SUBFOLDER}
+                    </span>
+                  )}
+                </div>
+                {isSlotError && slotStatus?.message && (
+                  <p className="text-[10px] text-rose-700 dark:text-rose-300 font-semibold mt-0.5">
+                    Error: {slotStatus.message}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {!isBatchUploading && (
+              <button
+                type="button"
+                onClick={() => unstageSlot(slotDocType)}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors cursor-pointer shrink-0"
+                title="Hapus file ini dari antrean sebelum diunggah"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Mini preview for already uploaded images & signatures */}
+        {isUploaded && !staged && (linkValue.startsWith('data:image/') || isImageAndPdf) && (
           <div className="pt-2 border-t border-slate-200 dark:border-white/5 flex items-center gap-3">
-            <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">Pratinjau:</span>
+            <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">Pratinjau Drive:</span>
             <div className="h-10 px-2 py-1 bg-slate-100 dark:bg-white/10 rounded-md border border-slate-200 dark:border-white/10 flex items-center">
-              <img 
-                src={linkValue} 
-                alt={slot.label} 
+              <img
+                src={linkValue}
+                alt={slot.label}
                 className="max-h-full max-w-xs object-contain"
                 onError={(e) => {
                   (e.target as HTMLElement).style.display = 'none';
@@ -645,6 +1172,18 @@ export default function DocUpload({
                   <button
                     key={`${r.ID_UNIK || r.CODE || 'row'}-${idx}`}
                     onClick={() => {
+                      if (r.ID_UNIK === selectedRecordId) return;
+                      if (isBatchUploading) {
+                        setStatusMessage({ type: 'error', text: 'Tunggu proses upload selesai sebelum berpindah ke bidang lain.' });
+                        return;
+                      }
+                      if (stagedCount > 0) {
+                        const ok = window.confirm(
+                          `Masih ada ${stagedCount} berkas di antrean yang belum diunggah untuk bidang ini. Pindah bidang dan batalkan antrean?`
+                        );
+                        if (!ok) return;
+                      }
+                      clearAllStagedFiles();
                       setSelectedRecordId(r.ID_UNIK);
                       setStatusMessage(null);
                     }}
@@ -730,14 +1269,154 @@ export default function DocUpload({
                 </div>
                 <div className="font-mono text-[11px] text-slate-600 dark:text-slate-400 pl-6 space-y-0.5">
                   <p className="text-slate-800 dark:text-slate-300">📁 <strong className="text-slate-950 dark:text-white">{activeProjectName || 'PROJECT'}</strong> ➔ 📁 <strong className="text-amber-800 dark:text-amber-300">DESA {selectedRecord.DESA || 'DESA'}</strong> ➔ 📁 <strong className="text-sky-700 dark:text-sky-300">SPAN {selectedRecord.SPAN || 'SPAN'}</strong> ➔ 📁 <strong className="text-emerald-700 dark:text-emerald-300">{selectedRecord.CODE}_{selectedRecord.NAMA || 'PEMILIK'}</strong></p>
-                  <p className="text-slate-500 dark:text-slate-400 text-[10px]">└── 📁 1. Dokumentasi Lapangan dan Foto Warga | 📁 2. Berkas | 📁 3. Dokumen | 📁 4. Form Invent</p>
+                  <p className="text-slate-500 dark:text-slate-400 text-[10px]">└── 📁 1. Dokumentasi Lapangan dan Foto Warga | 📁 2. Berkas | 📁 3. Dokumen | 📁 4. Form Invent | 📁 {PARCEL_ARCHIVE_SUBFOLDER} <span className="italic">(otomatis jika ada file diganti)</span></p>
                 </div>
+              </div>
+
+              {/* Staging & Parallel Upload Action Bar (Opsi B: Pilih/Drag-Drop dulu -> 1 klik Upload Semua) */}
+              <div className={`p-3.5 rounded-xl border transition-all space-y-2.5 ${
+                stagedCount > 0 || isBatchUploading
+                  ? 'bg-sky-500/10 border-sky-500/45 shadow-sm'
+                  : 'bg-slate-100/80 dark:bg-slate-900/50 border-slate-200 dark:border-white/10'
+              }`}>
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-900 dark:text-white">
+                      <Zap className="w-4 h-4 text-amber-500" />
+                      {isBatchUploading
+                        ? `Mengunggah Paralel (${batchProgress.completed}/${batchProgress.total} selesai)...`
+                        : stagedCount > 0
+                        ? `${stagedCount} Berkas Siap Diunggah`
+                        : 'Mode Kumpul & Upload Paralel (Drag & Drop Aktif)'}
+                    </span>
+                    {replacingExistingCount > 0 && !isBatchUploading && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
+                        <Archive className="w-3 h-3" />
+                        {replacingExistingCount} file lama → {PARCEL_ARCHIVE_SUBFOLDER}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Auto-Compress Toggle */}
+                    <button
+                      type="button"
+                      onClick={toggleAutoCompress}
+                      disabled={isBatchUploading}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[10px] font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 ${
+                        autoCompressPhotos
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-800 dark:text-emerald-300'
+                          : 'bg-slate-200/70 dark:bg-slate-800 border-slate-300 dark:border-white/10 text-slate-600 dark:text-slate-400'
+                      }`}
+                      title="Otomatis memperkecil foto >450KB menjadi ~300KB agar upload jauh lebih cepat. File PDF & TTD transparan tetap asli."
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>Kompres Foto: {autoCompressPhotos ? 'ON' : 'OFF'}</span>
+                    </button>
+
+                    {stagedCount > 0 && !isBatchUploading && (
+                      <button
+                        type="button"
+                        onClick={clearAllStagedFiles}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-200/80 hover:bg-rose-100 text-slate-700 hover:text-rose-700 dark:bg-white/5 dark:hover:bg-rose-500/15 dark:text-slate-300 dark:hover:text-rose-300 border border-slate-300 dark:border-white/10 text-[10px] font-bold cursor-pointer transition-colors"
+                      >
+                        Bersihkan
+                      </button>
+                    )}
+
+                    {stagedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleUploadAllStaged}
+                        disabled={isBatchUploading}
+                        className={`px-4 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border shadow-md transition-all cursor-pointer ${
+                          isBatchUploading
+                            ? 'bg-slate-300 dark:bg-slate-800 text-slate-500 border-slate-300 dark:border-white/10 cursor-not-allowed'
+                            : 'bg-emerald-600 hover:bg-emerald-500 text-white-keep border-emerald-500 glow-emerald active:scale-98'
+                        }`}
+                      >
+                        {isBatchUploading ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Mengunggah...
+                          </>
+                        ) : (Object.values(slotStatuses) as Array<SlotUploadStatus | undefined>).some((s) => s?.state === 'error') ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Coba Lagi / Upload ({stagedCount})
+                          </>
+                        ) : (
+                          <>
+                            <Cloud className="w-4 h-4" />
+                            Upload Semua ({stagedCount} Berkas)
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Staged pills overview across all tabs */}
+                {stagedCount > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {stagedEntries.map(([docType, item]) => {
+                      const slot = slotByDocType.get(docType);
+                      const st = slotStatuses[docType];
+                      const cat = getCategoryForDocType(docType);
+                      return (
+                        <button
+                          key={docType}
+                          type="button"
+                          onClick={() => setActiveCategoryTab(cat)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold cursor-pointer transition-colors ${
+                            st?.state === 'error'
+                              ? 'bg-rose-500/15 border-rose-500/40 text-rose-700 dark:text-rose-300'
+                              : st?.state === 'uploading'
+                              ? 'bg-amber-500/20 border-amber-500/45 text-amber-800 dark:text-amber-300'
+                              : 'bg-sky-500/15 border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/25'
+                          }`}
+                          title={`${slot?.label || docType}: ${item.file.name} (${formatFileSize(item.file.size)})`}
+                        >
+                          {st?.state === 'uploading' && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                          <span>{slot?.label || docType.replace(/_/g, ' ')}</span>
+                          <span className="opacity-70 font-mono">({formatFileSize(item.file.size)})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Live Batch Progress Bar */}
+                {isBatchUploading && batchProgress.total > 0 && (
+                  <div className="space-y-1 pt-0.5">
+                    <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.round(((batchProgress.completed + batchProgress.failed) / batchProgress.total) * 100))}%`
+                        }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-slate-600 dark:text-slate-300 font-semibold">
+                      Memproses hingga {MAX_PARALLEL_UPLOADS} file sekaligus · Selesai: {batchProgress.completed}/{batchProgress.total}
+                      {batchProgress.failed > 0 ? ` · Gagal: ${batchProgress.failed}` : ''}
+                      {batchProgress.archivedTotal > 0 ? ` · Diarsipkan: ${batchProgress.archivedTotal}` : ''}
+                    </p>
+                  </div>
+                )}
+
+                {stagedCount === 0 && !isBatchUploading && (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Tips: Tarik (drag &amp; drop) file dari Windows Explorer langsung ke kartu slot di bawah (atau klik tombol <strong>Pilih File</strong>) untuk beberapa slot sekaligus — cek pratinjau dulu, lalu tekan <strong>Upload Semua</strong>. File lama yang diganti otomatis diarsipkan ke folder <strong>{PARCEL_ARCHIVE_SUBFOLDER}</strong>.
+                  </p>
+                )}
               </div>
 
               {/* 4 Category Navigation Tabs */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 border-b border-slate-200 dark:border-white/10 pb-3">
                 {PARCEL_SUBFOLDERS.map((category) => {
                   const isActive = activeCategoryTab === category;
+                  const catStaged = stagedCountByCategory[category] || 0;
                   const shortLabel = category === '1. Dokumentasi Lapangan dan Foto Warga' ? '1. Foto Lapangan'
                     : category === '2. Berkas' ? '2. Berkas'
                     : category === '3. Dokumen' ? '3. Dokumen (TTD & Cap)'
@@ -748,13 +1427,24 @@ export default function DocUpload({
                       key={category}
                       type="button"
                       onClick={() => setActiveCategoryTab(category)}
-                      className={`p-2.5 rounded-xl border text-xs font-bold transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${
+                      className={`p-2.5 rounded-xl border text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                         isActive
                           ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-md shadow-amber-500/20'
                           : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200 hover:text-slate-950 dark:bg-slate-950/40 dark:text-slate-400 dark:border-white/5 dark:hover:bg-white/5 dark:hover:text-white'
                       }`}
                     >
                       <span className="text-[11px]">{shortLabel}</span>
+                      {catStaged > 0 && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[9px] font-black leading-none ${
+                            isActive
+                              ? 'bg-slate-950 text-amber-300'
+                              : 'bg-sky-600 text-white-keep'
+                          }`}
+                        >
+                          {catStaged}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -767,6 +1457,76 @@ export default function DocUpload({
                     <span className="text-xs font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-wider">Subfolder: 1. Dokumentasi Lapangan dan Foto Warga</span>
                     <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">Menyimpan foto dokumentasi kondisi fisik bidang lahan (stempel GPS / raw) dan foto wajah pemilik / patok.</p>
                   </div>
+
+                  {/* Quick Multi-Photo Picker / Dropzone (works great on Laptop Explorer AND Mobile Gallery) */}
+                  <div
+                    onDragEnter={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!isBatchUploading) setDragOverPhotoBulk(true);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!isBatchUploading && !dragOverPhotoBulk) setDragOverPhotoBulk(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOverPhotoBulk(false);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragOverPhotoBulk(false);
+                      if (!isBatchUploading && e.dataTransfer?.files?.length) {
+                        handleBulkStagePhotos(e.dataTransfer.files);
+                      }
+                    }}
+                    className={`p-3.5 rounded-xl border-2 border-dashed transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      dragOverPhotoBulk
+                        ? 'border-amber-500 bg-amber-500/15'
+                        : 'border-sky-500/35 bg-sky-500/5 hover:border-sky-500/60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-700 dark:text-sky-300 shrink-0">
+                        <Images className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-extrabold text-slate-900 dark:text-white">
+                          Pilih / Drag Banyak Foto Sekaligus (1–4 Foto)
+                        </p>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                          Otomatis mengisi slot Foto 1 → 2 → 3 → Wajah Pemilik yang masih kosong. Bisa diperiksa dulu sebelum upload.
+                        </p>
+                      </div>
+                    </div>
+                    <label
+                      className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 shrink-0 border transition-all ${
+                        isBatchUploading
+                          ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 border-slate-300 dark:border-white/10 cursor-not-allowed'
+                          : 'bg-sky-600 hover:bg-sky-500 text-white-keep border-sky-500 shadow-sm cursor-pointer'
+                      }`}
+                    >
+                      <Images className="w-3.5 h-3.5" />
+                      <span>Pilih Banyak Foto</span>
+                      <input
+                        type="file"
+                        multiple
+                        accept="image/jpeg,image/jpg,image/png,image/webp,application/pdf"
+                        onChange={(e) => {
+                          if (e.target.files?.length) {
+                            handleBulkStagePhotos(e.target.files);
+                          }
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                        disabled={isBatchUploading}
+                      />
+                    </label>
+                  </div>
+
                   {photoSlots.map(renderSlot)}
                 </div>
               )}
