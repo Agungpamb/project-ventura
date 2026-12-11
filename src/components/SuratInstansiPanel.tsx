@@ -52,7 +52,7 @@ import { downloadAgencyLetterHeaderTemplate } from '../lib/sheetTemplateHelper';
 interface SuratInstansiPanelProps {
   activeProjectId: string;
   activeProjectName?: string;
-  role: 'ADMIN' | 'FIELD' | 'QC' | 'GUEST';
+  role: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST';
   userEmail?: string;
   operatorName?: string;
   accessToken?: string;

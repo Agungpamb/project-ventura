@@ -92,7 +92,7 @@ type CustomSelectField =
 interface FormInputProps {
   records: LandRecord[];
   allProjectRecords?: LandRecord[];
-  role?: 'ADMIN' | 'FIELD' | 'QC' | 'GUEST' | null;
+  role?: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null;
   assignedDesas?: string[];
   operatorUsername?: string;
   onSave: (record: LandRecord, isEdit: boolean, originalRecord?: LandRecord | null) => Promise<void>;

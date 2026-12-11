@@ -28,7 +28,7 @@ import {
 
 interface QCPlantRepetitionPanelProps {
   records: LandRecord[];
-  role?: 'ADMIN' | 'FIELD' | 'QC' | 'GUEST' | null;
+  role?: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null;
   activeProjectId?: string;
   activeProjectName?: string;
   projects?: ProjectConfig[];

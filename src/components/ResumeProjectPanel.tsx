@@ -74,7 +74,7 @@ interface ResumeProjectPanelProps {
   loadedGeoJSONs?: Array<{ id?: string; name: string; type: 'bidang' | 'jalur' | 'tower'; projectId?: string; isDefault?: boolean; data: any }>;
   activeProjectId: string;
   activeProjectName?: string;
-  role: 'ADMIN' | 'FIELD' | 'QC' | 'GUEST';
+  role: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST';
   userEmail?: string;
   operatorName?: string;
   accessToken?: string;

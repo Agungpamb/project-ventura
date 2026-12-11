@@ -860,7 +860,7 @@ export interface OperatorConfig {
   username: string;
   password?: string; // Stored in plain text for simplicity as requested/used in this admin setup
   name: string;
-  role: 'ADMIN' | 'FIELD' | 'QC';
+  role: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY';
   projectId: string; // The specific project ID they are restricted to (or 'all')
   assignedDesas?: string[]; // Optional list of assigned Villages (Desa); empty/undefined = all villages
   createdAt: number;

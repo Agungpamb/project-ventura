@@ -32,7 +32,7 @@ interface InventoryFormExportModalProps {
   loadedGeoJSONs?: any[];
   uploadsFolderId?: string;
   accessToken?: string | null;
-  role?: 'ADMIN' | 'FIELD' | 'QC' | 'GUEST' | null;
+  role?: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null;
   onRequestGoogleAuth?: () => Promise<string | null>;
   onUpdateRecord?: (updatedRecord: LandRecord) => Promise<void>;
 }

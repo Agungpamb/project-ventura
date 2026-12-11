@@ -2364,9 +2364,11 @@ export default function PetaBidangTanah({
                           <div className="flex items-center justify-between gap-2">
                             <span>{r.NAMA || '-'}</span>
                             <div className="flex items-center gap-1">
-                              <span className="opacity-0 group-hover:opacity-100 bg-amber-500 text-slate-950 font-bold text-[9px] px-2 py-0.5 rounded font-sans flex items-center gap-1 shadow-sm shrink-0 transition-opacity">
-                                <Edit3 className="w-2.5 h-2.5" /> Edit
-                              </span>
+                              {onNavigateToInput && (
+                                <span className="opacity-0 group-hover:opacity-100 bg-amber-500 text-slate-950 font-bold text-[9px] px-2 py-0.5 rounded font-sans flex items-center gap-1 shadow-sm shrink-0 transition-opacity">
+                                  <Edit3 className="w-2.5 h-2.5" /> Edit
+                                </span>
+                              )}
                               {role === 'ADMIN' && (
                                 <button
                                   type="button"

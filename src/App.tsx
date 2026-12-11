@@ -354,9 +354,10 @@ export default function App() {
   };
 
   // Role based access control (RBAC) states
-  const [role, setRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'GUEST' | null>(() => {
+  const [role, setRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null>(() => {
     return (localStorage.getItem('project_ventura_role') as any) || null;
   });
+  const [isFieldNotifOpen, setIsFieldNotifOpen] = useState(false);
   const [loginRole, setLoginRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'GUEST'>('ADMIN');
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
@@ -583,7 +584,7 @@ export default function App() {
   const [newOpUsername, setNewOpUsername] = useState('');
   const [newOpPassword, setNewOpPassword] = useState('');
   const [newOpName, setNewOpName] = useState('');
-  const [newOpRole, setNewOpRole] = useState<'ADMIN' | 'FIELD' | 'QC'>('FIELD');
+  const [newOpRole, setNewOpRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY'>('FIELD');
   const [newOpProjectId, setNewOpProjectId] = useState('');
   const [newOpAssignedDesas, setNewOpAssignedDesas] = useState<string[]>([]);
   const [newOpCustomDesa, setNewOpCustomDesa] = useState('');
@@ -594,7 +595,7 @@ export default function App() {
   const [editingOperator, setEditingOperator] = useState<OperatorConfig | null>(null);
   const [editOpName, setEditOpName] = useState('');
   const [editOpPassword, setEditOpPassword] = useState('');
-  const [editOpRole, setEditOpRole] = useState<'ADMIN' | 'FIELD' | 'QC'>('FIELD');
+  const [editOpRole, setEditOpRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY'>('FIELD');
   const [editOpProjectId, setEditOpProjectId] = useState('');
   const [editOpAssignedDesas, setEditOpAssignedDesas] = useState<string[]>([]);
   const [editOpCustomDesa, setEditOpCustomDesa] = useState('');
@@ -3257,6 +3258,19 @@ export default function App() {
     return { revisions, readyTrabas };
   }, [role, scopedRecords]);
 
+  // Role capability helpers:
+  // - QC (Verifikator QC lama): tetap bisa buka QC + Edit Lahan
+  // - QC_ONLY (QC Baru): semua menu & QC terbuka, HANYA Edit Lahan yang dikunci/dibuang
+  const isQcRole = role === 'QC' || role === 'QC_ONLY';
+  const canEditLahan = role === 'ADMIN' || role === 'FIELD' || role === 'QC';
+
+  // Guard: QC_ONLY cannot stay on the Input & Edit Lahan route
+  useEffect(() => {
+    if (role === 'QC_ONLY' && activeMenu === 'input') {
+      setActiveMenu('qc');
+    }
+  }, [role, activeMenu, setActiveMenu]);
+
   // Admin action: Add new project path
   const handleAddProject = (e: React.FormEvent) => {
     e.preventDefault();
@@ -4502,35 +4516,171 @@ export default function App() {
                   )}
                 </div>
 
-                {/* FIELD-Only Notification Pill (Revisi / Batal Approve & Siap Upload Trabas — NOT shown to Admin!) */}
-                {role === 'FIELD' && (fieldNotifications.revisions.length > 0 || fieldNotifications.readyTrabas.length > 0) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveMenu('input');
-                      setTimeout(() => {
-                        document.getElementById('sip_field_qc_inbox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                      }, 150);
-                    }}
-                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10px] font-black transition-all cursor-pointer shrink-0 ${
-                      fieldNotifications.revisions.length > 0
-                        ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/40 animate-pulse'
-                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
-                    }`}
-                    title="Buka Kotak Notifikasi QC di Form Input"
-                  >
-                    <Bell className="w-3.5 h-3.5 shrink-0" />
-                    {fieldNotifications.revisions.length > 0 && (
-                      <span>{fieldNotifications.revisions.length} Revisi</span>
-                    )}
-                    {fieldNotifications.revisions.length > 0 && fieldNotifications.readyTrabas.length > 0 && (
-                      <span className="opacity-50">·</span>
-                    )}
-                    {fieldNotifications.readyTrabas.length > 0 && (
-                      <span>{fieldNotifications.readyTrabas.length} Trabas</span>
-                    )}
-                  </button>
-                )}
+                {/* FIELD-Only Notification Bell (ALWAYS visible for FIELD, even at 0; NOT shown to Admin/QC!) */}
+                {role === 'FIELD' && (() => {
+                  const revCount = fieldNotifications.revisions.length;
+                  const trabasCount = fieldNotifications.readyTrabas.length;
+                  const totalNotif = revCount + trabasCount;
+                  return (
+                    <div className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setIsFieldNotifOpen(prev => !prev)}
+                        className={`relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-black transition-all cursor-pointer shrink-0 ${
+                          revCount > 0
+                            ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/40'
+                            : trabasCount > 0
+                            ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                            : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/15'
+                        }`}
+                        title={
+                          totalNotif > 0
+                            ? `Notifikasi QC: ${revCount} Revisi/Batal Approve, ${trabasCount} Siap Upload Trabas`
+                            : 'Notifikasi QC: Belum ada revisi atau bidang siap Upload Trabas'
+                        }
+                      >
+                        <Bell className={`w-3.5 h-3.5 shrink-0 ${revCount > 0 ? 'animate-bounce text-rose-400' : trabasCount > 0 ? 'text-emerald-400' : 'text-slate-400'}`} />
+                        {revCount > 0 ? (
+                          <span>
+                            {revCount} Revisi{trabasCount > 0 ? ` · ${trabasCount} Trabas` : ''}
+                          </span>
+                        ) : trabasCount > 0 ? (
+                          <span>{trabasCount} Siap Trabas</span>
+                        ) : (
+                          <span>0</span>
+                        )}
+                        {totalNotif > 0 && (
+                          <span className={`w-2 h-2 rounded-full ${revCount > 0 ? 'bg-rose-500' : 'bg-emerald-500'} animate-ping absolute -top-0.5 -right-0.5`} />
+                        )}
+                      </button>
+
+                      {isFieldNotifOpen && (
+                        <>
+                          <div
+                            className="fixed inset-0 z-40"
+                            onClick={() => setIsFieldNotifOpen(false)}
+                          />
+                          <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl z-50 overflow-hidden animate-fadeIn">
+                            <div className="px-4 py-3 bg-slate-950/80 border-b border-white/10 flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Bell className="w-4 h-4 text-amber-400" />
+                                <span className="text-xs font-extrabold text-white">Notifikasi QC (Tim Input)</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setIsFieldNotifOpen(false)}
+                                className="text-slate-400 hover:text-white p-0.5 rounded cursor-pointer"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            <div className="max-h-80 overflow-y-auto p-3 space-y-2.5 scrollbar-thin">
+                              {totalNotif === 0 ? (
+                                <div className="py-6 px-3 text-center space-y-1.5">
+                                  <CheckSquare className="w-7 h-7 text-emerald-400 mx-auto opacity-80" />
+                                  <p className="text-xs font-bold text-white">Semua Aman — Belum Ada Notifikasi</p>
+                                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                                    Jika Tim QC mengembalikan bidang untuk revisi, membatalkan approval, atau menyetujui bidang agar siap Upload Trabas, pemberitahuan akan langsung muncul di lonceng ini.
+                                  </p>
+                                </div>
+                              ) : (
+                                <>
+                                  {revCount > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-rose-300 px-1">
+                                        Perlu Revisi &amp; Batal Approve ({revCount})
+                                      </p>
+                                      {fieldNotifications.revisions.slice(0, 5).map((rec, idx) => (
+                                        <button
+                                          key={`notif-rev-${rec.ID_UNIK || rec.CODE}-${idx}`}
+                                          type="button"
+                                          onClick={() => {
+                                            setIsFieldNotifOpen(false);
+                                            setSelectedRecordForEdit(rec);
+                                            setActiveMenu('input');
+                                            setTimeout(() => {
+                                              document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                            }, 180);
+                                          }}
+                                          className="w-full text-left p-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition-all cursor-pointer space-y-0.5"
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-mono text-[11px] font-extrabold text-amber-300 truncate">{rec.CODE}</span>
+                                            <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full shrink-0 ${
+                                              rec.QC_STATUS === 'REVOKED'
+                                                ? 'bg-amber-500/20 text-amber-300'
+                                                : 'bg-rose-500/20 text-rose-300'
+                                            }`}>
+                                              {rec.QC_STATUS === 'REVOKED' ? 'Batal Approve' : 'Revisi QC'}
+                                            </span>
+                                          </div>
+                                          <p className="text-[11px] font-bold text-white truncate">{rec.NAMA || '-'}</p>
+                                          {(rec.QC_NOTES || rec.KEKURANGAN_BERKAS) && (
+                                            <p className="text-[10px] text-slate-300 line-clamp-2">
+                                              {rec.QC_NOTES || rec.KEKURANGAN_BERKAS}
+                                            </p>
+                                          )}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {trabasCount > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 px-1">
+                                        Lolos QC · Siap Upload Trabas ({trabasCount})
+                                      </p>
+                                      {fieldNotifications.readyTrabas.slice(0, 5).map((rec, idx) => (
+                                        <button
+                                          key={`notif-trabas-${rec.ID_UNIK || rec.CODE}-${idx}`}
+                                          type="button"
+                                          onClick={() => {
+                                            setIsFieldNotifOpen(false);
+                                            setSelectedRecordForEdit(rec);
+                                            setActiveMenu('input');
+                                            setTimeout(() => {
+                                              document.getElementById('sip_field_qc_inbox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                            }, 180);
+                                          }}
+                                          className="w-full text-left p-2.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 transition-all cursor-pointer space-y-0.5"
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-mono text-[11px] font-extrabold text-amber-300 truncate">{rec.CODE}</span>
+                                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 shrink-0">
+                                              Siap Trabas
+                                            </span>
+                                          </div>
+                                          <p className="text-[11px] font-bold text-white truncate">{rec.NAMA || '-'}</p>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </div>
+
+                            <div className="p-2.5 bg-slate-950/70 border-t border-white/10">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsFieldNotifOpen(false);
+                                  setActiveMenu('input');
+                                  setTimeout(() => {
+                                    document.getElementById('sip_field_qc_inbox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                  }, 180);
+                                }}
+                                className="w-full py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold cursor-pointer transition-all"
+                              >
+                                Buka Menu Input &amp; Kotak Notifikasi →
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Role Badge and Switch */}
                 <div className="flex items-center gap-2 pl-2.5 border-l border-white/10 shrink-0">
@@ -4548,9 +4698,10 @@ export default function App() {
                     role === 'ADMIN' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' :
                     role === 'FIELD' ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' :
                     role === 'QC' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' :
+                    role === 'QC_ONLY' ? 'bg-sky-500/15 text-sky-300 border-sky-500/35' :
                     'bg-slate-500/15 text-slate-300 border-slate-500/30'
-                  }`} title={`Peran saat ini: ${role}`}>
-                    {role === 'ADMIN' ? 'Admin' : role === 'FIELD' ? 'Lapangan' : role === 'QC' ? 'QC' : 'Tamu'}
+                  }`} title={`Peran saat ini: ${role === 'QC_ONLY' ? 'QC Baru (Khusus QC)' : role}`}>
+                    {role === 'ADMIN' ? 'Admin' : role === 'FIELD' ? 'Lapangan' : role === 'QC' ? 'QC' : role === 'QC_ONLY' ? 'QC Baru' : 'Tamu'}
                   </span>
 
                   <button
@@ -5116,8 +5267,8 @@ export default function App() {
               1.5. Surat Instansi
             </button>
 
-            {/* Menu 2. Input & Edit Lahan - Locked for Guests */}
-            {role !== 'GUEST' && (
+            {/* Menu 2. Input & Edit Lahan - Locked for Guests & QC Baru (QC_ONLY) */}
+            {canEditLahan && (
               <button
                 onClick={() => {
                   setActiveMenu('input');
@@ -5134,8 +5285,8 @@ export default function App() {
               </button>
             )}
 
-            {/* Menu 3. Verifikasi & QC - Admin and QC only */}
-            {(role === 'ADMIN' || role === 'QC') && (
+            {/* Menu 3. Verifikasi & QC - Admin, QC, and QC Baru (QC_ONLY) */}
+            {(role === 'ADMIN' || isQcRole) && (
               <>
                 <button
                   onClick={() => {
@@ -5349,7 +5500,7 @@ export default function App() {
                 </p>
                 <p className="flex justify-between">
                   <span>Hak Akses:</span>
-                  <span className="font-semibold text-slate-300">{role === 'ADMIN' ? 'Admin' : role === 'FIELD' ? 'Lapangan' : role === 'QC' ? 'Verifikator' : 'Tamu'}</span>
+                  <span className="font-semibold text-slate-300">{role === 'ADMIN' ? 'Admin' : role === 'FIELD' ? 'Lapangan' : role === 'QC' ? 'Verifikator' : role === 'QC_ONLY' ? 'QC Baru' : 'Tamu'}</span>
                 </p>
               </div>
             </div>
@@ -5938,17 +6089,19 @@ export default function App() {
                         <Sparkles className="w-3.5 h-3.5" />
                         <span>Muat Data Dummy (Demo)</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedRecordForEdit(null);
-                          setActiveMenu('input');
-                        }}
-                        className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl border border-white/10 transition-all cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>+ Input Bidang Baru</span>
-                      </button>
+                      {canEditLahan && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedRecordForEdit(null);
+                            setActiveMenu('input');
+                          }}
+                          className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl border border-white/10 transition-all cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>+ Input Bidang Baru</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -5999,10 +6152,10 @@ export default function App() {
                       setActiveProjectId(newId);
                       localStorage.setItem('project_ventura_active_project_id', newId);
                     }}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                     onUpdateRecord={handleUpdateRecord}
                     onBatchUpdateRecords={handleBatchUpdateRecords}
                     onDeleteRecord={handleDeleteRecord}
@@ -6030,10 +6183,10 @@ export default function App() {
                     activeProjectId={activeProjectId}
                     accessToken={token || undefined}
                     userEmail={user?.email || undefined}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                     onDeleteRecord={handleDeleteRecord}
                   />
                 )}
@@ -6055,10 +6208,10 @@ export default function App() {
                     uploadsFolderId={projectUploadsFolderId || undefined}
                     resumeUploadsFolderId={projects.find(p => p.id === activeProjectId)?.resumeUploadsFolderId || undefined}
                     onRefreshGoogleToken={handleRefreshGoogleAuth}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                     resumeStages={projects.find(p => p.id === activeProjectId)?.resumeStages || DEFAULT_RESUME_STAGES}
                     publicCsvUrl={projects.find(p => p.id === activeProjectId)?.resumePublicCsvUrl || projects.find(p => p.id === activeProjectId)?.publicCsvUrl || undefined}
                     onUpdateResumeStages={async (newStages) => {
@@ -6090,7 +6243,7 @@ export default function App() {
                   />
                 )}
                 
-                {activeMenu === 'input' && role !== 'GUEST' && (
+                {activeMenu === 'input' && canEditLahan && (
                   <FormInput 
                     records={scopedRecords}
                     allProjectRecords={records}
@@ -6118,15 +6271,15 @@ export default function App() {
                 )}
                 
 
-                {activeMenu === 'qc' && (role === 'ADMIN' || role === 'QC') && (
+                {activeMenu === 'qc' && (role === 'ADMIN' || isQcRole) && (
                   <QCPanel 
                     records={scopedRecords} 
                     adminEmail={operatorName || user?.email || 'Admin'} 
                     onSaveQC={handleUpdateRecord}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                     onNavigateToSanding={() => setActiveMenu('qc_sanding')}
                     onNavigateToSandingEsdm={() => setActiveMenu('qc_sanding_esdm')}
                     onNavigateToPlantQC={() => setActiveMenu('qc_tanaman')}
@@ -6140,7 +6293,7 @@ export default function App() {
                   />
                 )}
 
-                {activeMenu === 'qc_tanaman' && (role === 'ADMIN' || role === 'QC' || role === 'FIELD') && (
+                {activeMenu === 'qc_tanaman' && (role === 'ADMIN' || isQcRole || role === 'FIELD') && (
                   <QCPlantRepetitionPanel
                     records={scopedRecords}
                     role={role}
@@ -6154,25 +6307,25 @@ export default function App() {
                     onNavigateToQC={() => setActiveMenu('qc')}
                     onNavigateToSanding={() => setActiveMenu('qc_sanding')}
                     onNavigateToSandingEsdm={() => setActiveMenu('qc_sanding_esdm')}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                     onUpdateRecord={handleUpdateRecord}
                     onBatchUpdateRecords={handleBatchUpdateRecords}
                   />
                 )}
 
-                {activeMenu === 'qc_sanding' && (role === 'ADMIN' || role === 'QC' || role === 'FIELD') && (
+                {activeMenu === 'qc_sanding' && (role === 'ADMIN' || isQcRole || role === 'FIELD') && (
                   <SandingDataPanel 
                     records={scopedRecords} 
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     role={role}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                     onNavigateToMap={(span) => {
                       setActiveMenu('map_span');
                     }}
@@ -6181,7 +6334,7 @@ export default function App() {
                   />
                 )}
 
-                {activeMenu === 'qc_sanding_esdm' && (role === 'ADMIN' || role === 'QC' || role === 'FIELD') && (
+                {activeMenu === 'qc_sanding_esdm' && (role === 'ADMIN' || isQcRole || role === 'FIELD') && (
                   <SandingEsdmPanel 
                     records={scopedRecords}
                     role={role || 'FIELD'}
@@ -6191,10 +6344,10 @@ export default function App() {
                     operatorName={operatorName}
                     onNavigateToQC={() => setActiveMenu('qc')}
                     onNavigateToSandingGeo={() => setActiveMenu('qc_sanding')}
-                    onNavigateToInput={(rec) => {
+                    onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');
-                    }}
+                    } : undefined}
                   />
                 )}
                 
@@ -8968,7 +9121,8 @@ export default function App() {
                                   className="w-full px-3 py-2 bg-slate-900 border border-white/10 rounded-lg text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-semibold"
                                 >
                                   <option value="FIELD">PETUGAS LAPANGAN (Input Data)</option>
-                                  <option value="QC">VERIFIKATOR QC (Validasi & QC)</option>
+                                  <option value="QC_ONLY">QC BARU (Khusus QC — Tanpa Edit Lahan)</option>
+                                  <option value="QC">VERIFIKATOR QC (QC + Edit Lahan)</option>
                                   <option value="ADMIN">ADMINISTRATOR (Akses Penuh)</option>
                                 </select>
                               </div>
@@ -9117,9 +9271,11 @@ export default function App() {
                                                 ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
                                                 : op.role === 'QC'
                                                   ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                                                  : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                                  : op.role === 'QC_ONLY'
+                                                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                                                    : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
                                             }`}>
-                                              {op.role}
+                                              {op.role === 'QC_ONLY' ? 'QC BARU' : op.role}
                                             </span>
                                           </div>
                                           <div className="space-y-0.5">
@@ -9244,7 +9400,8 @@ export default function App() {
                                     className="w-full px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-amber-400 font-semibold cursor-pointer"
                                   >
                                     <option value="FIELD">PETUGAS LAPANGAN (Input Data Lahan)</option>
-                                    <option value="QC">VERIFIKATOR QC (Validasi & QC Verifikasi)</option>
+                                    <option value="QC_ONLY">QC BARU (Khusus QC — Tanpa Edit Lahan)</option>
+                                    <option value="QC">VERIFIKATOR QC (QC + Edit Lahan)</option>
                                     <option value="ADMIN">ADMINISTRATOR (Akses Penuh Seluruh Menu)</option>
                                   </select>
                                 </div>
