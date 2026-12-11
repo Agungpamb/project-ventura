@@ -176,7 +176,7 @@ function parseSpanEndpoints(spanName: string): { canonicalId: string; displayNam
   if (!spanName) return [];
   const cleaned = String(spanName).trim().replace(/^span\s+/i, '').trim();
   const parts = cleaned
-    .split(/\s*(?:[-–—/]|s\/d|sampai|to|ke)\s*/i)
+    .split(/\s*(?:[-–—_/]|s\.?\s*\/?\s*d\.?|sampai|to|ke)\s*/i)
     .map(p => p.trim())
     .filter(Boolean);
 
@@ -201,16 +201,78 @@ function parseSpanEndpoints(spanName: string): { canonicalId: string; displayNam
 }
 
 /**
- * Canonicalizes any span format into a uniform key so "BP 18 - BP 19", "BP 18-19",
- * "BP 19 - BP 18", "T.18 - T.19", and "18-19" all produce "N18__N19".
+ * Canonicalizes any valid 2-endpoint span format into a uniform key so "BP 18 - BP 19",
+ * "BP 18-19", "BP 18_BP 19", "BP 19 - BP 18", "T.18 - T.19", and "18-19" all produce "N18__N19".
+ * Returns empty string if the input is NOT a real 2-endpoint span (e.g. corridor name "SUTT 150 kV ...").
  */
-function canonicalizeSpanKey(spanStr: string): string {
+function canonicalizeStrictSpanKey(spanStr: string): string {
   if (!spanStr) return '';
   const eps = parseSpanEndpoints(spanStr);
   if (eps.length >= 2) {
     return `${eps[0].canonicalId}__${eps[eps.length - 1].canonicalId}`;
   }
+  return '';
+}
+
+function canonicalizeSpanKey(spanStr: string): string {
+  if (!spanStr) return '';
+  const strict = canonicalizeStrictSpanKey(spanStr);
+  if (strict) return strict;
   return normalizeSpan(spanStr);
+}
+
+/**
+ * Extracts a genuine Span string from GeoJSON parcel properties without being fooled
+ * by corridor name fields (like JALUR = "SUTT 150 kV ...") or single tower fields.
+ */
+function extractValidSpanFromFeatureProps(props: any, fm?: any): { spanRaw: string; spanKey: string } {
+  if (!props || typeof props !== 'object') return { spanRaw: '', spanKey: '' };
+
+  const candidates: string[] = [];
+  const pushVal = (v: any) => {
+    if (v === undefined || v === null) return;
+    const s = String(v).trim();
+    if (s && !candidates.includes(s)) candidates.push(s);
+  };
+
+  if (fm?.span) pushVal(props[fm.span]);
+  const propKeys = Object.keys(props);
+  const directKeys = ['span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas'];
+  for (const k of directKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase() === k);
+    if (exact) pushVal(props[exact]);
+  }
+  for (const k of directKeys) {
+    const partial = propKeys.find(pk => pk.toLowerCase().includes(k));
+    if (partial) pushVal(props[partial]);
+  }
+
+  // 1. First pass: accept any direct span property that parses into 2 valid tower endpoints
+  for (const c of candidates) {
+    const strictKey = canonicalizeStrictSpanKey(c);
+    if (strictKey) return { spanRaw: c, spanKey: strictKey };
+  }
+
+  // 2. Second pass: check compound fields (ngene, driven, code, jalur, tower) for an embedded 2-endpoint span pattern
+  const compoundKeys = ['ngene', 'driven', 'code', 'kode', 'jalur', 'tower'];
+  for (const k of compoundKeys) {
+    const matchKey = propKeys.find(pk => pk.toLowerCase() === k || pk.toLowerCase().includes(k));
+    if (!matchKey) continue;
+    const raw = String(props[matchKey] || '').trim();
+    if (!raw) continue;
+    // Direct check first
+    const directStrict = canonicalizeStrictSpanKey(raw);
+    if (directStrict) return { spanRaw: raw, spanKey: directStrict };
+    // Try extracting embedded span like "BP 18 - BP 19" or "T.43-T.44"
+    const m = raw.match(/((?:[A-Za-z]{1,6}[\.\s]*)?\d+[A-Za-z]?\s*(?:[-–—]|s\.?d\.?|to|ke)\s*(?:[A-Za-z]{1,6}[\.\s]*)?\d+[A-Za-z]?)/i);
+    if (m?.[1]) {
+      const embStrict = canonicalizeStrictSpanKey(m[1]);
+      if (embStrict) return { spanRaw: m[1].trim(), spanKey: embStrict };
+    }
+  }
+
+  // No genuine 2-endpoint span found -> return empty so geometric tower-segment inference runs!
+  return { spanRaw: '', spanKey: '' };
 }
 
 function extractTowerCandidateValues(props: any, layer?: LoadedGeoJSON): string[] {
@@ -667,7 +729,7 @@ export default function ParcelInputPreviewMap({
       const a = sorted[i];
       const b = sorted[i + 1];
       const lenM = Math.hypot(b.merc.x - a.merc.x, b.merc.y - a.merc.y);
-      if (lenM < 15 || lenM > 2000) continue;
+      if (lenM < 15 || lenM > 5000) continue;
       segments.push({
         p1: a.merc,
         p2: b.merc,
@@ -684,7 +746,7 @@ export default function ParcelInputPreviewMap({
     const inferSpanFromTowers = (lat: number, lng: number): { spanKey: string; spanDisplay: string } | null => {
       if (orderedTowerSegments.length === 0) return null;
       const m = wgs84ToWebMercator(lat, lng);
-      let best: { distM: number; spanKey: string; spanDisplay: string } | null = null;
+      let best: { score: number; spanKey: string; spanDisplay: string } | null = null;
 
       for (const seg of orderedTowerSegments) {
         const dx = seg.p2.x - seg.p1.x;
@@ -692,11 +754,16 @@ export default function ParcelInputPreviewMap({
         const lenSq = dx * dx + dy * dy;
         if (lenSq < 1) continue;
         const tRaw = ((m.x - seg.p1.x) * dx + (m.y - seg.p1.y) * dy) / lenSq;
-        if (tRaw < -0.08 || tRaw > 1.08) continue;
+        if (tRaw < -0.15 || tRaw > 1.15) continue;
         const t = Math.max(0, Math.min(1, tRaw));
-        const distM = Math.hypot(m.x - (seg.p1.x + t * dx), m.y - (seg.p1.y + t * dy));
-        if (distM <= 140 && (!best || distM < best.distM)) {
-          best = { distM, spanKey: seg.spanKey, spanDisplay: seg.spanDisplay };
+        const perpDistM = Math.hypot(m.x - (seg.p1.x + t * dx), m.y - (seg.p1.y + t * dy));
+        if (perpDistM > 350) continue;
+        // Prefer segments where the centroid falls strictly between the two endpoint towers (0 <= tRaw <= 1)
+        const overshootPenalty =
+          tRaw < 0 ? Math.abs(tRaw) * seg.lenM * 2 : tRaw > 1 ? (tRaw - 1) * seg.lenM * 2 : 0;
+        const score = perpDistM + overshootPenalty;
+        if (!best || score < best.score) {
+          best = { score, spanKey: seg.spanKey, spanDisplay: seg.spanDisplay };
         }
       }
       return best ? { spanKey: best.spanKey, spanDisplay: best.spanDisplay } : null;
@@ -734,13 +801,12 @@ export default function ParcelInputPreviewMap({
 
         const props = feat.properties || {};
         const desaRaw = fm.desa ? String(props[fm.desa] || '').trim() : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan', 'ds']);
-        const spanRaw = fm.span
-          ? String(props[fm.span] || '').trim()
-          : findPropCaseInsensitive(props, ['span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas', 'jalur', 'tower']);
+        const extractedSpan = extractValidSpanFromFeatureProps(props, fm);
+        const spanRaw = extractedSpan.spanRaw;
         const nobidRaw = fm.nobid ? String(props[fm.nobid] || '').trim() : findPropCaseInsensitive(props, ['nobid', 'no_bidang', 'no_persil', 'no_bid', 'nomor', 'no', 'bidang', 'fid', 'id']);
         const codeRaw = fm.code ? String(props[fm.code] || '').trim() : findPropCaseInsensitive(props, ['code', 'kode', 'id_unik']);
 
-        const explicitSpanKey = canonicalizeSpanKey(spanRaw);
+        const explicitSpanKey = extractedSpan.spanKey;
         const inferred = !explicitSpanKey ? inferSpanFromTowers(bbox.centroid.lat, bbox.centroid.lng) : null;
         const resolvedSpanKey = explicitSpanKey || inferred?.spanKey || '';
         const resolvedSpanDisplay = spanRaw || inferred?.spanDisplay || '';
@@ -819,7 +885,27 @@ export default function ParcelInputPreviewMap({
     [dbRecordLookup]
   );
 
-  // Match the currently edited/selected parcel in FormInput (strictly respecting canonical Span!)
+  // Active span's tower segment (if both endpoint towers exist in Tower layer) for rock-solid proximity matching & camera fallback
+  const activeSpanTowerSegment = useMemo(() => {
+    if (!activeSpanNorm) return null;
+    const directSeg = orderedTowerSegments.find(s => s.spanKey === activeSpanNorm);
+    if (directSeg) return directSeg;
+
+    const eps = parseSpanEndpoints(activeRecord.SPAN || '');
+    if (eps.length < 2) return null;
+    const t1 = allTowerFeatures.find(tf => tf.token?.canonicalId === eps[0].canonicalId);
+    const t2 = allTowerFeatures.find(tf => tf.token?.canonicalId === eps[eps.length - 1].canonicalId);
+    if (!t1 || !t2) return null;
+    return {
+      p1: t1.merc,
+      p2: t2.merc,
+      lenM: Math.hypot(t2.merc.x - t1.merc.x, t2.merc.y - t1.merc.y),
+      spanKey: activeSpanNorm,
+      spanDisplay: activeRecord.SPAN || ''
+    };
+  }, [activeSpanNorm, activeRecord.SPAN, orderedTowerSegments, allTowerFeatures]);
+
+  // Match the currently edited/selected parcel in FormInput (strictly respecting canonical Span + tower-segment proximity!)
   const matchedActiveEntry = useMemo(() => {
     if (!activeDesaNorm && !activeSpanNorm && !activeNobidNorm && !activeCodeNorm) return null;
     if (indexedBidangFeatures.length === 0) return null;
@@ -851,7 +937,33 @@ export default function ParcelInputPreviewMap({
       if (mSpanNobid) return mSpanNobid;
     }
 
-    // 4. DESA + NOBID fallback ONLY when either activeRecord or feature lacks a Span (never cross-span!)
+    // 4. Tower-segment proximity match: among polygons with matching NOBID, pick the one lying closest to active span towers!
+    if (activeSpanTowerSegment && activeNobidNorm) {
+      const sameDesaCandidates = indexedBidangFeatures.filter(
+        item => item.nobidNorm === activeNobidNorm && (!activeDesaNorm || !item.desaNorm || item.desaNorm === activeDesaNorm)
+      );
+      const allNobidCandidates =
+        sameDesaCandidates.length > 0
+          ? sameDesaCandidates
+          : indexedBidangFeatures.filter(item => item.nobidNorm === activeNobidNorm);
+      let best: { item: (typeof indexedBidangFeatures)[0]; distM: number } | null = null;
+      const seg = activeSpanTowerSegment;
+      const dx = seg.p2.x - seg.p1.x;
+      const dy = seg.p2.y - seg.p1.y;
+      const lenSq = Math.max(1, dx * dx + dy * dy);
+
+      for (const item of allNobidCandidates) {
+        const m = wgs84ToWebMercator(item.bbox.centroid.lat, item.bbox.centroid.lng);
+        const t = Math.max(0, Math.min(1, ((m.x - seg.p1.x) * dx + (m.y - seg.p1.y) * dy) / lenSq));
+        const distM = Math.hypot(m.x - (seg.p1.x + t * dx), m.y - (seg.p1.y + t * dy));
+        if (distM <= 450 && (!best || distM < best.distM)) {
+          best = { item, distM };
+        }
+      }
+      if (best) return best.item;
+    }
+
+    // 5. DESA + NOBID fallback ONLY when either activeRecord or feature lacks a Span (never cross-span!)
     if (activeDesaNorm && activeNobidNorm) {
       const mNoSpan = indexedBidangFeatures.find(
         item =>
@@ -863,7 +975,7 @@ export default function ParcelInputPreviewMap({
     }
 
     return null;
-  }, [indexedBidangFeatures, activeDesaNorm, activeSpanNorm, activeNobidNorm, activeCodeNorm]);
+  }, [indexedBidangFeatures, activeDesaNorm, activeSpanNorm, activeNobidNorm, activeCodeNorm, activeSpanTowerSegment]);
 
   // Compute GIS polygon area (m²) for active parcel quick cross-check
   const activeGisAreaM2 = useMemo(() => {
@@ -1689,10 +1801,19 @@ export default function ParcelInputPreviewMap({
     }
 
     // Auto-zoom whenever the matched active parcel or rotation changes
-    const autoZoomKey = `${matchedActiveEntry?.uid || 'none'}__${Math.round(effectiveRotationAngle)}`;
+    const autoZoomKey = `${matchedActiveEntry?.uid || activeSpanNorm || 'none'}__${Math.round(effectiveRotationAngle)}`;
     if (matchedActiveEntry && lastAutoZoomKeyRef.current !== autoZoomKey) {
       lastAutoZoomKeyRef.current = autoZoomKey;
       setTimeout(() => zoomToActiveParcel(), 60);
+    } else if (!matchedActiveEntry && activeSpanTowerSegment && lastAutoZoomKeyRef.current !== autoZoomKey) {
+      // Even if a specific parcel isn't matched in GeoJSON yet, center directly on the active Span's tower midpoint!
+      const eps = parseSpanEndpoints(activeRecord.SPAN || '');
+      const t1 = eps.length >= 2 ? allTowerFeatures.find(tf => tf.token?.canonicalId === eps[0].canonicalId) : null;
+      const t2 = eps.length >= 2 ? allTowerFeatures.find(tf => tf.token?.canonicalId === eps[eps.length - 1].canonicalId) : null;
+      if (t1 && t2) {
+        lastAutoZoomKeyRef.current = autoZoomKey;
+        map.setView([(t1.lat + t2.lat) / 2, (t1.lng + t2.lng) / 2], 17.5, { animate: true });
+      }
     } else if (!matchedActiveEntry && indexedBidangFeatures.length > 0 && lastAutoZoomKeyRef.current !== 'fallback_all') {
       // Fit to Desa or project overview when no specific parcel is selected yet
       const desaFeatures = activeDesaNorm
@@ -1720,6 +1841,9 @@ export default function ParcelInputPreviewMap({
     effectiveRotationAngle,
     showBoundaryFill,
     resolveDbRecordForFeature,
+    activeSpanTowerSegment,
+    activeRecord.SPAN,
+    allTowerFeatures,
     zoomToActiveParcel
   ]);
 
