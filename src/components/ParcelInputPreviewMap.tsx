@@ -147,15 +147,23 @@ function normalizeTowerToken(raw: any): { canonicalId: string; displayName: stri
     };
   }
 
-  // Match T.40, T02, T-15A, Tower 15A, TWR 1, TPK 1, or plain number 40 (exact match with PetaBidangTanah.tsx)
-  const m = str.match(/^(?:t(?:ower|wr|pk|apak)?[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+  // Match T.40, T02, T-15A, Tower 15A, TWR 1, BP 18, BP.19, KP 12, or plain number 40
+  const m = str.match(/^(?:([a-zA-Z]{1,6})[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/);
   if (m) {
-    const numVal = parseInt(m[1], 10);
+    const rawPrefix = (m[1] || '').toUpperCase();
+    // Reject non-tower labels like "DESA 1", "BIDANG 3", "RT 2", "RW 1", "BLOK 4"
+    if (rawPrefix && /^(DESA|BIDANG|PERSIL|LUAS|BLOK|RT|RW|NO|FID|ID|NOMOR|NOMER)$/.test(rawPrefix)) {
+      return null;
+    }
+    const numVal = parseInt(m[2], 10);
     const numStr = String(isNaN(numVal) ? 0 : numVal);
-    const suffix = (m[2] || '').toUpperCase();
+    const suffix = (m[3] || '').toUpperCase();
+    const isGenericTowerPrefix = !rawPrefix || /^(T|TOWER|TWR|TPK|TAPAK|TW)$/.test(rawPrefix);
+    const displayName = isGenericTowerPrefix ? `T.${numStr}${suffix}` : `${rawPrefix} ${numStr}${suffix}`;
     return {
-      canonicalId: `T.${numStr}${suffix}`,
-      displayName: `T.${numStr}${suffix}`,
+      // Numeric canonical ID so "BP 18", "T.18", "BP.018", and "18" all unify reliably
+      canonicalId: `N${numStr}${suffix}`,
+      displayName,
       sortNum: numVal,
       suffix
     };
@@ -190,6 +198,19 @@ function parseSpanEndpoints(spanName: string): { canonicalId: string; displayNam
     });
   }
   return unique;
+}
+
+/**
+ * Canonicalizes any span format into a uniform key so "BP 18 - BP 19", "BP 18-19",
+ * "BP 19 - BP 18", "T.18 - T.19", and "18-19" all produce "N18__N19".
+ */
+function canonicalizeSpanKey(spanStr: string): string {
+  if (!spanStr) return '';
+  const eps = parseSpanEndpoints(spanStr);
+  if (eps.length >= 2) {
+    return `${eps[0].canonicalId}__${eps[eps.length - 1].canonicalId}`;
+  }
+  return normalizeSpan(spanStr);
 }
 
 function extractTowerCandidateValues(props: any, layer?: LoadedGeoJSON): string[] {
@@ -519,42 +540,175 @@ export default function ParcelInputPreviewMap({
     return () => unsub();
   }, [cogProjectKey, activeProject?.aerialCogFileId, activeProject?.aerialCogUrl, activeProject?.aerialCogEpsg]);
 
-  // Build lookup map of DB records by normalized key for fast neighbor owner lookup
+  // Build lookup map of DB records using canonical Span keys (prevents cross-span mismatch like BP 18-19 -> BP 15-16!)
   const dbRecordLookup = useMemo(() => {
     const byDesaSpanNobid = new Map<string, LandRecord>();
-    const byDesaNobid = new Map<string, LandRecord>();
+    const bySpanNobid = new Map<string, LandRecord>();
+    const byDesaNobidCounts = new Map<string, number>();
+    const byDesaNobidFirst = new Map<string, LandRecord>();
     const byCode = new Map<string, LandRecord>();
 
     for (const r of records) {
       const nDesa = normalizeDesa(r.DESA || '');
-      const nSpan = normalizeSpan(r.SPAN || '');
+      const nSpanKey = canonicalizeSpanKey(r.SPAN || '');
       const nNobid = normalizeNobid(r.NOBID || '');
       const nCode = String(r.CODE || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
       if (nCode) byCode.set(nCode, r);
-      if (nDesa && nSpan && nNobid) byDesaSpanNobid.set(`${nDesa}__${nSpan}__${nNobid}`, r);
-      if (nDesa && nNobid && !byDesaNobid.has(`${nDesa}__${nNobid}`)) {
-        byDesaNobid.set(`${nDesa}__${nNobid}`, r);
+      if (nDesa && nSpanKey && nNobid) byDesaSpanNobid.set(`${nDesa}__${nSpanKey}__${nNobid}`, r);
+      if (nSpanKey && nNobid && !bySpanNobid.has(`${nSpanKey}__${nNobid}`)) {
+        bySpanNobid.set(`${nSpanKey}__${nNobid}`, r);
+      }
+      if (nDesa && nNobid) {
+        const k = `${nDesa}__${nNobid}`;
+        byDesaNobidCounts.set(k, (byDesaNobidCounts.get(k) || 0) + 1);
+        if (!byDesaNobidFirst.has(k)) byDesaNobidFirst.set(k, r);
       }
     }
-    return { byDesaSpanNobid, byDesaNobid, byCode };
+
+    // Only allow Desa+Nobid fallback when that (Desa, Nobid) is genuinely unique across the entire village
+    const byDesaNobidUnique = new Map<string, LandRecord>();
+    byDesaNobidFirst.forEach((rec, key) => {
+      if ((byDesaNobidCounts.get(key) || 0) === 1) {
+        byDesaNobidUnique.set(key, rec);
+      }
+    });
+
+    return { byDesaSpanNobid, bySpanNobid, byDesaNobidUnique, byCode };
   }, [records]);
 
   const activeDesaNorm = useMemo(() => normalizeDesa(activeRecord.DESA || ''), [activeRecord.DESA]);
-  const activeSpanNorm = useMemo(() => normalizeSpan(activeRecord.SPAN || ''), [activeRecord.SPAN]);
+  const activeSpanNorm = useMemo(() => canonicalizeSpanKey(activeRecord.SPAN || ''), [activeRecord.SPAN]);
   const activeNobidNorm = useMemo(() => normalizeNobid(activeRecord.NOBID || ''), [activeRecord.NOBID]);
   const activeCodeNorm = useMemo(
     () => String(activeRecord.CODE || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, ''),
     [activeRecord.CODE]
   );
 
-  // Extract all polygon (bidang) features across loadedGeoJSONs with normalized metadata
+  // Extract all tower features once (shared by geometric span inference & horizontal rotation!)
+  const allTowerFeatures = useMemo(() => {
+    const towers: Array<{
+      lat: number;
+      lng: number;
+      merc: { x: number; y: number };
+      candidates: string[];
+      token: { canonicalId: string; displayName: string; sortNum: number; suffix: string } | null;
+      orderIdx: number;
+    }> = [];
+    let towerOrder = 0;
+
+    loadedGeoJSONs.forEach(layer => {
+      if (!layer?.data?.features) return;
+      const isTapakLine =
+        layer.type === 'jalur' && /tower|tapak|tiang/i.test(`${layer.name || ''} ${layer.id || ''}`);
+      if (isTapakLine) return;
+      const isTowerLayer =
+        layer.type === 'tower' ||
+        /tower|tapak|tiang|titik|tw/i.test(layer.name || '') ||
+        /tower|tapak|tw/i.test(layer.id || '');
+      if (!isTowerLayer || (layer.type === 'bidang' && !isTowerLayer)) return;
+
+      layer.data.features.forEach((f: any) => {
+        const gType = f?.geometry?.type || '';
+        if (gType === 'LineString' || gType === 'MultiLineString') return;
+        const pts = collectFeatureLngLatCoords(f.geometry);
+        const bb = getFeatureBBoxAndCentroid(pts);
+        if (!bb) return;
+        const candidates = extractTowerCandidateValues(f.properties, layer);
+        let token: { canonicalId: string; displayName: string; sortNum: number; suffix: string } | null = null;
+        for (const c of candidates) {
+          const parsed = normalizeTowerToken(c);
+          if (parsed) {
+            token = parsed;
+            break;
+          }
+        }
+        towers.push({
+          lat: bb.centroid.lat,
+          lng: bb.centroid.lng,
+          merc: wgs84ToWebMercator(bb.centroid.lat, bb.centroid.lng),
+          candidates,
+          token,
+          orderIdx: towerOrder++
+        });
+      });
+    });
+
+    return towers;
+  }, [loadedGeoJSONs]);
+
+  // Build consecutive tower span segments (e.g. BP 18 - BP 19) for geometric span inference when a polygon lacks SPAN property
+  const orderedTowerSegments = useMemo(() => {
+    const byId = new Map<
+      string,
+      { canonicalId: string; displayName: string; sortNum: number; suffix: string; merc: { x: number; y: number } }
+    >();
+    for (const tf of allTowerFeatures) {
+      if (!tf.token) continue;
+      if (!byId.has(tf.token.canonicalId)) {
+        byId.set(tf.token.canonicalId, {
+          ...tf.token,
+          merc: tf.merc
+        });
+      }
+    }
+    const sorted = Array.from(byId.values()).sort((a, b) => {
+      if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+      return a.suffix.localeCompare(b.suffix);
+    });
+
+    const segments: Array<{
+      p1: { x: number; y: number };
+      p2: { x: number; y: number };
+      lenM: number;
+      spanKey: string;
+      spanDisplay: string;
+    }> = [];
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      const lenM = Math.hypot(b.merc.x - a.merc.x, b.merc.y - a.merc.y);
+      if (lenM < 15 || lenM > 2000) continue;
+      segments.push({
+        p1: a.merc,
+        p2: b.merc,
+        lenM,
+        spanKey: `${a.canonicalId}__${b.canonicalId}`,
+        spanDisplay: `${a.displayName} - ${b.displayName}`
+      });
+    }
+    return segments;
+  }, [allTowerFeatures]);
+
+  // Extract all polygon (bidang) features across loadedGeoJSONs with canonical span & geometric fallback
   const indexedBidangFeatures = useMemo(() => {
+    const inferSpanFromTowers = (lat: number, lng: number): { spanKey: string; spanDisplay: string } | null => {
+      if (orderedTowerSegments.length === 0) return null;
+      const m = wgs84ToWebMercator(lat, lng);
+      let best: { distM: number; spanKey: string; spanDisplay: string } | null = null;
+
+      for (const seg of orderedTowerSegments) {
+        const dx = seg.p2.x - seg.p1.x;
+        const dy = seg.p2.y - seg.p1.y;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq < 1) continue;
+        const tRaw = ((m.x - seg.p1.x) * dx + (m.y - seg.p1.y) * dy) / lenSq;
+        if (tRaw < -0.08 || tRaw > 1.08) continue;
+        const t = Math.max(0, Math.min(1, tRaw));
+        const distM = Math.hypot(m.x - (seg.p1.x + t * dx), m.y - (seg.p1.y + t * dy));
+        if (distM <= 140 && (!best || distM < best.distM)) {
+          best = { distM, spanKey: seg.spanKey, spanDisplay: seg.spanDisplay };
+        }
+      }
+      return best ? { spanKey: best.spanKey, spanDisplay: best.spanDisplay } : null;
+    };
+
     const list: Array<{
       uid: string;
       feature: any;
       layer: LoadedGeoJSON;
       desaRaw: string;
       spanRaw: string;
+      spanDisplay: string;
       nobidRaw: string;
       codeRaw: string;
       desaNorm: string;
@@ -580,9 +734,16 @@ export default function ParcelInputPreviewMap({
 
         const props = feat.properties || {};
         const desaRaw = fm.desa ? String(props[fm.desa] || '').trim() : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan', 'ds']);
-        const spanRaw = fm.span ? String(props[fm.span] || '').trim() : findPropCaseInsensitive(props, ['span', 'section', 'jalur', 'tower']);
+        const spanRaw = fm.span
+          ? String(props[fm.span] || '').trim()
+          : findPropCaseInsensitive(props, ['span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas', 'jalur', 'tower']);
         const nobidRaw = fm.nobid ? String(props[fm.nobid] || '').trim() : findPropCaseInsensitive(props, ['nobid', 'no_bidang', 'no_persil', 'no_bid', 'nomor', 'no', 'bidang', 'fid', 'id']);
         const codeRaw = fm.code ? String(props[fm.code] || '').trim() : findPropCaseInsensitive(props, ['code', 'kode', 'id_unik']);
+
+        const explicitSpanKey = canonicalizeSpanKey(spanRaw);
+        const inferred = !explicitSpanKey ? inferSpanFromTowers(bbox.centroid.lat, bbox.centroid.lng) : null;
+        const resolvedSpanKey = explicitSpanKey || inferred?.spanKey || '';
+        const resolvedSpanDisplay = spanRaw || inferred?.spanDisplay || '';
 
         const propsStr = JSON.stringify(props).toLowerCase();
         const isRoad = /\b(jalan|jln|road|gang|akses|street|sarana_jalan|sarana_jln)\b/i.test(propsStr);
@@ -603,10 +764,11 @@ export default function ParcelInputPreviewMap({
           layer,
           desaRaw,
           spanRaw,
+          spanDisplay: resolvedSpanDisplay,
           nobidRaw,
           codeRaw,
           desaNorm: normalizeDesa(desaRaw),
-          spanNorm: normalizeSpan(spanRaw),
+          spanNorm: resolvedSpanKey,
           nobidNorm: normalizeNobid(nobidRaw),
           codeNorm: codeRaw.toUpperCase().replace(/[^A-Z0-9]/g, ''),
           isRoad,
@@ -619,20 +781,58 @@ export default function ParcelInputPreviewMap({
     });
 
     return list;
-  }, [loadedGeoJSONs]);
+  }, [loadedGeoJSONs, orderedTowerSegments]);
 
-  // Match the currently edited/selected parcel in FormInput
+  // Strict DB record resolver for any GeoJSON parcel feature (NEVER cross-matches a different Span!)
+  const resolveDbRecordForFeature = useCallback(
+    (item: { desaNorm: string; spanNorm: string; nobidNorm: string; codeNorm: string }): LandRecord | null => {
+      // 1. Exact CODE match (only if span does not conflict when both are known)
+      if (item.codeNorm) {
+        const byCodeRec = dbRecordLookup.byCode.get(item.codeNorm) || null;
+        if (byCodeRec) {
+          const recSpanKey = canonicalizeSpanKey(byCodeRec.SPAN || '');
+          if (!item.spanNorm || !recSpanKey || recSpanKey === item.spanNorm) {
+            return byCodeRec;
+          }
+        }
+      }
+
+      // 2. Exact DESA + canonical SPAN + NOBID match
+      if (item.desaNorm && item.spanNorm && item.nobidNorm) {
+        const exact = dbRecordLookup.byDesaSpanNobid.get(`${item.desaNorm}__${item.spanNorm}__${item.nobidNorm}`);
+        if (exact) return exact;
+      }
+
+      // 3. Canonical SPAN + NOBID match (handles minor village spelling variations without crossing spans)
+      if (item.spanNorm && item.nobidNorm) {
+        const bySpan = dbRecordLookup.bySpanNobid.get(`${item.spanNorm}__${item.nobidNorm}`);
+        if (bySpan) return bySpan;
+      }
+
+      // 4. Only if feature has NO known span at all, fall back to unique (DESA, NOBID)
+      if (!item.spanNorm && item.desaNorm && item.nobidNorm) {
+        return dbRecordLookup.byDesaNobidUnique.get(`${item.desaNorm}__${item.nobidNorm}`) || null;
+      }
+
+      return null;
+    },
+    [dbRecordLookup]
+  );
+
+  // Match the currently edited/selected parcel in FormInput (strictly respecting canonical Span!)
   const matchedActiveEntry = useMemo(() => {
     if (!activeDesaNorm && !activeSpanNorm && !activeNobidNorm && !activeCodeNorm) return null;
     if (indexedBidangFeatures.length === 0) return null;
 
     // 1. Exact CODE match
     if (activeCodeNorm) {
-      const mCode = indexedBidangFeatures.find(item => item.codeNorm && item.codeNorm === activeCodeNorm);
+      const mCode = indexedBidangFeatures.find(
+        item => item.codeNorm && item.codeNorm === activeCodeNorm && (!activeSpanNorm || !item.spanNorm || item.spanNorm === activeSpanNorm)
+      );
       if (mCode) return mCode;
     }
 
-    // 2. Exact DESA + SPAN + NOBID match
+    // 2. Exact DESA + canonical SPAN + NOBID match
     if (activeDesaNorm && activeSpanNorm && activeNobidNorm) {
       const mExact = indexedBidangFeatures.find(
         item =>
@@ -643,20 +843,23 @@ export default function ParcelInputPreviewMap({
       if (mExact) return mExact;
     }
 
-    // 3. DESA + NOBID match (if span string slightly differs in GeoJSON)
-    if (activeDesaNorm && activeNobidNorm) {
-      const mDesaNobid = indexedBidangFeatures.find(
-        item => item.desaNorm === activeDesaNorm && item.nobidNorm === activeNobidNorm
-      );
-      if (mDesaNobid) return mDesaNobid;
-    }
-
-    // 4. SPAN + NOBID match
+    // 3. Canonical SPAN + NOBID match
     if (activeSpanNorm && activeNobidNorm) {
       const mSpanNobid = indexedBidangFeatures.find(
         item => item.spanNorm === activeSpanNorm && item.nobidNorm === activeNobidNorm
       );
       if (mSpanNobid) return mSpanNobid;
+    }
+
+    // 4. DESA + NOBID fallback ONLY when either activeRecord or feature lacks a Span (never cross-span!)
+    if (activeDesaNorm && activeNobidNorm) {
+      const mNoSpan = indexedBidangFeatures.find(
+        item =>
+          item.desaNorm === activeDesaNorm &&
+          item.nobidNorm === activeNobidNorm &&
+          (!activeSpanNorm || !item.spanNorm)
+      );
+      if (mNoSpan) return mNoSpan;
     }
 
     return null;
@@ -787,42 +990,6 @@ export default function ParcelInputPreviewMap({
         };
       }
     }
-
-    // Collect all tower features once (matching PetaBidangTanah.tsx layer detection)
-    const allTowerFeatures: Array<{
-      lat: number;
-      lng: number;
-      merc: { x: number; y: number };
-      candidates: string[];
-      orderIdx: number;
-    }> = [];
-    let towerOrder = 0;
-    loadedGeoJSONs.forEach(layer => {
-      if (!layer?.data?.features) return;
-      const isTapakLine =
-        layer.type === 'jalur' && /tower|tapak|tiang/i.test(`${layer.name || ''} ${layer.id || ''}`);
-      if (isTapakLine) return;
-      const isTowerLayer =
-        layer.type === 'tower' ||
-        /tower|tapak|tiang|titik|tw/i.test(layer.name || '') ||
-        /tower|tapak|tw/i.test(layer.id || '');
-      if (!isTowerLayer || (layer.type === 'bidang' && !isTowerLayer)) return;
-
-      layer.data.features.forEach((f: any) => {
-        const gType = f?.geometry?.type || '';
-        if (gType === 'LineString' || gType === 'MultiLineString') return;
-        const pts = collectFeatureLngLatCoords(f.geometry);
-        const bb = getFeatureBBoxAndCentroid(pts);
-        if (!bb) return;
-        allTowerFeatures.push({
-          lat: bb.centroid.lat,
-          lng: bb.centroid.lng,
-          merc: wgs84ToWebMercator(bb.centroid.lat, bb.centroid.lng),
-          candidates: extractTowerCandidateValues(f.properties, layer),
-          orderIdx: towerOrder++
-        });
-      });
-    });
 
     // 1. Primary (PetaBidangTanah.tsx exact match): Match Tower Kecil & Tower Besar from Tower layers
     const endpoints = parseSpanEndpoints(targetSpanStr);
@@ -987,6 +1154,7 @@ export default function ParcelInputPreviewMap({
     activeSpanNorm,
     matchedActiveEntry,
     loadedGeoJSONs,
+    allTowerFeatures,
     indexedBidangFeatures,
     baseGeojsonRotasi
   ]);
@@ -1036,17 +1204,8 @@ export default function ParcelInputPreviewMap({
         const compassDir = getCompassDirection(dEast, dNorth);
         const screenDir = getRotatedScreenDirection(dEast, dNorth, effectiveRotationAngle);
 
-        // Cross-match with DB records for accurate owner NAMA & LUAS
-        let matchedDbRec: LandRecord | null = null;
-        if (item.codeNorm) {
-          matchedDbRec = dbRecordLookup.byCode.get(item.codeNorm) || null;
-        }
-        if (!matchedDbRec && item.desaNorm && item.spanNorm && item.nobidNorm) {
-          matchedDbRec = dbRecordLookup.byDesaSpanNobid.get(`${item.desaNorm}__${item.spanNorm}__${item.nobidNorm}`) || null;
-        }
-        if (!matchedDbRec && item.desaNorm && item.nobidNorm) {
-          matchedDbRec = dbRecordLookup.byDesaNobid.get(`${item.desaNorm}__${item.nobidNorm}`) || null;
-        }
+        // Cross-match with DB records strictly respecting canonical Span
+        const matchedDbRec = resolveDbRecordForFeature(item);
 
         const props = item.feature.properties || {};
         const fallbackOwner = findPropCaseInsensitive(props, ['nama', 'pemilik', 'owner', 'name']);
@@ -1062,7 +1221,7 @@ export default function ParcelInputPreviewMap({
               ? fallbackOwner || 'Sungai / Saluran Air'
               : matchedDbRec?.NAMA || fallbackOwner || 'Belum di DB',
           desa: matchedDbRec?.DESA || item.desaRaw || activeRecord.DESA || '-',
-          span: matchedDbRec?.SPAN || item.spanRaw || activeRecord.SPAN || '-',
+          span: matchedDbRec?.SPAN || item.spanDisplay || activeRecord.SPAN || '-',
           luas: matchedDbRec?.LUAS || '',
           kind,
           compassDir,
@@ -1086,7 +1245,7 @@ export default function ParcelInputPreviewMap({
     });
 
     return neighbors;
-  }, [matchedActiveEntry, indexedBidangFeatures, dbRecordLookup, effectiveRotationAngle, activeRecord.DESA, activeRecord.SPAN]);
+  }, [matchedActiveEntry, indexedBidangFeatures, resolveDbRecordForFeature, effectiveRotationAngle, activeRecord.DESA, activeRecord.SPAN]);
 
   const adjacentUidSet = useMemo(() => new Set(adjacentNeighbors.map(n => n.id)), [adjacentNeighbors]);
 
@@ -1419,20 +1578,23 @@ export default function ParcelInputPreviewMap({
               setSelectedNeighborPopup(matchedNeighbor);
               return;
             }
-            // Also allow inspecting non-adjacent nearby parcels cleanly
-            const dbRec =
-              (item.codeNorm && dbRecordLookup.byCode.get(item.codeNorm)) ||
-              (item.desaNorm && item.spanNorm && item.nobidNorm && dbRecordLookup.byDesaSpanNobid.get(`${item.desaNorm}__${item.spanNorm}__${item.nobidNorm}`)) ||
-              (item.desaNorm && item.nobidNorm && dbRecordLookup.byDesaNobid.get(`${item.desaNorm}__${item.nobidNorm}`)) ||
-              null;
+            // Also allow inspecting non-adjacent nearby parcels strictly matching their own Span!
+            const dbRec = resolveDbRecordForFeature(item);
+            let fallbackGisArea = '';
+            if (!dbRec?.LUAS && item.feature?.geometry) {
+              try {
+                const a = calculateGeometryArea(item.feature.geometry);
+                if (Number.isFinite(a) && a > 0) fallbackGisArea = `GIS ${a.toFixed(1)}`;
+              } catch {}
+            }
 
             setSelectedNeighborPopup({
               id: item.uid,
               nobid: item.displayLabel || dbRec?.NOBID || '-',
-              nama: dbRec?.NAMA || findPropCaseInsensitive(item.feature.properties, ['nama', 'pemilik', 'name']) || 'Bidang Sekitar',
+              nama: dbRec?.NAMA || findPropCaseInsensitive(item.feature.properties, ['nama', 'pemilik', 'name']) || 'Belum di DB',
               desa: dbRec?.DESA || item.desaRaw || '-',
-              span: dbRec?.SPAN || item.spanRaw || '-',
-              luas: dbRec?.LUAS || '',
+              span: dbRec?.SPAN || item.spanDisplay || '-',
+              luas: dbRec?.LUAS || fallbackGisArea,
               kind: item.isRoad ? 'road' : item.isWater ? 'water' : 'parcel',
               compassDir: 'Sekitar',
               screenDir: '-',
@@ -1557,7 +1719,7 @@ export default function ParcelInputPreviewMap({
     activeRecord.NOBID,
     effectiveRotationAngle,
     showBoundaryFill,
-    dbRecordLookup,
+    resolveDbRecordForFeature,
     zoomToActiveParcel
   ]);
 
