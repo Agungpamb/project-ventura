@@ -17,6 +17,9 @@ import { analyzeRecordPlantRepetition, consolidateRepeatedPlantsInRecord } from 
 interface QCPanelProps {
   records: LandRecord[];
   adminEmail: string;
+  assignedDesas?: string[];
+  initialInspectRecord?: LandRecord | null;
+  onClearInitialInspectRecord?: () => void;
   onSaveQC: (record: LandRecord) => Promise<void>;
   onNavigateToSanding?: () => void;
   onNavigateToSandingEsdm?: () => void;
@@ -53,6 +56,9 @@ const LEGACY_PERALIHAN_OPTIONS = [
 export default function QCPanel({
   records,
   adminEmail,
+  assignedDesas,
+  initialInspectRecord,
+  onClearInitialInspectRecord,
   onSaveQC,
   onNavigateToSanding,
   onNavigateToSandingEsdm,
@@ -63,7 +69,7 @@ export default function QCPanel({
   activeProjectName,
   onSwitchProject
 }: QCPanelProps) {
-  const [filterTab, setFilterTab] = useState<QcFilterTab>('ALL');
+  const [filterTab, setFilterTab] = useState<QcFilterTab>('QUEUE');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRecord, setSelectedRecord] = useState<LandRecord | null>(null);
 
@@ -217,6 +223,15 @@ export default function QCPanel({
     setSelectedRecord(null);
     setActionMessage(null);
   };
+
+  // Auto-open inspection modal when jumped from QC notification bell
+  useEffect(() => {
+    if (initialInspectRecord) {
+      setFilterTab('QUEUE');
+      handleInspect(initialInspectRecord);
+      onClearInitialInspectRecord?.();
+    }
+  }, [initialInspectRecord]);
 
   // Auto-detect checklist items from Google Drive links (keeping Form Inventarisasi strictly manual!)
   const handleAutoDetectFromLinks = () => {
@@ -468,12 +483,17 @@ export default function QCPanel({
       <div className="glass-card p-6 rounded-2xl shadow-xl space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <h1 className="text-xl font-bold text-white tracking-tight flex items-center gap-2 font-sans">
+            <h1 className="text-xl font-bold text-white tracking-tight flex flex-wrap items-center gap-2 font-sans">
               <ShieldCheck className="w-6 h-6 text-amber-400" />
-              Verifikasi &amp; Quality Control (QC Awal)
+              <span>Verifikasi &amp; Quality Control (QC Awal)</span>
+              {assignedDesas && assignedDesas.length > 0 && (
+                <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/35">
+                  Wilayah Tugas QC: {assignedDesas.join(', ')}
+                </span>
+              )}
             </h1>
             <p className="text-xs text-slate-400 mt-1">
-              Panel verifikasi berkas QC Awal (Checklist KTP, KK, Alas Hak, Dokumen Pendukung, Selfi, Photo Inventarisasi, Form Inventarisasi, Berkas Fasum &amp; Konsinyasi) serta kendali persetujuan ke tahap Upload Trabas.
+              Secara default menampilkan <strong>Antrean Masuk QC</strong> (bidang yang sudah diajukan Tim Input dan siap di-QC). Klik tab lain untuk melihat riwayat Revisi, Lolos QC, atau Semua Data.
             </p>
           </div>
 
@@ -765,8 +785,21 @@ export default function QCPanel({
               <tbody className="divide-y divide-white/5 text-xs text-slate-300">
                 {filteredRecords.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-6 py-12 text-center text-slate-400 italic bg-white/5">
-                      Tidak ada data lahan yang sesuai dengan kriteria filter.
+                    <td colSpan={6} className="px-6 py-12 text-center text-slate-400 bg-white/5 space-y-2">
+                      <p className="italic">
+                        {filterTab === 'QUEUE'
+                          ? 'Belum ada bidang baru yang diajukan untuk QC saat ini.'
+                          : 'Tidak ada data lahan yang sesuai dengan kriteria filter.'}
+                      </p>
+                      {filterTab === 'QUEUE' && records.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFilterTab('ALL')}
+                          className="mt-2 px-3.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-xs font-bold cursor-pointer transition-all"
+                        >
+                          Lihat Semua Data ({records.length} Bidang)
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ) : (

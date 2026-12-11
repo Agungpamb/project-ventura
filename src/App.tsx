@@ -358,6 +358,8 @@ export default function App() {
     return (localStorage.getItem('project_ventura_role') as any) || null;
   });
   const [isFieldNotifOpen, setIsFieldNotifOpen] = useState(false);
+  const [isQcNotifOpen, setIsQcNotifOpen] = useState(false);
+  const [selectedRecordForQcInspect, setSelectedRecordForQcInspect] = useState<LandRecord | null>(null);
   const [loginRole, setLoginRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'GUEST'>('ADMIN');
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
@@ -3264,6 +3266,29 @@ export default function App() {
   const isQcRole = role === 'QC' || role === 'QC_ONLY';
   const canEditLahan = role === 'ADMIN' || role === 'FIELD' || role === 'QC';
 
+  // QC-only notifications (scoped to QC operator's assignedDesas; NOT shown to Admin!)
+  const qcNotifications = useMemo(() => {
+    if (!isQcRole) {
+      return {
+        resubmissions: [] as LandRecord[],
+        newSubmissions: [] as LandRecord[],
+        allIncoming: [] as LandRecord[]
+      };
+    }
+    const incoming = scopedRecords.filter(
+      r =>
+        String(r.AJUKAN_QC || '').trim().toUpperCase() === 'IYA' &&
+        (!r.QC_STATUS || r.QC_STATUS === 'PENDING')
+    );
+    const resubmissions = incoming.filter(r => Boolean(r.QC_DATE || r.QC_BY));
+    const newSubmissions = incoming.filter(r => !r.QC_DATE && !r.QC_BY);
+    return {
+      resubmissions,
+      newSubmissions,
+      allIncoming: [...resubmissions, ...newSubmissions]
+    };
+  }, [isQcRole, scopedRecords]);
+
   // Guard: QC_ONLY cannot stay on the Input & Edit Lahan route
   useEffect(() => {
     if (role === 'QC_ONLY' && activeMenu === 'input') {
@@ -4682,6 +4707,175 @@ export default function App() {
                   );
                 })()}
 
+                {/* QC-Only Notification Bell (ALWAYS visible for QC & QC Baru, scoped to their assignedDesas; NOT shown to Admin!) */}
+                {isQcRole && (() => {
+                  const resubCount = qcNotifications.resubmissions.length;
+                  const newCount = qcNotifications.newSubmissions.length;
+                  const totalQc = qcNotifications.allIncoming.length;
+                  return (
+                    <div className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setIsQcNotifOpen(prev => !prev)}
+                        className={`relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-black transition-all cursor-pointer shrink-0 ${
+                          totalQc > 0
+                            ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/45'
+                            : 'bg-white/5 hover:bg-white/10 text-slate-300 border-white/15'
+                        }`}
+                        title={
+                          totalQc > 0
+                            ? `Antrean QC: ${totalQc} bidang siap diperiksa (${newCount} baru, ${resubCount} revisi masuk lagi)`
+                            : 'Notifikasi QC: Belum ada bidang baru yang diajukan untuk QC'
+                        }
+                      >
+                        <Bell className={`w-3.5 h-3.5 shrink-0 ${totalQc > 0 ? 'animate-bounce text-amber-400' : 'text-slate-400'}`} />
+                        {totalQc > 0 ? (
+                          <span>{totalQc} Siap QC</span>
+                        ) : (
+                          <span>0</span>
+                        )}
+                        {totalQc > 0 && (
+                          <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping absolute -top-0.5 -right-0.5" />
+                        )}
+                      </button>
+
+                      {isQcNotifOpen && (
+                        <>
+                          <div
+                            className="fixed inset-0 z-40"
+                            onClick={() => setIsQcNotifOpen(false)}
+                          />
+                          <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl z-50 overflow-hidden animate-fadeIn">
+                            <div className="px-4 py-3 bg-slate-950/80 border-b border-white/10 flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Bell className="w-4 h-4 text-amber-400 shrink-0" />
+                                <div className="min-w-0">
+                                  <span className="text-xs font-extrabold text-white block">Notifikasi Pengajuan QC</span>
+                                  {normalizedAssignedDesas.length > 0 && (
+                                    <span className="text-[10px] text-sky-300 font-semibold truncate block">
+                                      Desa Tugas: {normalizedAssignedDesas.join(', ')}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setIsQcNotifOpen(false)}
+                                className="text-slate-400 hover:text-white p-0.5 rounded cursor-pointer shrink-0"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+
+                            <div className="max-h-80 overflow-y-auto p-3 space-y-2.5 scrollbar-thin">
+                              {totalQc === 0 ? (
+                                <div className="py-6 px-3 text-center space-y-1.5">
+                                  <CheckSquare className="w-7 h-7 text-emerald-400 mx-auto opacity-80" />
+                                  <p className="text-xs font-bold text-white">Antrean QC Kosong</p>
+                                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                                    Belum ada bidang baru yang diajukan Tim Input pada desa tugas Anda. Jika ada bidang baru diajukan untuk QC, notifikasi otomatis muncul di sini.
+                                  </p>
+                                </div>
+                              ) : (
+                                <>
+                                  {resubCount > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-sky-300 px-1">
+                                        Revisi Masuk Lagi ({resubCount})
+                                      </p>
+                                      {qcNotifications.resubmissions.slice(0, 5).map((rec, idx) => (
+                                        <button
+                                          key={`qc-resub-${rec.ID_UNIK || rec.CODE}-${idx}`}
+                                          type="button"
+                                          onClick={() => {
+                                            setIsQcNotifOpen(false);
+                                            setSelectedRecordForQcInspect(rec);
+                                            setActiveMenu('qc');
+                                          }}
+                                          className="w-full text-left p-2.5 rounded-xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 transition-all cursor-pointer space-y-0.5"
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-mono text-[11px] font-extrabold text-amber-300 truncate">{rec.CODE}</span>
+                                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 shrink-0">
+                                              Revisi Masuk Lagi
+                                            </span>
+                                          </div>
+                                          <p className="text-[11px] font-bold text-white truncate">
+                                            {rec.NAMA || '-'} <span className="text-slate-400 font-normal">· Desa {rec.DESA}</span>
+                                          </p>
+                                          <p className="text-[10px] text-slate-300 truncate">
+                                            Pengaju: {rec.DIAJUKAN_OLEH || 'Tim Input'} {rec.TGL_AJUKAN_QC ? `(${rec.TGL_AJUKAN_QC})` : ''}
+                                          </p>
+                                          {rec.CATATAN_PENGINPUT && (
+                                            <p className="text-[10px] text-amber-300 line-clamp-1">
+                                              Catatan: {rec.CATATAN_PENGINPUT}
+                                            </p>
+                                          )}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {newCount > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300 px-1">
+                                        Pengajuan Baru Siap QC ({newCount})
+                                      </p>
+                                      {qcNotifications.newSubmissions.slice(0, 6).map((rec, idx) => (
+                                        <button
+                                          key={`qc-new-${rec.ID_UNIK || rec.CODE}-${idx}`}
+                                          type="button"
+                                          onClick={() => {
+                                            setIsQcNotifOpen(false);
+                                            setSelectedRecordForQcInspect(rec);
+                                            setActiveMenu('qc');
+                                          }}
+                                          className="w-full text-left p-2.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition-all cursor-pointer space-y-0.5"
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="font-mono text-[11px] font-extrabold text-amber-300 truncate">{rec.CODE}</span>
+                                            <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 shrink-0">
+                                              Baru Diajukan
+                                            </span>
+                                          </div>
+                                          <p className="text-[11px] font-bold text-white truncate">
+                                            {rec.NAMA || '-'} <span className="text-slate-400 font-normal">· Desa {rec.DESA}</span>
+                                          </p>
+                                          <p className="text-[10px] text-slate-300 truncate">
+                                            Pengaju: {rec.DIAJUKAN_OLEH || 'Tim Input'} {rec.TGL_AJUKAN_QC ? `(${rec.TGL_AJUKAN_QC})` : ''}
+                                          </p>
+                                          {rec.CATATAN_PENGINPUT && (
+                                            <p className="text-[10px] text-slate-300 line-clamp-1">
+                                              Catatan: {rec.CATATAN_PENGINPUT}
+                                            </p>
+                                          )}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </div>
+
+                            <div className="p-2.5 bg-slate-950/70 border-t border-white/10">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsQcNotifOpen(false);
+                                  setActiveMenu('qc');
+                                }}
+                                className="w-full py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold cursor-pointer transition-all"
+                              >
+                                Buka Antrean Siap QC ({totalQc}) →
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Role Badge and Switch */}
                 <div className="flex items-center gap-2 pl-2.5 border-l border-white/10 shrink-0">
                   {operatorName && (
@@ -5300,7 +5494,12 @@ export default function App() {
                   }`}
                 >
                   <CheckSquare className="w-4 h-4 shrink-0" />
-                  3. Verifikasi & QC
+                  <span className="flex-1">3. Verifikasi &amp; QC</span>
+                  {isQcRole && qcNotifications.allIncoming.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-black leading-none">
+                      {qcNotifications.allIncoming.length}
+                    </span>
+                  )}
                 </button>
 
                 {/* Menu 3.1. Sanding Data (Peta vs Input) */}
@@ -6275,6 +6474,9 @@ export default function App() {
                   <QCPanel 
                     records={scopedRecords} 
                     adminEmail={operatorName || user?.email || 'Admin'} 
+                    assignedDesas={normalizedAssignedDesas}
+                    initialInspectRecord={selectedRecordForQcInspect}
+                    onClearInitialInspectRecord={() => setSelectedRecordForQcInspect(null)}
                     onSaveQC={handleUpdateRecord}
                     onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
@@ -9149,7 +9351,9 @@ export default function App() {
                                 <div className="space-y-1.5 pt-1 border-t border-white/5">
                                   <div className="flex items-center justify-between">
                                     <label className="text-[9px] font-bold text-slate-400 uppercase">
-                                      Kunci Wilayah Desa Tugas ({newOpAssignedDesas.length === 0 ? 'Semua Desa' : `${newOpAssignedDesas.length} Desa`})
+                                      {newOpRole === 'QC' || newOpRole === 'QC_ONLY'
+                                        ? `Desa Tugas QC (${newOpAssignedDesas.length === 0 ? 'Semua Desa' : `${newOpAssignedDesas.length} Desa`})`
+                                        : `Kunci Wilayah Desa Tugas (${newOpAssignedDesas.length === 0 ? 'Semua Desa' : `${newOpAssignedDesas.length} Desa`})`}
                                     </label>
                                     {newOpAssignedDesas.length > 0 && (
                                       <button
@@ -9429,7 +9633,9 @@ export default function App() {
                                   <div className="space-y-1.5 pt-1 border-t border-white/10">
                                     <div className="flex items-center justify-between">
                                       <label className="text-[10px] font-bold text-slate-300 uppercase tracking-wide">
-                                        Wilayah Desa Tugas ({editOpAssignedDesas.length === 0 ? 'Semua Desa' : `${editOpAssignedDesas.length} Desa`})
+                                        {editOpRole === 'QC' || editOpRole === 'QC_ONLY'
+                                          ? `Wilayah Desa Tugas QC (${editOpAssignedDesas.length === 0 ? 'Semua Desa' : `${editOpAssignedDesas.length} Desa`})`
+                                          : `Wilayah Desa Tugas (${editOpAssignedDesas.length === 0 ? 'Semua Desa' : `${editOpAssignedDesas.length} Desa`})`}
                                       </label>
                                       {editOpAssignedDesas.length > 0 && (
                                         <button
