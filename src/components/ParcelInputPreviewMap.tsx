@@ -174,30 +174,57 @@ function normalizeTowerToken(raw: any): { canonicalId: string; displayName: stri
 
 function parseSpanEndpoints(spanName: string): { canonicalId: string; displayName: string; sortNum: number; suffix: string }[] {
   if (!spanName) return [];
-  const cleaned = String(spanName).trim().replace(/^span\s+/i, '').trim();
-  const parts = cleaned
-    .split(/\s*(?:[-–—_/]|s\.?\s*\/?\s*d\.?|sampai|to|ke)\s*/i)
-    .map(p => p.trim())
-    .filter(Boolean);
+  let target = String(spanName).trim().replace(/^span\s+/i, '').trim();
+  if (!target) return [];
 
-  const parsed = parts
-    .map(p => normalizeTowerToken(p))
-    .filter((item): item is NonNullable<ReturnType<typeof normalizeTowerToken>> => item !== null);
-
-  const unique: typeof parsed = [];
-  for (const item of parsed) {
-    if (!unique.some(u => u.canonicalId === item.canonicalId)) {
-      unique.push(item);
+  // If the string is a compound code like "PASIR SIALANG_BP 15 - BP 16_11" or "KEBONDALEM_T.43-T.44_18"
+  // or "KEBONDALEM/T.43-T.44", isolate the segment that actually contains the span separator
+  // so trailing parcel numbers ("_11", "_18") are NEVER mistaken for a third tower!
+  const primarySepRegex = /\s*(?:[-–—]|s\.?\s*\/?\s*d\.?|sampai|\bto\b|\bke\b)\s*/i;
+  if (primarySepRegex.test(target)) {
+    if (target.includes('_') || target.includes('/')) {
+      const segments = target.split(/[\/_]+/).map(s => s.trim()).filter(Boolean);
+      const spanSeg = segments.find(seg => primarySepRegex.test(seg));
+      if (spanSeg) {
+        target = spanSeg;
+      }
     }
-  }
-
-  if (unique.length === 2) {
-    unique.sort((a, b) => {
+    const parts = target.split(primarySepRegex).map(p => p.trim()).filter(Boolean);
+    if (parts.length !== 2) return [];
+    const t1 = normalizeTowerToken(parts[0]);
+    const t2 = normalizeTowerToken(parts[1]);
+    if (!t1 || !t2 || t1.canonicalId === t2.canonicalId) return [];
+    return [t1, t2].sort((a, b) => {
       if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
       return a.suffix.localeCompare(b.suffix);
     });
   }
-  return unique;
+
+  // Fallback for standalone 2-part span separated by "/" or "_" (e.g. "BP 15 / BP 16" or "BP15_BP16")
+  const altParts = target.split(/\s*[\/_]\s*/).map(p => p.trim()).filter(Boolean);
+  if (altParts.length === 2) {
+    const t1 = normalizeTowerToken(altParts[0]);
+    const t2 = normalizeTowerToken(altParts[1]);
+    if (t1 && t2 && t1.canonicalId !== t2.canonicalId) {
+      return [t1, t2].sort((a, b) => {
+        if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+        return a.suffix.localeCompare(b.suffix);
+      });
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Extracts clean display text for a span (e.g. "PASIR SIALANG_BP 15 - BP 16_11" -> "BP 15 - BP 16").
+ */
+function extractCleanSpanLabel(raw: string): string {
+  const eps = parseSpanEndpoints(raw);
+  if (eps.length === 2) {
+    return `${eps[0].displayName} - ${eps[1].displayName}`;
+  }
+  return raw.trim();
 }
 
 /**
@@ -250,7 +277,7 @@ function extractValidSpanFromFeatureProps(props: any, fm?: any): { spanRaw: stri
   // 1. First pass: accept any direct span property that parses into 2 valid tower endpoints
   for (const c of candidates) {
     const strictKey = canonicalizeStrictSpanKey(c);
-    if (strictKey) return { spanRaw: c, spanKey: strictKey };
+    if (strictKey) return { spanRaw: extractCleanSpanLabel(c), spanKey: strictKey };
   }
 
   // 2. Second pass: check compound fields (ngene, driven, code, jalur, tower) for an embedded 2-endpoint span pattern
@@ -260,14 +287,14 @@ function extractValidSpanFromFeatureProps(props: any, fm?: any): { spanRaw: stri
     if (!matchKey) continue;
     const raw = String(props[matchKey] || '').trim();
     if (!raw) continue;
-    // Direct check first
+    // Direct check first (parseSpanEndpoints safely isolates "BP 15 - BP 16" inside "PASIR SIALANG_BP 15 - BP 16_11")
     const directStrict = canonicalizeStrictSpanKey(raw);
-    if (directStrict) return { spanRaw: raw, spanKey: directStrict };
+    if (directStrict) return { spanRaw: extractCleanSpanLabel(raw), spanKey: directStrict };
     // Try extracting embedded span like "BP 18 - BP 19" or "T.43-T.44"
     const m = raw.match(/((?:[A-Za-z]{1,6}[\.\s]*)?\d+[A-Za-z]?\s*(?:[-–—]|s\.?d\.?|to|ke)\s*(?:[A-Za-z]{1,6}[\.\s]*)?\d+[A-Za-z]?)/i);
     if (m?.[1]) {
       const embStrict = canonicalizeStrictSpanKey(m[1]);
-      if (embStrict) return { spanRaw: m[1].trim(), spanKey: embStrict };
+      if (embStrict) return { spanRaw: extractCleanSpanLabel(m[1]), spanKey: embStrict };
     }
   }
 
@@ -1320,7 +1347,9 @@ export default function ParcelInputPreviewMap({
         const matchedDbRec = resolveDbRecordForFeature(item);
 
         const props = item.feature.properties || {};
-        const fallbackOwner = findPropCaseInsensitive(props, ['nama', 'pemilik', 'owner', 'name']);
+        const rawFallbackOwner = findPropCaseInsensitive(props, ['nama', 'pemilik', 'owner', 'name']);
+        // Ignore GeoJSON NAME values that are actually a span label (e.g. "BP 15 - BP 16") rather than an owner's name
+        const fallbackOwner = rawFallbackOwner && !canonicalizeStrictSpanKey(rawFallbackOwner) ? rawFallbackOwner : '';
         const kind: 'parcel' | 'road' | 'water' = item.isRoad ? 'road' : item.isWater ? 'water' : 'parcel';
 
         neighbors.push({
@@ -1700,10 +1729,13 @@ export default function ParcelInputPreviewMap({
               } catch {}
             }
 
+            const rawFallbackOwner = findPropCaseInsensitive(item.feature.properties, ['nama', 'pemilik', 'name']);
+            const fallbackOwner = rawFallbackOwner && !canonicalizeStrictSpanKey(rawFallbackOwner) ? rawFallbackOwner : '';
+
             setSelectedNeighborPopup({
               id: item.uid,
               nobid: item.displayLabel || dbRec?.NOBID || '-',
-              nama: dbRec?.NAMA || findPropCaseInsensitive(item.feature.properties, ['nama', 'pemilik', 'name']) || 'Belum di DB',
+              nama: dbRec?.NAMA || fallbackOwner || 'Belum di DB',
               desa: dbRec?.DESA || item.desaRaw || '-',
               span: dbRec?.SPAN || item.spanDisplay || '-',
               luas: dbRec?.LUAS || fallbackGisArea,
