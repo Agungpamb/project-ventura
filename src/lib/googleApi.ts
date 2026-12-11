@@ -432,6 +432,106 @@ export async function fetchSpreadsheetRecords(
   return [];
 }
 
+const sheetHeadersVerifiedSet = new Set<string>();
+
+function columnIndexToLetter(colIndex1Based: number): string {
+  let n = colIndex1Based;
+  let result = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result;
+}
+
+/**
+ * Ensures the active Google Sheet has enough columns (gridProperties.columnCount >= expectedHeaders.length)
+ * and appends any newly introduced far-right header labels (e.g. QC Awal columns 305..319) to row 1
+ * without modifying existing columns or data rows. Cached per spreadsheetId per session.
+ */
+export async function ensureSheetColumnsAndHeaders(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<void> {
+  if (!accessToken || !spreadsheetId || sheetHeadersVerifiedSet.has(spreadsheetId)) return;
+  const expectedHeaders = getSheetHeaders();
+
+  try {
+    // 1. Check first sheet grid columnCount and expand if smaller than expectedHeaders.length
+    const metaRes = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets(properties(sheetId,title,gridProperties))`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      12000
+    );
+    if (metaRes.ok) {
+      const metaData = await metaRes.json();
+      const firstSheet = metaData?.sheets?.[0]?.properties;
+      const currentCols = firstSheet?.gridProperties?.columnCount || 0;
+      if (firstSheet && typeof firstSheet.sheetId === 'number' && currentCols < expectedHeaders.length) {
+        await fetchWithTimeout(
+          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              requests: [
+                {
+                  updateSheetProperties: {
+                    properties: {
+                      sheetId: firstSheet.sheetId,
+                      gridProperties: {
+                        columnCount: expectedHeaders.length + 10
+                      }
+                    },
+                    fields: 'gridProperties.columnCount'
+                  }
+                }
+              ]
+            })
+          },
+          12000
+        );
+      }
+    }
+
+    // 2. Append missing far-right header cells in row 1 (never overwriting existing column headers)
+    const row1Res = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/1:1`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      10000
+    );
+    if (row1Res.ok) {
+      const row1Data = await row1Res.json();
+      const existingHeaders: string[] = row1Data?.values?.[0] || [];
+      if (existingHeaders.length > 0 && existingHeaders.length < expectedHeaders.length) {
+        const startIdx = existingHeaders.length;
+        const missingHeaders = expectedHeaders.slice(startIdx);
+        const startColLetter = columnIndexToLetter(startIdx + 1);
+        await fetchWithTimeout(
+          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${startColLetter}1?valueInputOption=USER_ENTERED`,
+          {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ values: [missingHeaders] })
+          },
+          12000
+        );
+      }
+    }
+
+    sheetHeadersVerifiedSet.add(spreadsheetId);
+  } catch (err) {
+    console.warn('ensureSheetColumnsAndHeaders warning (non-fatal):', err);
+  }
+}
+
 /**
  * Saves a record (either appending a new row or updating an existing one) using an Idempotency Key mechanism.
  * Performs a pre-flight database lookup on ID_UNIK and CODE columns to prevent duplicate row creation.
@@ -616,6 +716,9 @@ export async function saveRecordToSpreadsheet(
     if (targetRowIndex) {
       record.rowNumber = targetRowIndex;
     }
+
+    // Ensure Google Sheet grid has room for far-right QC Awal columns (indices 305..319)
+    await ensureSheetColumnsAndHeaders(accessToken, spreadsheetId);
 
     const rowValues = recordToRow(record);
 
@@ -1534,6 +1637,9 @@ export async function overwriteSpreadsheetRecords(
 
   const rows = normalizedRecords.map(r => recordToRow(r));
   const allValues = [headers, ...rows];
+
+  // Ensure grid has enough columns for all 320 headers before overwriting A1
+  await ensureSheetColumnsAndHeaders(accessToken, cleanSpreadsheetId);
 
   // 1. Write header + all current records starting at A1
   const putRes = await fetchWithTimeout(

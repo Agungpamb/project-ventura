@@ -78,7 +78,7 @@ import {
   RefreshCw, FileSpreadsheet, KeyRound, CheckSquare,
   Plus, User, UserCheck, Settings, Folder, Key, Eye, EyeOff, Lock, Unlock, Info, ShieldCheck, HelpCircle, Briefcase, Filter,
   Pin, Menu, Clock, LayoutGrid, Sun, Moon, Copy, Users, ExternalLink, Layers, Trash2, X, Globe, GitCompare,
-  CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout
+  CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout, Bell
 } from 'lucide-react';
 
 const DEFAULT_PROJECTS: ProjectConfig[] = [
@@ -563,6 +563,18 @@ export default function App() {
   const [operatorLockedProjectId, setOperatorLockedProjectId] = useState<string>(() => {
     return localStorage.getItem('project_ventura_operator_locked_project_id') || '';
   });
+  const [activeOperatorUsername, setActiveOperatorUsername] = useState<string>(() => {
+    return localStorage.getItem('project_ventura_operator_username') || '';
+  });
+  const [operatorAssignedDesas, setOperatorAssignedDesas] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('project_ventura_operator_assigned_desas');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((d: any) => typeof d === 'string' && d.trim() !== '') : [];
+    } catch {
+      return [];
+    }
+  });
   const [isOperatorLoginMode, setIsOperatorLoginMode] = useState(false);
   const [operatorLoginUsername, setOperatorLoginUsername] = useState('');
   const [operatorLoginPassword, setOperatorLoginPassword] = useState('');
@@ -573,6 +585,8 @@ export default function App() {
   const [newOpName, setNewOpName] = useState('');
   const [newOpRole, setNewOpRole] = useState<'ADMIN' | 'FIELD' | 'QC'>('FIELD');
   const [newOpProjectId, setNewOpProjectId] = useState('');
+  const [newOpAssignedDesas, setNewOpAssignedDesas] = useState<string[]>([]);
+  const [newOpCustomDesa, setNewOpCustomDesa] = useState('');
   const [operatorError, setOperatorError] = useState<string | null>(null);
   const [operatorSuccess, setOperatorSuccess] = useState<string | null>(null);
 
@@ -582,6 +596,8 @@ export default function App() {
   const [editOpPassword, setEditOpPassword] = useState('');
   const [editOpRole, setEditOpRole] = useState<'ADMIN' | 'FIELD' | 'QC'>('FIELD');
   const [editOpProjectId, setEditOpProjectId] = useState('');
+  const [editOpAssignedDesas, setEditOpAssignedDesas] = useState<string[]>([]);
+  const [editOpCustomDesa, setEditOpCustomDesa] = useState('');
   const [isSavingEditOp, setIsSavingEditOp] = useState(false);
   const [editOpError, setEditOpError] = useState<string | null>(null);
 
@@ -873,6 +889,7 @@ export default function App() {
       name: nameTrimmed,
       role: newOpRole,
       projectId: projectIdSelected,
+      assignedDesas: newOpRole === 'ADMIN' ? [] : Array.from(new Set(newOpAssignedDesas.map(d => d.trim().toUpperCase()).filter(Boolean))),
       createdAt: Date.now(),
     };
 
@@ -889,6 +906,8 @@ export default function App() {
     setNewOpName('');
     setNewOpRole('FIELD');
     setNewOpProjectId('');
+    setNewOpAssignedDesas([]);
+    setNewOpCustomDesa('');
     setOperatorSuccess(`Akun operator "${usernameTrimmed}" berhasil terdaftar & disimpan!`);
     setTimeout(() => setOperatorSuccess(null), 5000);
 
@@ -928,6 +947,8 @@ export default function App() {
     setEditOpPassword(op.password || '');
     setEditOpRole(op.role || 'FIELD');
     setEditOpProjectId(op.projectId || 'all');
+    setEditOpAssignedDesas(Array.isArray(op.assignedDesas) ? op.assignedDesas.map(d => d.trim().toUpperCase()).filter(Boolean) : []);
+    setEditOpCustomDesa('');
     setEditOpError(null);
   };
 
@@ -947,12 +968,17 @@ export default function App() {
     }
 
     setIsSavingEditOp(true);
+    const cleanAssignedDesas =
+      editOpRole === 'ADMIN'
+        ? []
+        : Array.from(new Set(editOpAssignedDesas.map(d => d.trim().toUpperCase()).filter(Boolean)));
     const updatedOp: OperatorConfig = {
       ...editingOperator,
       name: nameTrimmed,
       password: passwordTrimmed,
       role: editOpRole,
       projectId: projectIdSelected,
+      assignedDesas: cleanAssignedDesas,
     };
 
     // 1. Immediately update React state & LocalStorage
@@ -971,6 +997,8 @@ export default function App() {
       localStorage.setItem('project_ventura_operator_name', nameTrimmed);
       setRole(editOpRole);
       localStorage.setItem('project_ventura_role', editOpRole);
+      setOperatorAssignedDesas(cleanAssignedDesas);
+      localStorage.setItem('project_ventura_operator_assigned_desas', JSON.stringify(cleanAssignedDesas));
       if (projectIdSelected !== 'all') {
         setIsOperatorLocked(true);
         setOperatorLockedProjectId(projectIdSelected);
@@ -1376,10 +1404,14 @@ export default function App() {
       setRecords([]);
       setRole(null);
       setOperatorName('');
+      setActiveOperatorUsername('');
+      setOperatorAssignedDesas([]);
       setIsOperatorLocked(false);
       setOperatorLockedProjectId('');
       localStorage.removeItem('project_ventura_role');
       localStorage.removeItem('project_ventura_operator_name');
+      localStorage.removeItem('project_ventura_operator_username');
+      localStorage.removeItem('project_ventura_operator_assigned_desas');
       localStorage.removeItem('project_ventura_operator_locked');
       localStorage.removeItem('project_ventura_operator_locked_project_id');
       setActiveMenu('dashboard');
@@ -3066,10 +3098,20 @@ export default function App() {
     }
 
     // Success! Log them in
+    const opDesas =
+      matchedOp.role === 'ADMIN'
+        ? []
+        : Array.isArray(matchedOp.assignedDesas)
+        ? matchedOp.assignedDesas.map(d => d.trim().toUpperCase()).filter(Boolean)
+        : [];
     setRole(matchedOp.role);
     setOperatorName(matchedOp.name);
+    setActiveOperatorUsername(matchedOp.username);
+    setOperatorAssignedDesas(opDesas);
     localStorage.setItem('project_ventura_role', matchedOp.role);
     localStorage.setItem('project_ventura_operator_name', matchedOp.name);
+    localStorage.setItem('project_ventura_operator_username', matchedOp.username);
+    localStorage.setItem('project_ventura_operator_assigned_desas', JSON.stringify(opDesas));
 
     // If restricted to 1 project path
     if (matchedOp.projectId && matchedOp.projectId !== 'all') {
@@ -3144,13 +3186,76 @@ export default function App() {
   const handleSwitchRole = () => {
     setRole(null);
     setOperatorName('');
+    setActiveOperatorUsername('');
+    setOperatorAssignedDesas([]);
     setIsOperatorLocked(false);
     setOperatorLockedProjectId('');
     localStorage.removeItem('project_ventura_role');
     localStorage.removeItem('project_ventura_operator_name');
+    localStorage.removeItem('project_ventura_operator_username');
+    localStorage.removeItem('project_ventura_operator_assigned_desas');
     localStorage.removeItem('project_ventura_operator_locked');
     localStorage.removeItem('project_ventura_operator_locked_project_id');
   };
+
+  // Keep active operator's assignedDesas synced live whenever operators load/update from Firestore
+  useEffect(() => {
+    if (!activeOperatorUsername || operators.length === 0) return;
+    const match = operators.find(op => op.username.toLowerCase() === activeOperatorUsername.toLowerCase());
+    if (!match) return;
+    const latestDesas =
+      match.role === 'ADMIN'
+        ? []
+        : Array.isArray(match.assignedDesas)
+        ? match.assignedDesas.map(d => d.trim().toUpperCase()).filter(Boolean)
+        : [];
+    const currentKey = operatorAssignedDesas.join('|');
+    const latestKey = latestDesas.join('|');
+    if (currentKey !== latestKey) {
+      setOperatorAssignedDesas(latestDesas);
+      try {
+        localStorage.setItem('project_ventura_operator_assigned_desas', JSON.stringify(latestDesas));
+      } catch {}
+    }
+  }, [operators, activeOperatorUsername, operatorAssignedDesas]);
+
+  // Available unique villages (Desa) in the active project (for Admin Operator assignment UI)
+  const availableDesasInActiveProject = useMemo(() => {
+    const set = new Set<string>();
+    records.forEach(r => {
+      const d = (r.DESA || '').trim().toUpperCase();
+      if (d) set.add(d);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  }, [records]);
+
+  // Opsi A: Strict per-Desa record scoping for restricted FIELD / QC operators (ADMIN always sees all villages)
+  const normalizedAssignedDesas = useMemo(
+    () => (role === 'ADMIN' ? [] : operatorAssignedDesas.map(d => d.trim().toUpperCase()).filter(Boolean)),
+    [role, operatorAssignedDesas]
+  );
+
+  const scopedRecords = useMemo(() => {
+    if (normalizedAssignedDesas.length === 0) return records;
+    const allowed = new Set(normalizedAssignedDesas);
+    return records.filter(r => allowed.has((r.DESA || '').trim().toUpperCase()));
+  }, [records, normalizedAssignedDesas]);
+
+  // FIELD-only QC notifications (Admin does NOT get cluttered with revision notifications!)
+  const fieldNotifications = useMemo(() => {
+    if (role !== 'FIELD') {
+      return { revisions: [] as LandRecord[], readyTrabas: [] as LandRecord[] };
+    }
+    const revisions = scopedRecords.filter(
+      r => r.QC_STATUS === 'REJECTED' || r.QC_STATUS === 'REVOKED'
+    );
+    const readyTrabas = scopedRecords.filter(
+      r =>
+        r.QC_STATUS === 'APPROVED' &&
+        String(r.PROGRES_UPLOAD_TRABAS || '').trim().toUpperCase() !== 'SUDAH'
+    );
+    return { revisions, readyTrabas };
+  }, [role, scopedRecords]);
 
   // Admin action: Add new project path
   const handleAddProject = (e: React.FormEvent) => {
@@ -4397,12 +4502,46 @@ export default function App() {
                   )}
                 </div>
 
+                {/* FIELD-Only Notification Pill (Revisi / Batal Approve & Siap Upload Trabas — NOT shown to Admin!) */}
+                {role === 'FIELD' && (fieldNotifications.revisions.length > 0 || fieldNotifications.readyTrabas.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveMenu('input');
+                      setTimeout(() => {
+                        document.getElementById('sip_field_qc_inbox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }, 150);
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10px] font-black transition-all cursor-pointer shrink-0 ${
+                      fieldNotifications.revisions.length > 0
+                        ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/40 animate-pulse'
+                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                    }`}
+                    title="Buka Kotak Notifikasi QC di Form Input"
+                  >
+                    <Bell className="w-3.5 h-3.5 shrink-0" />
+                    {fieldNotifications.revisions.length > 0 && (
+                      <span>{fieldNotifications.revisions.length} Revisi</span>
+                    )}
+                    {fieldNotifications.revisions.length > 0 && fieldNotifications.readyTrabas.length > 0 && (
+                      <span className="opacity-50">·</span>
+                    )}
+                    {fieldNotifications.readyTrabas.length > 0 && (
+                      <span>{fieldNotifications.readyTrabas.length} Trabas</span>
+                    )}
+                  </button>
+                )}
+
                 {/* Role Badge and Switch */}
                 <div className="flex items-center gap-2 pl-2.5 border-l border-white/10 shrink-0">
                   {operatorName && (
                     <div className="flex flex-col text-right pr-1">
                       <span className="text-[10px] font-extrabold text-slate-200 uppercase leading-none">{operatorName}</span>
-                      <span className="text-[8px] font-mono text-amber-400 mt-0.5">Operator</span>
+                      <span className="text-[8px] font-mono text-amber-400 mt-0.5">
+                        {normalizedAssignedDesas.length > 0
+                          ? `Desa: ${normalizedAssignedDesas.slice(0, 2).join(', ')}${normalizedAssignedDesas.length > 2 ? ` +${normalizedAssignedDesas.length - 2}` : ''}`
+                          : 'Operator'}
+                      </span>
                     </div>
                   )}
                   <span className={`text-[10px] font-extrabold px-2.5 py-1 rounded-lg border uppercase tracking-wider ${
@@ -5818,7 +5957,7 @@ export default function App() {
                 }>
                 {activeMenu === 'dashboard' && (
                   <Dashboard 
-                    records={records} 
+                    records={scopedRecords} 
                     role={role} 
                     activeProjectId={activeProjectId}
                     activeProject={projects.find(p => p.id === activeProjectId)}
@@ -5840,7 +5979,7 @@ export default function App() {
 
                 {activeMenu === 'nominatif' && (
                   <DaftarNominatifPanel
-                    records={records}
+                    records={scopedRecords}
                     role={role}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
                     projects={projects}
@@ -5872,7 +6011,7 @@ export default function App() {
                 
                 {activeMenu === 'map' && (
                   <InteractiveMap 
-                    records={records} 
+                    records={scopedRecords} 
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     role={role} 
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
@@ -5884,7 +6023,7 @@ export default function App() {
 
                 {activeMenu === 'map_span' && (
                   <PetaBidangTanah 
-                    records={records} 
+                    records={scopedRecords} 
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     role={role} 
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
@@ -5903,7 +6042,7 @@ export default function App() {
                 {activeMenu === 'resume_project' && (
                   <ResumeProjectPanel 
                     key={activeProjectId}
-                    records={records}
+                    records={scopedRecords}
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
@@ -5953,8 +6092,11 @@ export default function App() {
                 
                 {activeMenu === 'input' && role !== 'GUEST' && (
                   <FormInput 
-                    records={records} 
+                    records={scopedRecords}
+                    allProjectRecords={records}
                     role={role}
+                    assignedDesas={normalizedAssignedDesas}
+                    operatorUsername={activeOperatorUsername || operatorName || user?.email || ''}
                     onSave={handleSaveRecord} 
                     accessToken={token!} 
                     onUpdateRecord={handleUpdateRecord} 
@@ -5978,9 +6120,13 @@ export default function App() {
 
                 {activeMenu === 'qc' && (role === 'ADMIN' || role === 'QC') && (
                   <QCPanel 
-                    records={records} 
-                    adminEmail={user?.email || 'Admin'} 
-                    onSaveQC={handleUpdateRecord} 
+                    records={scopedRecords} 
+                    adminEmail={operatorName || user?.email || 'Admin'} 
+                    onSaveQC={handleUpdateRecord}
+                    onNavigateToInput={(rec) => {
+                      setSelectedRecordForEdit(rec);
+                      setActiveMenu('input');
+                    }}
                     onNavigateToSanding={() => setActiveMenu('qc_sanding')}
                     onNavigateToSandingEsdm={() => setActiveMenu('qc_sanding_esdm')}
                     onNavigateToPlantQC={() => setActiveMenu('qc_tanaman')}
@@ -5996,7 +6142,7 @@ export default function App() {
 
                 {activeMenu === 'qc_tanaman' && (role === 'ADMIN' || role === 'QC' || role === 'FIELD') && (
                   <QCPlantRepetitionPanel
-                    records={records}
+                    records={scopedRecords}
                     role={role}
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
@@ -6019,7 +6165,7 @@ export default function App() {
 
                 {activeMenu === 'qc_sanding' && (role === 'ADMIN' || role === 'QC' || role === 'FIELD') && (
                   <SandingDataPanel 
-                    records={records} 
+                    records={scopedRecords} 
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     role={role}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
@@ -6037,7 +6183,7 @@ export default function App() {
 
                 {activeMenu === 'qc_sanding_esdm' && (role === 'ADMIN' || role === 'QC' || role === 'FIELD') && (
                   <SandingEsdmPanel 
-                    records={records}
+                    records={scopedRecords}
                     role={role || 'FIELD'}
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
@@ -8844,6 +8990,83 @@ export default function App() {
                                 </span>
                               </div>
 
+                              {/* Kunci Wilayah Desa Tugas (Opsi A — kosong = Semua Desa) */}
+                              {newOpRole !== 'ADMIN' && (
+                                <div className="space-y-1.5 pt-1 border-t border-white/5">
+                                  <div className="flex items-center justify-between">
+                                    <label className="text-[9px] font-bold text-slate-400 uppercase">
+                                      Kunci Wilayah Desa Tugas ({newOpAssignedDesas.length === 0 ? 'Semua Desa' : `${newOpAssignedDesas.length} Desa`})
+                                    </label>
+                                    {newOpAssignedDesas.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setNewOpAssignedDesas([])}
+                                        className="text-[9px] text-rose-400 hover:text-rose-300 font-bold cursor-pointer"
+                                      >
+                                        Reset (Semua Desa)
+                                      </button>
+                                    )}
+                                  </div>
+                                  {availableDesasInActiveProject.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-2 bg-slate-950/60 rounded-lg border border-white/10">
+                                      {availableDesasInActiveProject.map((desa) => {
+                                        const checked = newOpAssignedDesas.includes(desa);
+                                        return (
+                                          <button
+                                            key={desa}
+                                            type="button"
+                                            onClick={() =>
+                                              setNewOpAssignedDesas(prev =>
+                                                prev.includes(desa) ? prev.filter(d => d !== desa) : [...prev, desa]
+                                              )
+                                            }
+                                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all cursor-pointer ${
+                                              checked
+                                                ? 'bg-emerald-600 text-white-keep border-emerald-400'
+                                                : 'bg-slate-900 text-slate-300 border-white/10 hover:border-amber-400/50'
+                                            }`}
+                                          >
+                                            {checked ? '✓ ' : '+ '}{desa}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                  <div className="flex gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={newOpCustomDesa}
+                                      onChange={(e) => setNewOpCustomDesa(e.target.value)}
+                                      placeholder="Tambah nama desa manual..."
+                                      className="flex-1 px-2.5 py-1.5 bg-slate-900 border border-white/10 rounded-lg text-[10px] text-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const clean = newOpCustomDesa.trim().toUpperCase();
+                                        if (clean && !newOpAssignedDesas.includes(clean)) {
+                                          setNewOpAssignedDesas(prev => [...prev, clean]);
+                                        }
+                                        setNewOpCustomDesa('');
+                                      }}
+                                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-[10px] font-bold border border-white/10 cursor-pointer"
+                                    >
+                                      + Tambah
+                                    </button>
+                                  </div>
+                                  {newOpAssignedDesas.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                      {newOpAssignedDesas.map(d => (
+                                        <span key={d} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[9px] font-bold">
+                                          {d}
+                                          <button type="button" onClick={() => setNewOpAssignedDesas(prev => prev.filter(x => x !== d))} className="hover:text-rose-300 cursor-pointer">×</button>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
                               {operatorError && (
                                 <p className="text-[10px] text-rose-400 bg-rose-500/10 px-2.5 py-1.5 rounded-lg border border-rose-500/25 font-semibold leading-normal">
                                   {operatorError}
@@ -8907,6 +9130,16 @@ export default function App() {
                                             <p className="text-[9px] text-slate-500 truncate">
                                               Akses: <span className="font-bold text-slate-400">{lockedProjName}</span>
                                             </p>
+                                            {op.role !== 'ADMIN' && (
+                                              <p className="text-[9px] text-slate-500 truncate">
+                                                Desa Tugas:{' '}
+                                                <span className={`font-bold ${op.assignedDesas && op.assignedDesas.length > 0 ? 'text-emerald-400' : 'text-slate-400'}`}>
+                                                  {op.assignedDesas && op.assignedDesas.length > 0
+                                                    ? op.assignedDesas.join(', ')
+                                                    : 'Semua Desa'}
+                                                </span>
+                                              </p>
+                                            )}
                                           </div>
                                         </div>
                                         <div className="flex items-center gap-1.5 shrink-0">
@@ -9033,6 +9266,86 @@ export default function App() {
                                     Operator hanya akan dapat mengakses jalur yang dipilih. Pilih "Semua Jalur" jika ingin akses menyeluruh.
                                   </span>
                                 </div>
+
+                                {/* Kunci Wilayah Desa Tugas (Opsi A — mudah ditambah saat diperbantukan ke desa lain) */}
+                                {editOpRole !== 'ADMIN' && (
+                                  <div className="space-y-1.5 pt-1 border-t border-white/10">
+                                    <div className="flex items-center justify-between">
+                                      <label className="text-[10px] font-bold text-slate-300 uppercase tracking-wide">
+                                        Wilayah Desa Tugas ({editOpAssignedDesas.length === 0 ? 'Semua Desa' : `${editOpAssignedDesas.length} Desa`})
+                                      </label>
+                                      {editOpAssignedDesas.length > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditOpAssignedDesas([])}
+                                          className="text-[9px] text-rose-400 hover:text-rose-300 font-bold cursor-pointer"
+                                        >
+                                          Reset (Semua Desa)
+                                        </button>
+                                      )}
+                                    </div>
+                                    {availableDesasInActiveProject.length > 0 && (
+                                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 bg-slate-950 rounded-xl border border-white/10">
+                                        {availableDesasInActiveProject.map((desa) => {
+                                          const checked = editOpAssignedDesas.includes(desa);
+                                          return (
+                                            <button
+                                              key={desa}
+                                              type="button"
+                                              onClick={() =>
+                                                setEditOpAssignedDesas(prev =>
+                                                  prev.includes(desa) ? prev.filter(d => d !== desa) : [...prev, desa]
+                                                )
+                                              }
+                                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all cursor-pointer ${
+                                                checked
+                                                  ? 'bg-emerald-600 text-white-keep border-emerald-400'
+                                                  : 'bg-slate-900 text-slate-300 border-white/10 hover:border-amber-400/50'
+                                              }`}
+                                            >
+                                              {checked ? '✓ ' : '+ '}{desa}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                    <div className="flex gap-1.5">
+                                      <input
+                                        type="text"
+                                        value={editOpCustomDesa}
+                                        onChange={(e) => setEditOpCustomDesa(e.target.value)}
+                                        placeholder="Ketik nama desa tambahan (jika belum ada di daftar)..."
+                                        className="flex-1 px-2.5 py-1.5 bg-slate-950 border border-white/10 rounded-xl text-[11px] text-white focus:outline-none focus:border-amber-400"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const clean = editOpCustomDesa.trim().toUpperCase();
+                                          if (clean && !editOpAssignedDesas.includes(clean)) {
+                                            setEditOpAssignedDesas(prev => [...prev, clean]);
+                                          }
+                                          setEditOpCustomDesa('');
+                                        }}
+                                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-[10px] font-bold border border-white/10 cursor-pointer"
+                                      >
+                                        + Tambah
+                                      </button>
+                                    </div>
+                                    {editOpAssignedDesas.length > 0 && (
+                                      <div className="flex flex-wrap gap-1 pt-0.5">
+                                        {editOpAssignedDesas.map(d => (
+                                          <span key={d} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[9px] font-bold">
+                                            {d}
+                                            <button type="button" onClick={() => setEditOpAssignedDesas(prev => prev.filter(x => x !== d))} className="hover:text-rose-300 cursor-pointer">×</button>
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <span className="text-[9px] text-slate-500 leading-tight block">
+                                      Kosongkan jika boleh akses semua desa. Centang 1 atau lebih desa untuk membatasi operator hanya ke desa tugasnya.
+                                    </span>
+                                  </div>
+                                )}
 
                                 {editOpError && (
                                   <p className="text-[10px] text-rose-400 bg-rose-500/10 px-2.5 py-1.5 rounded-lg border border-rose-500/25 font-semibold">

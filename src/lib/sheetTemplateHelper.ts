@@ -3,7 +3,7 @@ import { getSheetHeaders, getAgencyLetterSheetHeaders } from '../types';
 import { RESUME_SHEET_HEADERS } from './googleApi';
 
 /**
- * Downloads a spreadsheet template for the 267 columns of Land Record compensation data (File 1).
+ * Downloads a spreadsheet template for the 320 columns of Land Record compensation data (File 1).
  */
 export function downloadSheetHeaderTemplate(format: 'xlsx' | 'csv' = 'xlsx', projectName: string = 'Jalur_Kompensasi') {
   const headers = getSheetHeaders();
@@ -12,7 +12,7 @@ export function downloadSheetHeaderTemplate(format: 'xlsx' | 'csv' = 'xlsx', pro
   if (format === 'csv') {
     const csvContent = headers.map(h => `"${h.replace(/"/g, '""')}"`).join(',') + '\n';
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    triggerDownload(blob, `Template_Data_Lahan_267_Kolom_${safeName}.csv`);
+    triggerDownload(blob, `Template_Data_Lahan_320_Kolom_${safeName}.csv`);
     return;
   }
 
@@ -37,7 +37,7 @@ export function downloadSheetHeaderTemplate(format: 'xlsx' | 'csv' = 'xlsx', pro
   const ws = XLSX.utils.aoa_to_sheet([headers, sampleRow]);
   ws['!cols'] = headers.map(() => ({ wch: 18 }));
   XLSX.utils.book_append_sheet(wb, ws, "DATA_LAHAN");
-  XLSX.writeFile(wb, `Template_Data_Lahan_267_Kolom_${safeName}.xlsx`);
+  XLSX.writeFile(wb, `Template_Data_Lahan_320_Kolom_${safeName}.xlsx`);
 }
 
 /**

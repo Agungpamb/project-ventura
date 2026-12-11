@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Search, Plus, Trash2, Check, ArrowRight, ArrowLeft, Save, 
   MapPin, Landmark, Home, Sprout, ShieldAlert, Edit3, X, FileText, Key, RefreshCw, ExternalLink,
-  PenTool, CheckCircle2, Briefcase, Lock, Upload, GitMerge, ClipboardPaste, ArrowUp, ArrowDown
+  PenTool, CheckCircle2, Briefcase, Lock, Unlock, Upload, GitMerge, ClipboardPaste, ArrowUp, ArrowDown,
+  Bell, Send, RotateCcw, AlertTriangle, ShieldCheck, UploadCloud, FolderCheck
 } from 'lucide-react';
 import { 
   type LandRecord, 
@@ -13,7 +14,10 @@ import {
   compactPlantsArray,
   compactBuildingsArray,
   isPlantSlotOccupied,
-  isBuildingSlotOccupied
+  isBuildingSlotOccupied,
+  QC_JENIS_ALAS_HAK_OPTIONS,
+  QC_PERALIHAN_HAK_OPTIONS,
+  computeQcAwalProgress
 } from '../types';
 import DocUpload from './DocUpload';
 import DeleteParcelModal from './DeleteParcelModal';
@@ -33,7 +37,8 @@ const PREDEFINED_PENUTUP_LAHAN = [
   'SALURAN IRIGASI'
 ];
 
-const PREDEFINED_JENIS_ALAS_HAK = [
+const PREDEFINED_JENIS_ALAS_HAK = Array.from(new Set([
+  ...QC_JENIS_ALAS_HAK_OPTIONS,
   'SERTIPIKAT HAK MILIK',
   'SERTIPIKAT HAK GUNA BANGUNAN',
   'SERTIPIKAT HAK GUNA USAHA',
@@ -42,7 +47,7 @@ const PREDEFINED_JENIS_ALAS_HAK = [
   'LETTER C',
   'SEPORADIK',
   'SURAT KETERANGAN'
-];
+]));
 
 const PREDEFINED_STATUS_PENUTUP_LAHAN = [
   'TANAH MASYARAKAT',
@@ -55,8 +60,8 @@ const PREDEFINED_STATUS_PENUTUP_LAHAN = [
   'TANAH NEGARA'
 ];
 
-const PREDEFINED_JENIS_PERALIHAN_HAK = [
-  'SESUAI',
+const PREDEFINED_JENIS_PERALIHAN_HAK = Array.from(new Set([
+  ...QC_PERALIHAN_HAK_OPTIONS,
   'JUAL-BELI',
   'KETERANGAN WARIS',
   'KUASA WARIS',
@@ -65,7 +70,7 @@ const PREDEFINED_JENIS_PERALIHAN_HAK = [
   'WAKAF',
   'SURAT KLAIM TANAMAN',
   'SURAT KLAIM BANGUNAN'
-];
+]));
 
 const PREDEFINED_STATUS_DESA = [
   'DESA',
@@ -86,7 +91,10 @@ type CustomSelectField =
   | 'STATUS_KEPALA';
 interface FormInputProps {
   records: LandRecord[];
+  allProjectRecords?: LandRecord[];
   role?: 'ADMIN' | 'FIELD' | 'QC' | 'GUEST' | null;
+  assignedDesas?: string[];
+  operatorUsername?: string;
   onSave: (record: LandRecord, isEdit: boolean, originalRecord?: LandRecord | null) => Promise<void>;
   accessToken?: string;
   onUpdateRecord?: (updatedRecord: LandRecord) => Promise<void>;
@@ -105,7 +113,10 @@ interface FormInputProps {
 
 export default function FormInput({ 
   records, 
+  allProjectRecords,
   role,
+  assignedDesas,
+  operatorUsername,
   onSave, 
   accessToken, 
   onUpdateRecord, 
@@ -248,8 +259,121 @@ export default function FormInput({
   // Signature uploading state
   const [isUploadingSig, setIsUploadingSig] = useState(false);
 
+  // FIELD-Only QC Notification Inbox & Workflow Locking state
+  const normalizedAssignedDesas = useMemo(
+    () => (assignedDesas || []).map(d => d.trim().toUpperCase()).filter(Boolean),
+    [assignedDesas]
+  );
+  const isFieldDesaRestricted = role === 'FIELD' && normalizedAssignedDesas.length > 0;
+
+  const fieldRevisionRecords = useMemo(() => {
+    if (role !== 'FIELD') return [];
+    return records.filter(r => r.QC_STATUS === 'REJECTED' || r.QC_STATUS === 'REVOKED');
+  }, [records, role]);
+
+  const fieldReadyTrabasRecords = useMemo(() => {
+    if (role !== 'FIELD') return [];
+    return records.filter(
+      r => r.QC_STATUS === 'APPROVED' && String(r.PROGRES_UPLOAD_TRABAS || '').trim().toUpperCase() !== 'SUDAH'
+    );
+  }, [records, role]);
+
+  const [inboxTab, setInboxTab] = useState<'revisi' | 'trabas'>('revisi');
+  const [isInboxCollapsed, setIsInboxCollapsed] = useState(false);
+  const [quickActionSavingId, setQuickActionSavingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (fieldRevisionRecords.length === 0 && fieldReadyTrabasRecords.length > 0) {
+      setInboxTab('trabas');
+    } else if (fieldRevisionRecords.length > 0 && fieldReadyTrabasRecords.length === 0) {
+      setInboxTab('revisi');
+    }
+  }, [fieldRevisionRecords.length, fieldReadyTrabasRecords.length]);
+
+  // Auto-fill DESA for new records when FIELD operator is restricted to a single village
+  useEffect(() => {
+    if (!selectedEditRecord && isFieldDesaRestricted && normalizedAssignedDesas.length === 1 && !formData.DESA) {
+      setFormData(prev => ({ ...prev, DESA: normalizedAssignedDesas[0] }));
+    }
+  }, [selectedEditRecord, isFieldDesaRestricted, normalizedAssignedDesas, formData.DESA]);
+
+  const isSubmittedPending =
+    String(formData.AJUKAN_QC || '').trim().toUpperCase() === 'IYA' &&
+    (!formData.QC_STATUS || formData.QC_STATUS === 'PENDING');
+  const isApproved = formData.QC_STATUS === 'APPROVED';
+  const isRejected = formData.QC_STATUS === 'REJECTED';
+  const isRevoked = formData.QC_STATUS === 'REVOKED';
+  const isRejectedOrRevoked = isRejected || isRevoked;
+  // NOTE: Tim QC (role === 'QC') and ADMIN are NEVER locked so they can always edit land data!
+  const isFieldLocked = role === 'FIELD' && Boolean(selectedEditRecord) && (isSubmittedPending || isApproved);
+  const canEditUploadTrabas = role !== 'FIELD' || isApproved;
+  const qcProgress = useMemo(() => computeQcAwalProgress(formData), [formData]);
+
+  // Quick helper: Retract pending QC submission so FIELD can edit again
+  const handleRetractQcSubmission = async () => {
+    if (!selectedEditRecord) return;
+    setIsSubmitting(true);
+    setSubmitMessage(null);
+    try {
+      const updated: LandRecord = {
+        ...formData,
+        AJUKAN_QC: 'BELUM'
+      };
+      await onSave(updated, true, selectedEditRecord);
+      const copy: LandRecord = JSON.parse(JSON.stringify(updated));
+      setSelectedEditRecord(copy);
+      setFormData(JSON.parse(JSON.stringify(copy)));
+      setSubmitMessage({
+        type: 'success',
+        text: `Pengajuan QC untuk ${copy.CODE} berhasil ditarik kembali. Bidang ini sekarang terbuka untuk diedit lagi.`
+      });
+    } catch (err: any) {
+      setSubmitMessage({
+        type: 'error',
+        text: `Gagal menarik pengajuan QC: ${err?.message || err}`
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Quick helper: Update Upload Trabas for an APPROVED parcel (even while core fields are locked for FIELD)
+  const handleQuickUpdateTrabas = async (targetRec: LandRecord, nextValue: 'SUDAH' | 'BELUM') => {
+    if (role === 'FIELD' && targetRec.QC_STATUS !== 'APPROVED') return;
+    const key = targetRec.ID_UNIK || targetRec.CODE;
+    setQuickActionSavingId(key);
+    try {
+      const updated: LandRecord = {
+        ...targetRec,
+        PROGRES_UPLOAD_TRABAS: nextValue
+      };
+      if (onUpdateRecord) {
+        await onUpdateRecord(updated);
+      } else {
+        await onSave(updated, true, targetRec);
+      }
+      if (selectedEditRecord && (selectedEditRecord.ID_UNIK === targetRec.ID_UNIK || selectedEditRecord.CODE === targetRec.CODE)) {
+        const copy: LandRecord = JSON.parse(JSON.stringify(updated));
+        setSelectedEditRecord(copy);
+        setFormData(JSON.parse(JSON.stringify(copy)));
+      }
+      setSubmitMessage({
+        type: 'success',
+        text: `Status Upload Trabas untuk ${updated.CODE} berhasil diperbarui menjadi ${nextValue}.`
+      });
+    } catch (err: any) {
+      setSubmitMessage({
+        type: 'error',
+        text: `Gagal memperbarui Upload Trabas: ${err?.message || err}`
+      });
+    } finally {
+      setQuickActionSavingId(null);
+    }
+  };
+
   // Signature handler: immediately updates form state and uploads transparent PNG to Drive subfolder if connected
   const handleSaveSignature = async (type: SignatureType, dataUrl: string) => {
+    if (isFieldLocked) return;
     const previousUrl = (formData as any)[type] as string | undefined;
     // 1. Immediately update local state
     setFormData(prev => ({ ...prev, [type]: dataUrl }));
@@ -346,6 +470,9 @@ export default function FormInput({
   const handleCancelEdit = () => {
     setSelectedEditRecord(null);
     const empty = createEmptyRecord();
+    if (isFieldDesaRestricted && normalizedAssignedDesas.length === 1) {
+      empty.DESA = normalizedAssignedDesas[0];
+    }
     setFormData(empty);
     syncCustomSelectModeFromRecord(empty);
     setErrors({});
@@ -368,6 +495,8 @@ export default function FormInput({
 
   // Form Change Handler
   const handleChange = (field: keyof LandRecord, value: any) => {
+    if (isFieldLocked && field !== 'PROGRES_UPLOAD_TRABAS') return;
+    if (field === 'PROGRES_UPLOAD_TRABAS' && !canEditUploadTrabas) return;
     setFormData(prev => ({ ...prev, [field]: value }));
     // Clear error on change
     if (errors[field]) {
@@ -395,6 +524,7 @@ export default function FormInput({
 
   // Building Field Change Handler (8 buildings max)
   const handleBuildingChange = (index: number, field: 'luas' | 'bentuk' | 'jenis', value: string) => {
+    if (isFieldLocked) return;
     const updatedBuildings = [...formData.buildings];
     if (!updatedBuildings[index]) {
       updatedBuildings[index] = { luas: '', bentuk: '', jenis: '' };
@@ -440,6 +570,7 @@ export default function FormInput({
     field: 'jenis' | 'sudah_menghasilkan' | 'belum_menghasilkan' | 'kecil' | 'sedang' | 'besar' | 'keterangan',
     value: string
   ) => {
+    if (isFieldLocked) return;
     const updatedPlants = [...formData.plants];
     if (!updatedPlants[index]) {
       updatedPlants[index] = {
@@ -643,9 +774,20 @@ export default function FormInput({
   };
 
   // Form Submission
-  const handleSubmit = async (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent, options?: { forceSubmitQc?: boolean }) => {
     if (e) e.preventDefault();
     setSubmitMessage(null);
+
+    if (isFieldLocked) {
+      setSubmitMessage({
+        type: 'error',
+        text: isApproved
+          ? 'Bidang ini sudah Lolos QC (APPROVED) sehingga data inti dikunci. Anda hanya dapat mengubah status Upload Trabas melalui tombol di banner atas.'
+          : 'Bidang ini sedang diajukan ke Tim QC sehingga dikunci sementara. Klik "Tarik Pengajuan (Edit Lagi)" jika masih ingin mengubah data.'
+      });
+      document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
 
     if (!validateForm()) {
       setSubmitMessage({ 
@@ -657,23 +799,65 @@ export default function FormInput({
       return;
     }
 
+    // Enforce desa scope on FIELD operators
+    if (isFieldDesaRestricted && !normalizedAssignedDesas.includes((formData.DESA || '').trim().toUpperCase())) {
+      setSubmitMessage({
+        type: 'error',
+        text: `Akun Anda hanya diizinkan menginput/mengedit Desa: ${normalizedAssignedDesas.join(', ')}.`
+      });
+      document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
+
     setIsSubmitting(true);
     try {
       const isEdit = !!selectedEditRecord;
       
       // If it's a new record, let's verify if the code already exists
       if (!isEdit) {
-        const codeExists = records.some(r => r.CODE === formData.CODE);
+        const pool = allProjectRecords && allProjectRecords.length > 0 ? allProjectRecords : records;
+        const codeExists = pool.some(r => r.CODE === formData.CODE);
         if (codeExists) {
           throw new Error(`Data dengan CODE '${formData.CODE}' sudah terdaftar. Gunakan kolom pencarian di atas jika ingin mengedit data ini.`);
         }
       }
 
+      const today = new Date().toISOString().split('T')[0];
+      const nextAjukanQc = options?.forceSubmitQc
+        ? 'IYA'
+        : (String(formData.AJUKAN_QC || 'BELUM').trim().toUpperCase() || 'BELUM');
+      const wasRejectedOrRevoked = formData.QC_STATUS === 'REJECTED' || formData.QC_STATUS === 'REVOKED';
+      const nextQcStatus: LandRecord['QC_STATUS'] =
+        nextAjukanQc === 'IYA' && wasRejectedOrRevoked
+          ? 'PENDING'
+          : (formData.QC_STATUS || 'PENDING');
+
+      const effectiveTrabas =
+        role === 'FIELD' && nextQcStatus !== 'APPROVED'
+          ? 'BELUM'
+          : (formData.PROGRES_UPLOAD_TRABAS || 'BELUM');
+
       // Always compact plants & buildings left before saving so there are never empty gaps in the database
-      const compactedFormData: LandRecord = {
+      const draftRecord: LandRecord = {
         ...formData,
+        AJUKAN_QC: nextAjukanQc,
+        DIAJUKAN_OLEH: nextAjukanQc === 'IYA'
+          ? (operatorUsername || formData.DIAJUKAN_OLEH || (role === 'FIELD' ? 'Tim Input' : role || 'Operator'))
+          : (formData.DIAJUKAN_OLEH || ''),
+        TGL_AJUKAN_QC: nextAjukanQc === 'IYA'
+          ? today
+          : (formData.TGL_AJUKAN_QC || ''),
+        QC_STATUS: nextQcStatus,
+        PROGRES_UPLOAD_TRABAS: effectiveTrabas,
         plants: compactPlantsArray(formData.plants),
         buildings: compactBuildingsArray(formData.buildings)
+      };
+
+      const computedProgress = computeQcAwalProgress(draftRecord);
+      const compactedFormData: LandRecord = {
+        ...draftRecord,
+        PROGRES_BERKAS_PERSEN: computedProgress.percentLabel,
+        STATUS_KELENGKAPAN_BERKAS: computedProgress.statusKelengkapan
       };
 
       try {
@@ -735,7 +919,7 @@ export default function FormInput({
       setFormData(JSON.parse(JSON.stringify(savedRecord)));
       const occupiedPlants = savedRecord.plants.filter(isPlantSlotOccupied).length;
       setActivePlantsCount(Math.max(1, occupiedPlants));
-      if (activeTab === 'administrasi') {
+      if (activeTab === 'administrasi' && !(role === 'FIELD' && savedRecord.AJUKAN_QC === 'IYA')) {
         setActiveTab('cetak_unggah');
       }
     } catch (err: any) {
@@ -765,7 +949,7 @@ export default function FormInput({
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
         e.preventDefault(); // Stop native browser "Save webpage" dialog
-        if (activeTab !== 'cetak_unggah' && !isSubmitting) {
+        if (activeTab !== 'cetak_unggah' && !isSubmitting && !isFieldLocked) {
           handleSubmit();
         }
       }
@@ -775,7 +959,7 @@ export default function FormInput({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [formData, selectedEditRecord, records, activeTab, isSubmitting, onSave, onRefreshGoogleToken]);
+  }, [formData, selectedEditRecord, records, activeTab, isSubmitting, isFieldLocked, onSave, onRefreshGoogleToken]);
 
   return (
     <div className="space-y-6" id="sip_form_input">
@@ -808,6 +992,212 @@ export default function FormInput({
               ))}
             </select>
           </div>
+        </div>
+      )}
+
+      {/* FIELD-ONLY QC Notification Inbox (NOT rendered for ADMIN or QC) */}
+      {role === 'FIELD' && (fieldRevisionRecords.length > 0 || fieldReadyTrabasRecords.length > 0) && (
+        <div
+          id="sip_field_qc_inbox"
+          className="glass-card rounded-2xl border border-amber-500/35 shadow-xl overflow-hidden animate-fadeIn"
+        >
+          <div className="px-5 py-3.5 bg-gradient-to-r from-rose-500/15 via-amber-500/10 to-emerald-500/15 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-300 border border-amber-500/35 flex items-center justify-center shrink-0">
+                <Bell className="w-4 h-4" />
+              </span>
+              <div>
+                <h2 className="text-sm font-extrabold text-white tracking-tight flex items-center gap-2">
+                  Kotak Notifikasi QC (Tim Input)
+                  {isFieldDesaRestricted && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                      Desa Tugas: {normalizedAssignedDesas.join(', ')}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Tindak lanjuti bidang yang dikembalikan Tim QC atau tandai bidang yang sudah Lolos QC untuk Upload Trabas.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <div className="inline-flex rounded-xl bg-slate-900/70 border border-white/10 p-1 text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInboxTab('revisi');
+                    setIsInboxCollapsed(false);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
+                    inboxTab === 'revisi'
+                      ? 'bg-rose-600 text-white-keep shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Perlu Revisi &amp; Batal Approve</span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] font-black">
+                    {fieldRevisionRecords.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInboxTab('trabas');
+                    setIsInboxCollapsed(false);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer ${
+                    inboxTab === 'trabas'
+                      ? 'bg-emerald-600 text-white-keep shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <UploadCloud className="w-3.5 h-3.5" />
+                  <span>Siap Upload Trabas</span>
+                  <span className="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] font-black">
+                    {fieldReadyTrabasRecords.length}
+                  </span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsInboxCollapsed(prev => !prev)}
+                className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-300 cursor-pointer"
+              >
+                {isInboxCollapsed ? 'Tampilkan' : 'Lipat'}
+              </button>
+            </div>
+          </div>
+
+          {!isInboxCollapsed && (
+            <div className="p-4 max-h-[300px] overflow-y-auto space-y-2.5 scrollbar-thin">
+              {inboxTab === 'revisi' ? (
+                fieldRevisionRecords.length === 0 ? (
+                  <p className="text-xs text-slate-400 italic text-center py-4">
+                    Tidak ada bidang yang perlu direvisi saat ini.
+                  </p>
+                ) : (
+                  fieldRevisionRecords.map((rec, idx) => {
+                    const isRevokedItem = rec.QC_STATUS === 'REVOKED';
+                    return (
+                      <div
+                        key={`rev-${rec.ID_UNIK || rec.CODE}-${idx}`}
+                        className={`p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                          isRevokedItem
+                            ? 'bg-amber-500/10 border-amber-500/35'
+                            : 'bg-rose-500/10 border-rose-500/35'
+                        }`}
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full border ${
+                                isRevokedItem
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                  : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                              }`}
+                            >
+                              {isRevokedItem ? 'Approval Dibatalkan QC' : 'Dikembalikan / Revisi QC'}
+                            </span>
+                            <span className="font-mono text-xs font-extrabold text-amber-300">
+                              {rec.CODE}
+                            </span>
+                            <span className="text-xs font-bold text-white truncate">{rec.NAMA}</span>
+                            <span className="text-[11px] text-slate-400">
+                              Desa {rec.DESA} · {rec.SPAN} · No.{rec.NOBID}
+                            </span>
+                          </div>
+                          {rec.KEKURANGAN_BERKAS && (
+                            <p className="text-xs text-rose-300 font-semibold">
+                              Kekurangan: {rec.KEKURANGAN_BERKAS}
+                            </p>
+                          )}
+                          {rec.QC_NOTES && (
+                            <p className="text-xs text-slate-200 leading-snug">
+                              Catatan QC: <span className="font-medium">{rec.QC_NOTES}</span>
+                            </p>
+                          )}
+                          <p className="text-[10px] text-slate-400">
+                            Dicek oleh: <strong>{rec.QC_BY || 'Tim QC'}</strong> {rec.QC_DATE ? `(${rec.QC_DATE})` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSelectForEdit(rec);
+                            setActiveTab('administrasi');
+                            setTimeout(() => {
+                              document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
+                            }, 80);
+                          }}
+                          className="px-3.5 py-2 bg-rose-600 hover:bg-rose-500 text-white-keep rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Perbaiki Bidang Ini</span>
+                        </button>
+                      </div>
+                    );
+                  })
+                )
+              ) : fieldReadyTrabasRecords.length === 0 ? (
+                <p className="text-xs text-slate-400 italic text-center py-4">
+                  Semua bidang yang Lolos QC sudah ditandai selesai Upload Trabas!
+                </p>
+              ) : (
+                fieldReadyTrabasRecords.map((rec, idx) => {
+                  const recKey = rec.ID_UNIK || rec.CODE;
+                  const isBusy = quickActionSavingId === recKey;
+                  return (
+                    <div
+                      key={`trabas-${recKey}-${idx}`}
+                      className="p-3.5 rounded-xl border bg-emerald-500/10 border-emerald-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                            Lolos QC · Siap Upload Trabas
+                          </span>
+                          <span className="font-mono text-xs font-extrabold text-amber-300">{rec.CODE}</span>
+                          <span className="text-xs font-bold text-white truncate">{rec.NAMA}</span>
+                          <span className="text-[11px] text-slate-400">
+                            Desa {rec.DESA} · {rec.SPAN} · No.{rec.NOBID}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-300">
+                          Disetujui oleh: <strong>{rec.QC_BY || 'Tim QC'}</strong> {rec.QC_DATE ? `(${rec.QC_DATE})` : ''}
+                          {rec.QC_NOTES ? ` · Catatan: ${rec.QC_NOTES}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleQuickUpdateTrabas(rec, 'SUDAH')}
+                          className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{isBusy ? 'Menyimpan...' : 'Tandai Sudah Upload Trabas'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSelectForEdit(rec);
+                            setTimeout(() => {
+                              document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
+                            }, 80);
+                          }}
+                          className="px-3 py-2 bg-white/10 hover:bg-white/15 text-slate-200 rounded-xl text-xs font-bold border border-white/10 cursor-pointer"
+                        >
+                          Buka
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -1002,13 +1392,23 @@ export default function FormInput({
       {/* Peta Konteks Bidang + Citra COG + Rotasi Form Invent + Pin + Note Tetangga */}
       <ParcelInputPreviewMap
         activeRecord={formData}
-        records={records}
+        records={allProjectRecords && allProjectRecords.length > 0 ? allProjectRecords : records}
         loadedGeoJSONs={loadedGeoJSONs}
         accessToken={accessToken}
         activeProjectId={activeProjectId}
         activeProjectName={activeProjectName}
         activeProject={projects?.find(p => p.id === activeProjectId) || null}
-        onSelectNeighborRecord={(rec) => handleSelectForEdit(rec)}
+        onSelectNeighborRecord={(rec) => {
+          if (isFieldDesaRestricted && !normalizedAssignedDesas.includes((rec.DESA || '').trim().toUpperCase())) {
+            setSubmitMessage({
+              type: 'error',
+              text: `Bidang ${rec.CODE} berada di Desa ${rec.DESA}, di luar Desa tugas Anda (${normalizedAssignedDesas.join(', ')}).`
+            });
+            document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
+            return;
+          }
+          handleSelectForEdit(rec);
+        }}
       />
 
       {/* Main Form Entry Card */}
@@ -1058,6 +1458,128 @@ export default function FormInput({
             </div>
             <span className="text-xs font-mono bg-slate-200 text-slate-700 border-slate-300 dark:bg-white/10 dark:text-slate-300 dark:border-white/10 px-2.5 py-1 rounded-md border">
               Menambahkan baris baru ke Google Sheets
+            </span>
+          </div>
+        )}
+
+        {/* QC Workflow & Lock Status Banners */}
+        {selectedEditRecord && isRejectedOrRevoked && (
+          <div className={`px-6 py-4 border-b flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+            isRevoked
+              ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+              : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+          }`}>
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <p className="font-extrabold uppercase tracking-wider">
+                  {isRevoked ? 'Approval Dibatalkan oleh Tim QC — Bidang Dibuka Kembali untuk Perbaikan' : 'Bidang Dikembalikan oleh Tim QC — Perlu Revisi'}
+                </p>
+                {formData.KEKURANGAN_BERKAS && (
+                  <p className="font-bold text-white">
+                    Item Kekurangan: <span className="font-semibold text-rose-300">{formData.KEKURANGAN_BERKAS}</span>
+                  </p>
+                )}
+                {formData.QC_NOTES && (
+                  <p className="text-slate-200 leading-relaxed">
+                    Pesan / Catatan QC: <strong className="text-white">{formData.QC_NOTES}</strong>
+                  </p>
+                )}
+                <p className="text-[11px] text-slate-300">
+                  Verifikator: <strong>{formData.QC_BY || 'Tim QC'}</strong> {formData.QC_DATE ? `(${formData.QC_DATE})` : ''} · Silakan perbaiki data/berkas lalu klik <strong>"Simpan &amp; Ajukan Ulang ke QC"</strong> di tab Administrasi &amp; Status.
+                </p>
+              </div>
+            </div>
+            {!isFieldLocked && (
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => handleSubmit(undefined, { forceSubmitQc: true })}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Simpan &amp; Ajukan Ulang ke QC</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {isFieldLocked && isSubmittedPending && (
+          <div className="px-6 py-4 bg-sky-500/15 border-b border-sky-500/35 text-sky-300 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <Lock className="w-5 h-5 shrink-0 mt-0.5 text-sky-300" />
+              <div className="space-y-0.5 text-xs">
+                <p className="font-extrabold uppercase tracking-wider text-sky-300">
+                  Bidang Dikunci Sementara — Sedang Dalam Antrean QC Awal
+                </p>
+                <p className="text-slate-200 leading-relaxed">
+                  Diajukan oleh <strong>{formData.DIAJUKAN_OLEH || 'Tim Input'}</strong> {formData.TGL_AJUKAN_QC ? `pada ${formData.TGL_AJUKAN_QC}` : ''}. Data &amp; unggahan dikunci agar tidak berubah saat Tim QC memeriksa. Jika perlu merevisi sebelum QC selesai, tarik kembali pengajuan.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={handleRetractQcSubmission}
+              className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Tarik Pengajuan (Edit Lagi)</span>
+            </button>
+          </div>
+        )}
+
+        {isFieldLocked && isApproved && (
+          <div className="px-6 py-4 bg-emerald-500/15 border-b border-emerald-500/35 text-emerald-300 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ShieldCheck className="w-5 h-5 shrink-0 mt-0.5 text-emerald-300" />
+              <div className="space-y-0.5 text-xs">
+                <p className="font-extrabold uppercase tracking-wider text-emerald-300">
+                  Bidang Sudah Lolos QC (APPROVED) — Data Inti Dikunci · Upload Trabas Terbuka
+                </p>
+                <p className="text-slate-200 leading-relaxed">
+                  Disetujui oleh <strong>{formData.QC_BY || 'Tim QC'}</strong> {formData.QC_DATE ? `(${formData.QC_DATE})` : ''}. Progres berkas: <strong>100,0% (LENGKAP)</strong>. Anda sekarang dapat mengubah status <strong>Upload Trabas</strong> di sebelah kanan.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 bg-slate-900/60 px-3 py-2 rounded-xl border border-emerald-500/30">
+              <span className="text-[11px] font-bold text-slate-200 uppercase">Upload Trabas:</span>
+              <button
+                type="button"
+                disabled={quickActionSavingId === (selectedEditRecord?.ID_UNIK || selectedEditRecord?.CODE)}
+                onClick={() => selectedEditRecord && handleQuickUpdateTrabas(selectedEditRecord, 'BELUM')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                  String(formData.PROGRES_UPLOAD_TRABAS || 'BELUM').toUpperCase() !== 'SUDAH'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                BELUM
+              </button>
+              <button
+                type="button"
+                disabled={quickActionSavingId === (selectedEditRecord?.ID_UNIK || selectedEditRecord?.CODE)}
+                onClick={() => selectedEditRecord && handleQuickUpdateTrabas(selectedEditRecord, 'SUDAH')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                  String(formData.PROGRES_UPLOAD_TRABAS || '').toUpperCase() === 'SUDAH'
+                    ? 'bg-emerald-600 text-white-keep'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                SUDAH ✓
+              </button>
+            </div>
+          </div>
+        )}
+
+        {role === 'QC' && selectedEditRecord && (
+          <div className="px-6 py-2.5 bg-sky-500/10 border-b border-sky-500/25 text-sky-300 flex items-center justify-between gap-2 text-xs">
+            <span className="flex items-center gap-2 font-semibold">
+              <Unlock className="w-4 h-4 shrink-0" />
+              <span>Akses Penuh Tim QC: Anda tetap dapat mengedit seluruh data lahan &amp; unggahan kapan saja tanpa terkunci.</span>
+            </span>
+            <span className="text-[11px] font-mono text-slate-300">
+              Status QC: <strong>{formData.QC_STATUS || 'PENDING'}</strong> · Progres: <strong>{qcProgress.percentLabel}</strong>
             </span>
           </div>
         )}
@@ -1241,25 +1763,34 @@ export default function FormInput({
 
             {activeTab !== 'cetak_unggah' && (
               <div className="flex items-center gap-2 pb-2">
-                <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 bg-white/5 border border-white/10 rounded-lg text-[11px] font-medium text-slate-300">
-                  <span className="text-amber-400">⚡ Pintasan:</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-950 border border-white/20 rounded text-[10px] font-mono text-amber-300 font-extrabold">Ctrl+S</kbd>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleSubmit()}
-                  disabled={isSubmitting}
-                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md transition-all cursor-pointer active:scale-95 disabled:opacity-50"
-                  title="Simpan data formulir sekarang tanpa perlu ke tab terakhir (Shortcut: Ctrl+S)"
-                >
-                  {isSubmitting ? (
-                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" />
-                  )}
-                  <span>Simpan Cepat</span>
-                  <kbd className="hidden md:inline-block px-1 py-0.5 bg-emerald-800/80 rounded text-[9px] font-mono">Ctrl+S</kbd>
-                </button>
+                {isFieldLocked ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800/80 border border-white/10 rounded-xl text-[11px] font-bold text-amber-300">
+                    <Lock className="w-3.5 h-3.5" />
+                    Mode Baca Saja (Terkunci QC)
+                  </span>
+                ) : (
+                  <>
+                    <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 bg-white/5 border border-white/10 rounded-lg text-[11px] font-medium text-slate-300">
+                      <span className="text-amber-400">⚡ Pintasan:</span>
+                      <kbd className="px-1.5 py-0.5 bg-slate-950 border border-white/20 rounded text-[10px] font-mono text-amber-300 font-extrabold">Ctrl+S</kbd>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleSubmit()}
+                      disabled={isSubmitting}
+                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md transition-all cursor-pointer active:scale-95 disabled:opacity-50"
+                      title="Simpan data formulir sekarang tanpa perlu ke tab terakhir (Shortcut: Ctrl+S)"
+                    >
+                      {isSubmitting ? (
+                        <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" />
+                      )}
+                      <span>Simpan Cepat</span>
+                      <kbd className="hidden md:inline-block px-1 py-0.5 bg-emerald-800/80 rounded text-[9px] font-mono">Ctrl+S</kbd>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -1274,19 +1805,40 @@ export default function FormInput({
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="block text-xs font-bold text-slate-600 uppercase">DESA *</label>
-                    {selectedEditRecord && (
+                    {isFieldDesaRestricted ? (
+                      <span className="text-[10px] text-sky-700 font-semibold bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
+                        Sesuai Desa Tugas
+                      </span>
+                    ) : selectedEditRecord && (
                       <span className="text-[10px] text-amber-600 font-semibold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">Bisa Diedit</span>
                     )}
                   </div>
-                  <input
-                    type="text"
-                    value={formData.DESA}
-                    onChange={(e) => handleChange('DESA', e.target.value.toUpperCase())}
-                    className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
-                      errors.DESA ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20' : 'border-slate-200 focus:border-amber-500'
-                    }`}
-                    placeholder="Contoh: KUTA"
-                  />
+                  {isFieldDesaRestricted ? (
+                    <select
+                      value={formData.DESA}
+                      disabled={isFieldLocked}
+                      onChange={(e) => handleChange('DESA', e.target.value.toUpperCase())}
+                      className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 bg-white text-slate-800 font-semibold ${
+                        errors.DESA ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20' : 'border-slate-200 focus:border-amber-500'
+                      }`}
+                    >
+                      <option value="">-- Pilih Desa Tugas --</option>
+                      {Array.from(new Set([...normalizedAssignedDesas, ...(formData.DESA ? [formData.DESA.toUpperCase()] : [])])).map(d => (
+                        <option key={d} value={d}>{d}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={formData.DESA}
+                      disabled={isFieldLocked}
+                      onChange={(e) => handleChange('DESA', e.target.value.toUpperCase())}
+                      className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                        errors.DESA ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20' : 'border-slate-200 focus:border-amber-500'
+                      }`}
+                      placeholder="Contoh: KUTA"
+                    />
+                  )}
                   {errors.DESA && <p className="text-xs text-rose-600 mt-1">{errors.DESA}</p>}
                 </div>
 
@@ -1642,12 +2194,12 @@ export default function FormInput({
                   <button
                     type="button"
                     onClick={() => handleSubmit()}
-                    disabled={isSubmitting}
-                    className="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 disabled:opacity-50"
-                    title="Simpan data saat ini tanpa harus ke tab terakhir (Shortcut: Ctrl+S)"
+                    disabled={isSubmitting || isFieldLocked}
+                    className="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-600 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                    title={isFieldLocked ? 'Terkunci selama proses/approval QC' : 'Simpan data saat ini tanpa harus ke tab terakhir (Shortcut: Ctrl+S)'}
                   >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>Simpan (Ctrl+S)</span>
+                    {isFieldLocked ? <Lock className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>{isFieldLocked ? 'Terkunci QC' : 'Simpan (Ctrl+S)'}</span>
                   </button>
                   <button
                     type="button"
@@ -1870,12 +2422,12 @@ export default function FormInput({
                   <button
                     type="button"
                     onClick={() => handleSubmit()}
-                    disabled={isSubmitting}
-                    className="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 disabled:opacity-50"
-                    title="Simpan data saat ini tanpa harus ke tab terakhir (Shortcut: Ctrl+S)"
+                    disabled={isSubmitting || isFieldLocked}
+                    className="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-600 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                    title={isFieldLocked ? 'Terkunci selama proses/approval QC' : 'Simpan data saat ini tanpa harus ke tab terakhir (Shortcut: Ctrl+S)'}
                   >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>Simpan (Ctrl+S)</span>
+                    {isFieldLocked ? <Lock className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>{isFieldLocked ? 'Terkunci QC' : 'Simpan (Ctrl+S)'}</span>
                   </button>
                   <button
                     type="button"
@@ -2304,12 +2856,12 @@ export default function FormInput({
                   <button
                     type="button"
                     onClick={() => handleSubmit()}
-                    disabled={isSubmitting}
-                    className="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 disabled:opacity-50"
-                    title="Simpan data saat ini tanpa harus ke tab terakhir (Shortcut: Ctrl+S)"
+                    disabled={isSubmitting || isFieldLocked}
+                    className="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-600 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                    title={isFieldLocked ? 'Terkunci selama proses/approval QC' : 'Simpan data saat ini tanpa harus ke tab terakhir (Shortcut: Ctrl+S)'}
                   >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>Simpan (Ctrl+S)</span>
+                    {isFieldLocked ? <Lock className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>{isFieldLocked ? 'Terkunci QC' : 'Simpan (Ctrl+S)'}</span>
                   </button>
                   <button
                     type="button"
@@ -2554,17 +3106,115 @@ export default function FormInput({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">PROGRES UPLOAD TRABAS</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-bold text-slate-600 uppercase">PROGRES UPLOAD TRABAS</label>
+                      {!canEditUploadTrabas && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-300">
+                          <Lock className="w-2.5 h-2.5" />
+                          Terkunci
+                        </span>
+                      )}
+                    </div>
                     <select
-                      value={formData.PROGRES_UPLOAD_TRABAS || ''}
-                      onChange={(e) => handleChange('PROGRES_UPLOAD_TRABAS', e.target.value)}
-                      className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 bg-white text-slate-800 font-medium"
+                      value={!canEditUploadTrabas ? 'BELUM' : (formData.PROGRES_UPLOAD_TRABAS || 'BELUM')}
+                      disabled={!canEditUploadTrabas}
+                      onChange={(e) => {
+                        const nextVal = e.target.value as 'SUDAH' | 'BELUM';
+                        if (isFieldLocked && isApproved && selectedEditRecord) {
+                          handleQuickUpdateTrabas(selectedEditRecord, nextVal);
+                        } else {
+                          handleChange('PROGRES_UPLOAD_TRABAS', nextVal);
+                        }
+                      }}
+                      className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 bg-white text-slate-800 font-medium disabled:opacity-60 disabled:cursor-not-allowed"
                     >
-                      <option value="" className="text-slate-400 bg-white">-- Pilih Progres Upload Trabas --</option>
-                      <option value="SUDAH" className="text-slate-800 bg-white">SUDAH</option>
                       <option value="BELUM" className="text-slate-800 bg-white">BELUM</option>
+                      <option value="SUDAH" className="text-slate-800 bg-white">SUDAH</option>
                     </select>
+                    {!canEditUploadTrabas && (
+                      <p className="text-[10px] text-amber-600 mt-1 font-medium">
+                        Upload Trabas otomatis terbuka setelah bidang ini di-Approve oleh Tim QC.
+                      </p>
+                    )}
                   </div>
+                </div>
+
+                {/* Pengajuan Lanjut QC Awal Card */}
+                <div className="p-4 rounded-xl border border-amber-300/60 bg-amber-50/40 dark:bg-amber-500/10 dark:border-amber-500/30 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/70 dark:border-amber-500/20 pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                      <h4 className="text-xs font-extrabold text-slate-800 dark:text-white uppercase tracking-wider">
+                        Pengajuan Lanjut QC Awal &amp; Ringkasan Progres
+                      </h4>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                      <span className={`px-2 py-0.5 rounded-full border ${
+                        qcProgress.isFasum
+                          ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                          : qcProgress.isKonsinyasi
+                          ? 'bg-purple-500/15 text-purple-300 border-purple-500/35'
+                          : 'bg-slate-500/15 text-slate-300 border-slate-500/30'
+                      }`}>
+                        Mode: {qcProgress.isFasum ? 'FASUM (3 Item)' : qcProgress.isKonsinyasi ? 'KONSINYASI' : 'Warga Biasa (7 Item)'}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full border ${
+                        qcProgress.isFolderingSynced
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                      }`}>
+                        Foldering: {qcProgress.isFolderingSynced ? 'Tersinkron Drive' : 'Warning: Belum Ter-folder'}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-full border ${
+                        qcProgress.statusKelengkapan === 'LENGKAP'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                      }`}>
+                        Progres: {qcProgress.percentLabel} ({qcProgress.statusKelengkapan})
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 uppercase mb-1">
+                        LANJUT / AJUKAN KE QC AWAL
+                      </label>
+                      <select
+                        value={formData.AJUKAN_QC || 'BELUM'}
+                        disabled={isFieldLocked}
+                        onChange={(e) => handleChange('AJUKAN_QC', e.target.value)}
+                        className="w-full px-4 py-2 border border-amber-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/25 bg-white text-slate-800 font-bold disabled:opacity-60"
+                      >
+                        <option value="BELUM" className="text-slate-800 bg-white">BELUM (Draft / Masih Diedit)</option>
+                        <option value="IYA" className="text-slate-800 bg-white">IYA — Ajukan ke Antrean QC</option>
+                        <option value="TIDAK" className="text-slate-800 bg-white">TIDAK — Tahan / Belum Siap QC</option>
+                      </select>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">
+                        Jika memilih <strong>IYA</strong> lalu simpan, bidang masuk antrean Tim QC dan terkunci sementara bagi Tim Input.
+                      </p>
+                    </div>
+
+                    <div className="md:col-span-2">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 uppercase mb-1">
+                        CATATAN PENGINPUT UNTUK TIM QC (OPSIONAL)
+                      </label>
+                      <textarea
+                        value={formData.CATATAN_PENGINPUT || ''}
+                        disabled={isFieldLocked}
+                        onChange={(e) => handleChange('CATATAN_PENGINPUT', e.target.value)}
+                        rows={2}
+                        className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 disabled:opacity-60"
+                        placeholder="Contoh: Semua berkas waris & foto inventarisasi sudah diunggah, siap diperiksa QC..."
+                      />
+                    </div>
+                  </div>
+
+                  {(formData.DIAJUKAN_OLEH || formData.TGL_AJUKAN_QC) && (
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                      Riwayat Pengajuan: Diajukan oleh <strong>{formData.DIAJUKAN_OLEH || '-'}</strong> pada <strong>{formData.TGL_AJUKAN_QC || '-'}</strong> · Status QC saat ini: <strong className="uppercase">{formData.QC_STATUS || 'PENDING'}</strong>
+                    </p>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -2601,7 +3251,7 @@ export default function FormInput({
                   <ArrowLeft className="w-4 h-4" />
                   Sebelumnya
                 </button>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   {role === 'ADMIN' && selectedEditRecord && (
                     <button
                       type="button"
@@ -2613,16 +3263,33 @@ export default function FormInput({
                       <span>Hapus Bidang</span>
                     </button>
                   )}
+                  {!isFieldLocked && selectedEditRecord && isRejectedOrRevoked && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => handleSubmit(undefined, { forceSubmitQc: true })}
+                      className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 text-white-keep rounded-xl text-sm font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-50 cursor-pointer active:scale-95"
+                      title="Simpan perbaikan dan langsung ajukan ulang ke antrean QC"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>Simpan &amp; Ajukan Ulang ke QC</span>
+                    </button>
+                  )}
                   <button
                     type="submit"
-                    disabled={isSubmitting}
-                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-50 cursor-pointer active:scale-95"
-                    title="Simpan data lahan (Shortcut: Ctrl+S)"
+                    disabled={isSubmitting || isFieldLocked}
+                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white-keep rounded-xl text-sm font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer active:scale-95"
+                    title={isFieldLocked ? 'Data dikunci selama proses/approval QC' : 'Simpan data lahan (Shortcut: Ctrl+S)'}
                   >
                     {isSubmitting ? (
                       <>
                         <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
                         Menyimpan...
+                      </>
+                    ) : isFieldLocked ? (
+                      <>
+                        <Lock className="w-4 h-4" />
+                        <span>Terkunci QC</span>
                       </>
                     ) : (
                       <>
@@ -2640,7 +3307,72 @@ export default function FormInput({
       ) : (
         <div className="space-y-6 animate-fadeIn">
           {selectedEditRecord ? (
-            accessToken ? (
+            isFieldLocked ? (
+              <div className="p-6 bg-slate-900/60 border border-amber-500/35 rounded-2xl space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
+                  <div className="flex items-start gap-3">
+                    <Lock className="w-6 h-6 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <h3 className="text-sm font-extrabold text-white">
+                        Unggah &amp; Ubah Berkas Dikunci ({isApproved ? 'Bidang Sudah Lolos QC / APPROVED' : 'Sedang Dalam Antrean QC'})
+                      </h3>
+                      <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                        {isApproved
+                          ? 'Bidang ini telah disetujui Tim QC sehingga berkas di Google Drive dikunci agar tidak berubah. Jika perlu revisi berkas, minta Tim QC membatalkan status Approve terlebih dahulu.'
+                          : 'Bidang ini sedang diperiksa Tim QC. Klik "Tarik Pengajuan (Edit Lagi)" pada banner di atas apabila Anda masih perlu mengunggah atau mengganti berkas.'}
+                      </p>
+                    </div>
+                  </div>
+                  {isSubmittedPending && (
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={handleRetractQcSubmission}
+                      className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Tarik Pengajuan</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-slate-300 uppercase flex items-center gap-1.5">
+                    <FolderCheck className="w-4 h-4 text-emerald-400" />
+                    Tautan Berkas Terunggah (Mode Baca Saja)
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {[
+                      { label: 'KTP', link: selectedEditRecord.LINK_KTP },
+                      { label: 'KK', link: selectedEditRecord.LINK_KK },
+                      { label: 'Alas Hak', link: selectedEditRecord.LINK_ALAS_HAK },
+                      { label: 'Selfi / Wajah Pemilik', link: selectedEditRecord.LINK_WAJAH_PEMILIK },
+                      { label: 'Photo Inventarisasi 1', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG },
+                      { label: 'Photo Inventarisasi 2', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_2 },
+                      { label: 'Photo Inventarisasi 3', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_3 },
+                      { label: 'Dokumen Pendukung / Lainnya', link: selectedEditRecord.LINK_PERALIHAN_HAK || selectedEditRecord.LINK_JUAL_BELI || selectedEditRecord.LINK_KETERANGAN_WARIS || selectedEditRecord.LINK_DOKUMEN_LAIN }
+                    ].map((item, idx) => (
+                      <div key={idx} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-xs">
+                        <span className="font-semibold text-slate-300 truncate pr-2">{item.label}</span>
+                        {item.link ? (
+                          <a
+                            href={item.link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            referrerPolicy="no-referrer"
+                            className="text-amber-300 hover:text-amber-200 font-bold flex items-center gap-1 shrink-0"
+                          >
+                            Lihat <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span className="text-[10px] text-slate-500">Kosong</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : accessToken ? (
               <DocUpload
                 records={records}
                 accessToken={accessToken}

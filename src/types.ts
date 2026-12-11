@@ -91,10 +91,27 @@ export interface LandRecord {
   DRIVE_FOLDER_ID: string;
   
   // QC statuses
-  QC_STATUS: 'PENDING' | 'APPROVED' | 'REJECTED';
+  QC_STATUS: 'PENDING' | 'APPROVED' | 'REJECTED' | 'REVOKED';
   QC_NOTES: string;
   QC_BY: string;
   QC_DATE: string;
+
+  // QC Awal, Pengajuan & Checklist Pemberkasan (far right columns 305..319)
+  AJUKAN_QC?: string; // 'BELUM' | 'IYA' | 'TIDAK'
+  DIAJUKAN_OLEH?: string;
+  TGL_AJUKAN_QC?: string;
+  CATATAN_PENGINPUT?: string;
+  CEK_KTP?: string; // 'BELUM' | 'SUDAH'
+  CEK_KK?: string; // 'BELUM' | 'SUDAH'
+  CEK_ALAS_HAK?: string; // 'BELUM' | 'SUDAH'
+  CEK_DOKUMEN_PENDUKUNG?: string; // 'BELUM' | 'SUDAH'
+  CEK_SELFI?: string; // 'BELUM' | 'SUDAH'
+  CEK_PHOTO_INVENTARISASI?: string; // 'BELUM' | 'SUDAH'
+  CEK_FORM_INVENTARISASI?: string; // 'BELUM' | 'SUDAH'
+  BERKAS_FASUM?: string; // '-' | 'BELUM' | 'SUDAH'
+  STATUS_KELENGKAPAN_BERKAS?: string; // 'BELUM LENGKAP' | 'LENGKAP'
+  PROGRES_BERKAS_PERSEN?: string; // e.g. '0,0%' .. '100,0%'
+  KONSINYASI?: string; // 'TIDAK' | 'IYA' | ''
 
   // Syncing and additional categories
   ID_UNIK: string;
@@ -161,14 +178,178 @@ export const getSheetHeaders = (): string[] => {
     "TTD SAKSI 1", "TTD SAKSI 2", "TTD TIM 1", "TTD TIM 2", "TTD KADES", "CAP DESA", "TTD PEMILIK"
   ];
 
-  // Adding 30 plant keterangan columns at the far right of the database
+  // Adding 30 plant keterangan columns at the far right of the database (indices 275..304)
   const plantKeteranganHeaders: string[] = [];
   for (let i = 1; i <= 30; i++) {
     plantKeteranganHeaders.push(`KETERANGAN TANAMAN ${i}`);
   }
 
-  return [...baseHeaders, ...buildingHeaders, ...plantHeaders, ...adminAndLinksHeaders, ...plantKeteranganHeaders];
+  // Adding 15 QC Awal & Submission Workflow columns (indices 305..319) without shifting existing columns!
+  const qcAwalHeaders: string[] = [
+    "AJUKAN_QC",
+    "DIAJUKAN_OLEH",
+    "TGL_AJUKAN_QC",
+    "CATATAN_PENGINPUT",
+    "CEK_KTP",
+    "CEK_KK",
+    "CEK_ALAS_HAK",
+    "CEK_DOKUMEN_PENDUKUNG",
+    "CEK_SELFI",
+    "CEK_PHOTO_INVENTARISASI",
+    "CEK_FORM_INVENTARISASI",
+    "BERKAS_FASUM",
+    "STATUS_KELENGKAPAN_BERKAS",
+    "PROGRES_BERKAS_PERSEN",
+    "KONSINYASI"
+  ];
+
+  return [...baseHeaders, ...buildingHeaders, ...plantHeaders, ...adminAndLinksHeaders, ...plantKeteranganHeaders, ...qcAwalHeaders];
 };
+
+export const QC_JENIS_ALAS_HAK_OPTIONS = [
+  'SHM',
+  'SHGB',
+  'HAK PAKAI',
+  'SKT/SPORADIK',
+  'SURAT KETERANGAN'
+] as const;
+
+export const QC_PERALIHAN_HAK_OPTIONS = [
+  'SESUAI',
+  'JUAL BELI',
+  'WARIS',
+  'BELUM TERVERIFIKASI',
+  'BELUM TERDATA',
+  'KONSINYASI',
+  'HIBAH',
+  'WAKAF'
+] as const;
+
+export interface QcAwalProgressSummary {
+  isFasum: boolean;
+  isKonsinyasi: boolean;
+  isPeralihanSesuai: boolean;
+  isFolderingSynced: boolean;
+  cekKtp: 'SUDAH' | 'BELUM';
+  cekKk: 'SUDAH' | 'BELUM';
+  cekAlasHak: 'SUDAH' | 'BELUM';
+  cekDokumenPendukung: 'SUDAH' | 'BELUM';
+  cekSelfi: 'SUDAH' | 'BELUM';
+  cekPhotoInventarisasi: 'SUDAH' | 'BELUM';
+  cekFormInventarisasi: 'SUDAH' | 'BELUM';
+  berkasFasum: '-' | 'BELUM' | 'SUDAH';
+  completedCount: number;
+  totalRequiredCount: number;
+  percent: number;
+  percentLabel: string;
+  statusKelengkapan: 'LENGKAP' | 'BELUM LENGKAP';
+  missingLabels: string[];
+}
+
+export function computeQcAwalProgress(record: Partial<LandRecord>): QcAwalProgressSummary {
+  const hasVal = (v?: string | null) => Boolean(v && String(v).trim() !== '');
+  const normStatus = (v?: string | null): 'SUDAH' | 'BELUM' | '' => {
+    const up = String(v || '').trim().toUpperCase();
+    if (up === 'SUDAH') return 'SUDAH';
+    if (up === 'BELUM') return 'BELUM';
+    return '';
+  };
+
+  const hasPhotoInvLink =
+    hasVal(record.LINK_DOKUMENTASI_BIDANG) ||
+    hasVal(record.LINK_DOKUMENTASI_BIDANG_2) ||
+    hasVal(record.LINK_DOKUMENTASI_BIDANG_3);
+
+  const hasDokPendukungLink =
+    hasVal(record.LINK_PERALIHAN_HAK) ||
+    hasVal(record.LINK_JUAL_BELI) ||
+    hasVal(record.LINK_KETERANGAN_WARIS) ||
+    hasVal(record.LINK_KUASA_WARIS) ||
+    hasVal(record.LINK_SURAT_KUASA) ||
+    hasVal(record.LINK_KET_BEDA_NAMA) ||
+    hasVal(record.LINK_WAKAF) ||
+    hasVal(record.LINK_KLAIM_TANAMAN) ||
+    hasVal(record.LINK_KLAIM_BANGUNAN) ||
+    hasVal(record.LINK_DOKUMEN_LAIN);
+
+  const peralihanUpper = String(record.JENIS_PERALIHAN_HAK || '').trim().toUpperCase();
+  const isPeralihanSesuai = peralihanUpper === 'SESUAI';
+  const isKonsinyasi =
+    String(record.KONSINYASI || '').trim().toUpperCase() === 'IYA' ||
+    peralihanUpper === 'KONSINYASI' ||
+    String(record.PROGRES_PEMBERKASAN || '').trim().toUpperCase() === 'KONSINYASI';
+
+  const rawFasum = String(record.BERKAS_FASUM || '').trim().toUpperCase();
+  const berkasFasum: '-' | 'BELUM' | 'SUDAH' =
+    rawFasum === 'SUDAH' ? 'SUDAH' : rawFasum === 'BELUM' ? 'BELUM' : '-';
+  const isFasum = berkasFasum !== '-';
+  const isFolderingSynced = hasVal(record.DRIVE_FOLDER_ID);
+
+  // Auto-detect from Drive links when explicit QC status isn't manually set yet;
+  // Form Inventarisasi is strictly manual by QC!
+  const cekKtp: 'SUDAH' | 'BELUM' = normStatus(record.CEK_KTP) || (hasVal(record.LINK_KTP) ? 'SUDAH' : 'BELUM');
+  const cekKk: 'SUDAH' | 'BELUM' = normStatus(record.CEK_KK) || (hasVal(record.LINK_KK) ? 'SUDAH' : 'BELUM');
+  const cekAlasHak: 'SUDAH' | 'BELUM' = normStatus(record.CEK_ALAS_HAK) || (hasVal(record.LINK_ALAS_HAK) ? 'SUDAH' : 'BELUM');
+  const cekDokumenPendukung: 'SUDAH' | 'BELUM' = isPeralihanSesuai
+    ? 'SUDAH'
+    : normStatus(record.CEK_DOKUMEN_PENDUKUNG) || (hasDokPendukungLink ? 'SUDAH' : 'BELUM');
+  const cekSelfi: 'SUDAH' | 'BELUM' = normStatus(record.CEK_SELFI) || (hasVal(record.LINK_WAJAH_PEMILIK) ? 'SUDAH' : 'BELUM');
+  const cekPhotoInventarisasi: 'SUDAH' | 'BELUM' =
+    normStatus(record.CEK_PHOTO_INVENTARISASI) || (hasPhotoInvLink ? 'SUDAH' : 'BELUM');
+  const cekFormInventarisasi: 'SUDAH' | 'BELUM' = normStatus(record.CEK_FORM_INVENTARISASI) || 'BELUM';
+
+  const requiredItems: Array<{ label: string; done: boolean }> = isFasum
+    ? [
+        { label: 'Berkas Fasum (Surat Keterangan)', done: berkasFasum === 'SUDAH' },
+        { label: 'Photo Inventarisasi', done: cekPhotoInventarisasi === 'SUDAH' },
+        { label: 'Form Inventarisasi', done: cekFormInventarisasi === 'SUDAH' }
+      ]
+    : [
+        { label: 'KTP', done: cekKtp === 'SUDAH' },
+        { label: 'KK', done: cekKk === 'SUDAH' },
+        { label: 'Alas Hak', done: cekAlasHak === 'SUDAH' },
+        { label: 'Dokumen Pendukung', done: cekDokumenPendukung === 'SUDAH' },
+        { label: 'Selfi', done: cekSelfi === 'SUDAH' },
+        { label: 'Photo Inventarisasi', done: cekPhotoInventarisasi === 'SUDAH' },
+        { label: 'Form Inventarisasi', done: cekFormInventarisasi === 'SUDAH' }
+      ];
+
+  const completedCount = requiredItems.filter(i => i.done).length;
+  const totalRequiredCount = requiredItems.length;
+  const missingLabels = requiredItems.filter(i => !i.done).map(i => i.label);
+
+  // Per workflow rule: once APPROVED by QC (e.g. including Konsinyasi exceptions), progress is considered 100,0% (LENGKAP)
+  const isApproved = record.QC_STATUS === 'APPROVED';
+  const percent = isApproved
+    ? 100
+    : totalRequiredCount > 0
+    ? (completedCount / totalRequiredCount) * 100
+    : 0;
+  const percentLabel = `${percent.toFixed(1).replace('.', ',')}%`;
+  const statusKelengkapan: 'LENGKAP' | 'BELUM LENGKAP' =
+    isApproved || percent >= 99.9 ? 'LENGKAP' : 'BELUM LENGKAP';
+
+  return {
+    isFasum,
+    isKonsinyasi,
+    isPeralihanSesuai,
+    isFolderingSynced,
+    cekKtp,
+    cekKk,
+    cekAlasHak,
+    cekDokumenPendukung,
+    cekSelfi,
+    cekPhotoInventarisasi,
+    cekFormInventarisasi,
+    berkasFasum,
+    completedCount: isApproved ? totalRequiredCount : completedCount,
+    totalRequiredCount,
+    percent,
+    percentLabel,
+    statusKelengkapan,
+    missingLabels: isApproved ? [] : missingLabels
+  };
+}
 
 export const isBuildingSlotOccupied = (b?: Partial<BuildingData> | null): boolean => {
   if (!b) return false;
@@ -362,6 +543,26 @@ export const recordToRow = (record: LandRecord): string[] => {
     row.push(p?.keterangan || "");
   }
 
+  // QC Awal & Submission Workflow (15 columns at indices 305..319)
+  const computedProgress = computeQcAwalProgress(record);
+  row.push(
+    record.AJUKAN_QC || "BELUM",
+    record.DIAJUKAN_OLEH || "",
+    record.TGL_AJUKAN_QC || "",
+    record.CATATAN_PENGINPUT || "",
+    record.CEK_KTP || "",
+    record.CEK_KK || "",
+    record.CEK_ALAS_HAK || "",
+    record.CEK_DOKUMEN_PENDUKUNG || "",
+    record.CEK_SELFI || "",
+    record.CEK_PHOTO_INVENTARISASI || "",
+    record.CEK_FORM_INVENTARISASI || "",
+    record.BERKAS_FASUM || "-",
+    record.STATUS_KELENGKAPAN_BERKAS || computedProgress.statusKelengkapan,
+    record.PROGRES_BERKAS_PERSEN || computedProgress.percentLabel,
+    record.KONSINYASI || ""
+  );
+
   // Sanitize cells so Google Sheets API (50,000 char per cell limit) never rejects a row
   return row.map(cell => {
     if (cell === undefined || cell === null) return "";
@@ -456,8 +657,12 @@ export const rowToRecord = (row: any[], index?: number, headers?: any[]): LandRe
   record.LINK_ALAS_HAK = getVal(adminStartIdx + 17);
   record.LINK_PERALIHAN_HAK = getVal(adminStartIdx + 18);
 
-  const qcStatusVal = getVal(adminStartIdx + 19);
-  record.QC_STATUS = (qcStatusVal === 'APPROVED' || qcStatusVal === 'REJECTED' ? qcStatusVal : 'PENDING') as any;
+  const qcStatusVal = getVal(adminStartIdx + 19).trim().toUpperCase();
+  record.QC_STATUS = (
+    qcStatusVal === 'APPROVED' || qcStatusVal === 'REJECTED' || qcStatusVal === 'REVOKED'
+      ? qcStatusVal
+      : 'PENDING'
+  ) as any;
   record.QC_NOTES = getVal(adminStartIdx + 20);
   record.QC_BY = getVal(adminStartIdx + 21);
   record.QC_DATE = getVal(adminStartIdx + 22);
@@ -527,6 +732,38 @@ export const rowToRecord = (row: any[], index?: number, headers?: any[]): LandRe
     }
   }
 
+  // QC Awal & Submission Workflow (15 columns at indices 305..319, header-aware with index fallback)
+  const findColByHeader = (names: string[], fallbackIdx: number): string => {
+    if (Array.isArray(headers) && headers.length > 0) {
+      const targetNorms = names.map(n => n.toUpperCase().replace(/[._-]+/g, ' ').replace(/\s+/g, ' ').trim());
+      const foundIdx = headers.findIndex(h => {
+        const norm = String(h || '').trim().toUpperCase().replace(/[._-]+/g, ' ').replace(/\s+/g, ' ');
+        return targetNorms.includes(norm);
+      });
+      if (foundIdx >= 225) {
+        return getVal(foundIdx);
+      }
+    }
+    return getVal(fallbackIdx);
+  };
+
+  const qcAwalStartIdx = plantKetStartIdx + 30; // default 305
+  record.AJUKAN_QC = findColByHeader(['AJUKAN_QC', 'LANJUT_QC'], qcAwalStartIdx) || 'BELUM';
+  record.DIAJUKAN_OLEH = findColByHeader(['DIAJUKAN_OLEH'], qcAwalStartIdx + 1);
+  record.TGL_AJUKAN_QC = findColByHeader(['TGL_AJUKAN_QC'], qcAwalStartIdx + 2);
+  record.CATATAN_PENGINPUT = findColByHeader(['CATATAN_PENGINPUT'], qcAwalStartIdx + 3);
+  record.CEK_KTP = findColByHeader(['CEK_KTP'], qcAwalStartIdx + 4);
+  record.CEK_KK = findColByHeader(['CEK_KK'], qcAwalStartIdx + 5);
+  record.CEK_ALAS_HAK = findColByHeader(['CEK_ALAS_HAK'], qcAwalStartIdx + 6);
+  record.CEK_DOKUMEN_PENDUKUNG = findColByHeader(['CEK_DOKUMEN_PENDUKUNG'], qcAwalStartIdx + 7);
+  record.CEK_SELFI = findColByHeader(['CEK_SELFI'], qcAwalStartIdx + 8);
+  record.CEK_PHOTO_INVENTARISASI = findColByHeader(['CEK_PHOTO_INVENTARISASI', 'CEK_P_INV'], qcAwalStartIdx + 9);
+  record.CEK_FORM_INVENTARISASI = findColByHeader(['CEK_FORM_INVENTARISASI', 'CEK_F_INV'], qcAwalStartIdx + 10);
+  record.BERKAS_FASUM = findColByHeader(['BERKAS_FASUM'], qcAwalStartIdx + 11) || '-';
+  record.STATUS_KELENGKAPAN_BERKAS = findColByHeader(['STATUS_KELENGKAPAN_BERKAS'], qcAwalStartIdx + 12);
+  record.PROGRES_BERKAS_PERSEN = findColByHeader(['PROGRES_BERKAS_PERSEN'], qcAwalStartIdx + 13);
+  record.KONSINYASI = findColByHeader(['KONSINYASI'], qcAwalStartIdx + 14);
+
   // Automatically compact (shift-left) buildings and plants so any empty slots/gaps in the spreadsheet
   // are eliminated and all occupied plants + their keterangan align from slot #1 without holes
   record.buildings = compactBuildingsArray(record.buildings);
@@ -580,7 +817,22 @@ export const createEmptyRecord = (): LandRecord => {
     TTD_TIM_2: "",
     TTD_KADES: "",
     CAP_DESA: "",
-    TTD_PEMILIK: ""
+    TTD_PEMILIK: "",
+    AJUKAN_QC: "BELUM",
+    DIAJUKAN_OLEH: "",
+    TGL_AJUKAN_QC: "",
+    CATATAN_PENGINPUT: "",
+    CEK_KTP: "",
+    CEK_KK: "",
+    CEK_ALAS_HAK: "",
+    CEK_DOKUMEN_PENDUKUNG: "",
+    CEK_SELFI: "",
+    CEK_PHOTO_INVENTARISASI: "",
+    CEK_FORM_INVENTARISASI: "",
+    BERKAS_FASUM: "-",
+    STATUS_KELENGKAPAN_BERKAS: "BELUM LENGKAP",
+    PROGRES_BERKAS_PERSEN: "0,0%",
+    KONSINYASI: ""
   };
 };
 
@@ -610,6 +862,7 @@ export interface OperatorConfig {
   name: string;
   role: 'ADMIN' | 'FIELD' | 'QC';
   projectId: string; // The specific project ID they are restricted to (or 'all')
+  assignedDesas?: string[]; // Optional list of assigned Villages (Desa); empty/undefined = all villages
   createdAt: number;
 }
 
