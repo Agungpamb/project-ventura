@@ -432,7 +432,7 @@ export async function fetchSpreadsheetRecords(
   return [];
 }
 
-const sheetHeadersVerifiedSet = new Set<string>();
+const sheetHeadersVerifiedCols = new Map<string, number>();
 
 function columnIndexToLetter(colIndex1Based: number): string {
   let n = colIndex1Based;
@@ -447,16 +447,26 @@ function columnIndexToLetter(colIndex1Based: number): string {
 
 /**
  * Ensures the active Google Sheet has enough columns (gridProperties.columnCount >= expectedHeaders.length)
- * and appends any newly introduced far-right header labels (e.g. QC Awal columns 305..319) to row 1
- * without modifying existing columns or data rows. Cached per spreadsheetId per session.
+ * and appends any newly introduced far-right header labels (e.g. QC Awal columns 305..320) to row 1
+ * without modifying existing columns or data rows.
+ * Returns the verified grid columnCount (or 0 if metadata could not be read).
  */
 export async function ensureSheetColumnsAndHeaders(
   accessToken: string,
-  spreadsheetId: string
-): Promise<void> {
-  if (!accessToken || !spreadsheetId || sheetHeadersVerifiedSet.has(spreadsheetId)) return;
+  spreadsheetId: string,
+  forceRecheck: boolean = false
+): Promise<number> {
+  if (!accessToken || !spreadsheetId) return 0;
   const expectedHeaders = getSheetHeaders();
 
+  if (!forceRecheck) {
+    const cachedCols = sheetHeadersVerifiedCols.get(spreadsheetId);
+    if (cachedCols && cachedCols >= expectedHeaders.length) {
+      return cachedCols;
+    }
+  }
+
+  let verifiedCols = 0;
   try {
     // 1. Check first sheet grid columnCount and expand if smaller than expectedHeaders.length
     const metaRes = await fetchWithTimeout(
@@ -467,9 +477,12 @@ export async function ensureSheetColumnsAndHeaders(
     if (metaRes.ok) {
       const metaData = await metaRes.json();
       const firstSheet = metaData?.sheets?.[0]?.properties;
-      const currentCols = firstSheet?.gridProperties?.columnCount || 0;
+      const currentCols = Number(firstSheet?.gridProperties?.columnCount || 0);
+      verifiedCols = currentCols;
+
       if (firstSheet && typeof firstSheet.sheetId === 'number' && currentCols < expectedHeaders.length) {
-        await fetchWithTimeout(
+        const targetCols = expectedHeaders.length + 10;
+        const expandRes = await fetchWithTimeout(
           `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
           {
             method: 'POST',
@@ -484,7 +497,7 @@ export async function ensureSheetColumnsAndHeaders(
                     properties: {
                       sheetId: firstSheet.sheetId,
                       gridProperties: {
-                        columnCount: expectedHeaders.length + 10
+                        columnCount: targetCols
                       }
                     },
                     fields: 'gridProperties.columnCount'
@@ -495,41 +508,55 @@ export async function ensureSheetColumnsAndHeaders(
           },
           12000
         );
+        if (expandRes.ok) {
+          verifiedCols = targetCols;
+        } else {
+          console.warn(`ensureSheetColumnsAndHeaders: batchUpdate gagal (${expandRes.status}), grid tetap ${currentCols} kolom.`);
+        }
       }
     }
 
     // 2. Append missing far-right header cells in row 1 (never overwriting existing column headers)
-    const row1Res = await fetchWithTimeout(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/1:1`,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-      10000
-    );
-    if (row1Res.ok) {
-      const row1Data = await row1Res.json();
-      const existingHeaders: string[] = row1Data?.values?.[0] || [];
-      if (existingHeaders.length > 0 && existingHeaders.length < expectedHeaders.length) {
-        const startIdx = existingHeaders.length;
-        const missingHeaders = expectedHeaders.slice(startIdx);
-        const startColLetter = columnIndexToLetter(startIdx + 1);
-        await fetchWithTimeout(
-          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${startColLetter}1?valueInputOption=USER_ENTERED`,
-          {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ values: [missingHeaders] })
-          },
-          12000
-        );
+    if (verifiedCols === 0 || verifiedCols >= expectedHeaders.length) {
+      const row1Res = await fetchWithTimeout(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/1:1`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        10000
+      );
+      if (row1Res.ok) {
+        const row1Data = await row1Res.json();
+        const existingHeaders: string[] = row1Data?.values?.[0] || [];
+        if (existingHeaders.length > 0 && existingHeaders.length < expectedHeaders.length) {
+          const maxWriteIdx = verifiedCols > 0 ? Math.min(expectedHeaders.length, verifiedCols) : expectedHeaders.length;
+          const startIdx = existingHeaders.length;
+          if (startIdx < maxWriteIdx) {
+            const missingHeaders = expectedHeaders.slice(startIdx, maxWriteIdx);
+            const startColLetter = columnIndexToLetter(startIdx + 1);
+            const hdrRes = await fetchWithTimeout(
+              `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${startColLetter}1?valueInputOption=USER_ENTERED`,
+              {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${accessToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ values: [missingHeaders] })
+              },
+              12000
+            );
+            if (hdrRes.ok && verifiedCols >= expectedHeaders.length) {
+              sheetHeadersVerifiedCols.set(spreadsheetId, verifiedCols);
+            }
+          }
+        } else if (verifiedCols >= expectedHeaders.length) {
+          sheetHeadersVerifiedCols.set(spreadsheetId, verifiedCols);
+        }
       }
     }
-
-    sheetHeadersVerifiedSet.add(spreadsheetId);
   } catch (err) {
     console.warn('ensureSheetColumnsAndHeaders warning (non-fatal):', err);
   }
+  return verifiedCols;
 }
 
 /**
@@ -717,17 +744,22 @@ export async function saveRecordToSpreadsheet(
       record.rowNumber = targetRowIndex;
     }
 
-    // Ensure Google Sheet grid has room for far-right QC Awal columns (indices 305..319)
-    await ensureSheetColumnsAndHeaders(accessToken, spreadsheetId);
+    // Ensure Google Sheet grid has room for far-right QC Awal + 4th photo columns (indices 305..320)
+    const verifiedGridCols = await ensureSheetColumnsAndHeaders(accessToken, spreadsheetId);
 
-    const rowValues = recordToRow(record);
+    const fullRowValues = recordToRow(record);
+    // If sheet grid couldn't be expanded by this user, trim rowValues to verifiedGridCols so core columns (A..305 incl. all Drive links!) STILL save!
+    const rowValues =
+      verifiedGridCols > 0 && verifiedGridCols < fullRowValues.length
+        ? fullRowValues.slice(0, verifiedGridCols)
+        : fullRowValues;
 
     // 5. Execute Idempotent Overwrite (PUT) if row exists, or Append (POST) if truly new
     if (targetRowIndex && targetRowIndex > 1) {
       // Overwrite/Update specific existing row in Google Sheets
       const range = `A${targetRowIndex}`;
       
-      const response = await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
+      let response = await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
         method: 'PUT',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -737,6 +769,29 @@ export async function saveRecordToSpreadsheet(
           values: [rowValues]
         })
       });
+
+      // Fallback guard: if Google Sheets still reports "exceeds grid limits", force-recheck columnCount & retry safely!
+      if (!response.ok && response.status === 400) {
+        const errBody = await response.clone().text().catch(() => '');
+        if (/exceeds grid limits/i.test(errBody)) {
+          sheetHeadersVerifiedCols.delete(spreadsheetId);
+          const recheckedCols = await ensureSheetColumnsAndHeaders(accessToken, spreadsheetId, true);
+          const safeValues =
+            recheckedCols > 0 && recheckedCols < fullRowValues.length
+              ? fullRowValues.slice(0, recheckedCols)
+              : fullRowValues;
+          response = await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              values: [safeValues]
+            })
+          });
+        }
+      }
       
       if (!response.ok) {
         await handleResponseError(response, `Gagal mengupdate baris ${targetRowIndex} spreadsheet`);

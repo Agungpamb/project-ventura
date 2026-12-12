@@ -2574,7 +2574,12 @@ export default function App() {
       ? spreadsheetId 
       : projects.find(p => p.id === activeProjectId)?.spreadsheetId;
 
-    const isOfflineOrGuest = !activeToken || activeToken === 'GUEST_BYPASS' || !targetSpreadsheetId || targetSpreadsheetId === 'guest_bypass';
+    const isOfflineOrGuest =
+      !activeToken ||
+      activeToken === 'GUEST_BYPASS' ||
+      activeToken === 'IFRAME_OPERATOR_BYPASS' ||
+      !targetSpreadsheetId ||
+      targetSpreadsheetId === 'guest_bypass';
 
     // 1. Optimistic update immediately so data ALWAYS persists ("nyantol" langsung)
     // Match strictly ONE record by unique identity (never overwrite a neighbor record via colliding rowNumber!)
@@ -2585,6 +2590,17 @@ export default function App() {
     const origDesa = (originalRecord?.DESA || '').trim().toUpperCase();
     const origSpan = (originalRecord?.SPAN || '').trim().toUpperCase();
     const origNobid = (originalRecord?.NOBID || '').trim().toUpperCase();
+
+    // Safeguard: FormInput cannot delete uploaded Drive links (only DocUpload can via handleUpdateRecord).
+    // If live record already has non-empty LINK_* / DRIVE_FOLDER_ID, never let an empty string from a stale form overwrite it!
+    const PROTECTED_LINK_KEYS: (keyof LandRecord)[] = [
+      'LINK_KTP', 'LINK_KK', 'LINK_ALAS_HAK', 'LINK_PERALIHAN_HAK',
+      'LINK_JUAL_BELI', 'LINK_KETERANGAN_WARIS', 'LINK_KUASA_WARIS', 'LINK_SURAT_KUASA',
+      'LINK_KET_BEDA_NAMA', 'LINK_WAKAF', 'LINK_KLAIM_TANAMAN', 'LINK_KLAIM_BANGUNAN',
+      'LINK_DOKUMEN_LAIN', 'LINK_DOKUMENTASI_BIDANG', 'LINK_DOKUMENTASI_BIDANG_2',
+      'LINK_DOKUMENTASI_BIDANG_3', 'LINK_DOKUMENTASI_BIDANG_4', 'LINK_WAJAH_PEMILIK',
+      'DRIVE_FOLDER_ID'
+    ];
 
     let updatedList: LandRecord[];
     if (isEdit) {
@@ -2608,6 +2624,12 @@ export default function App() {
       }
 
       if (matchIdx !== -1) {
+        const existingRec = records[matchIdx];
+        for (const k of PROTECTED_LINK_KEYS) {
+          if (!String((record as any)[k] || '').trim() && String((existingRec as any)[k] || '').trim()) {
+            (record as any)[k] = (existingRec as any)[k];
+          }
+        }
         updatedList = records.map((r, idx) => {
           if (idx !== matchIdx) return r;
           return {
@@ -2649,7 +2671,7 @@ export default function App() {
     } catch (e) {
       console.warn("Gagal menyimpan ke cache lokal:", e);
     }
-    saveRecordsToFirestoreCache(activeProjectId, sortedRecords);
+    await saveRecordsToFirestoreCache(activeProjectId, sortedRecords, isOfflineOrGuest);
 
     // 2. Synchronize to Google Spreadsheet if connected
     if (!isOfflineOrGuest && targetSpreadsheetId) {
@@ -2664,7 +2686,7 @@ export default function App() {
           try {
             localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(sortedVerified));
           } catch (e) {}
-          saveRecordsToFirestoreCache(activeProjectId, sortedVerified);
+          await saveRecordsToFirestoreCache(activeProjectId, sortedVerified, false);
         });
         setSyncFeedback({
           type: 'success',
@@ -2673,9 +2695,21 @@ export default function App() {
         });
       } catch (sheetErr: any) {
         console.warn("Sinkronisasi Google Spreadsheet tertunda:", sheetErr);
+        // CRITICAL: Flag hasPendingSheetMutation = true so next sync pushes this record TO Sheets instead of letting Sheets wipe it!
+        const flaggedRecords = sortedRecords.map(r =>
+          (r.ID_UNIK && record.ID_UNIK && r.ID_UNIK === record.ID_UNIK) ||
+          (r.CODE && record.CODE && r.CODE.toUpperCase() === record.CODE.toUpperCase())
+            ? { ...r, _needsSheetSync: true }
+            : r
+        );
+        setRecords(flaggedRecords);
+        try {
+          localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(flaggedRecords));
+        } catch (e) {}
+        await saveRecordsToFirestoreCache(activeProjectId, flaggedRecords, true);
         setSyncFeedback({
           type: 'warning',
-          message: `✅ Data (${record.CODE}) aman tersimpan di cache lokal & Cloud Firestore. Sinkronisasi ke Google Spreadsheet tertunda (${sheetErr?.message || 'Koneksi'}).`,
+          message: `⚠️ Data (${record.CODE}) tersimpan di Cloud Firestore, namun gagal menulis ke Google Sheets (${sheetErr?.message || 'Cek izin Editor Spreadsheet'}). Akan otomatis disinkronkan saat Admin/Editor menyinkronkan.`,
           timestamp: Date.now()
         });
       }
@@ -2766,7 +2800,12 @@ export default function App() {
           { name: 'Beda Nama', field: 'LINK_KET_BEDA_NAMA' },
           { name: 'Akta Jual Beli', field: 'LINK_JUAL_BELI' },
           { name: 'Wakaf', field: 'LINK_WAKAF' },
-          { name: 'Lainnya', field: 'LINK_DOKUMEN_LAIN' }
+          { name: 'Lainnya', field: 'LINK_DOKUMEN_LAIN' },
+          { name: 'Foto Bidang 1', field: 'LINK_DOKUMENTASI_BIDANG' },
+          { name: 'Foto Bidang 2', field: 'LINK_DOKUMENTASI_BIDANG_2' },
+          { name: 'Foto Bidang 3', field: 'LINK_DOKUMENTASI_BIDANG_3' },
+          { name: 'Foto Bidang 4', field: 'LINK_DOKUMENTASI_BIDANG_4' },
+          { name: 'Foto Wajah Pemilik', field: 'LINK_WAJAH_PEMILIK' }
         ] as const;
 
         const uploadedFields: string[] = [];
@@ -2832,7 +2871,12 @@ export default function App() {
       ? spreadsheetId 
       : projects.find(p => p.id === activeProjectId)?.spreadsheetId;
 
-    const isOfflineOrGuest = !activeToken || activeToken === 'GUEST_BYPASS' || !targetSpreadsheetId || targetSpreadsheetId === 'guest_bypass';
+    const isOfflineOrGuest =
+      !activeToken ||
+      activeToken === 'GUEST_BYPASS' ||
+      activeToken === 'IFRAME_OPERATOR_BYPASS' ||
+      !targetSpreadsheetId ||
+      targetSpreadsheetId === 'guest_bypass';
 
     // 1. Optimistically update local state & cache immediately
     updatedRecord.plants = compactPlantsArray(updatedRecord.plants);
@@ -2860,17 +2904,23 @@ export default function App() {
       );
     }
 
-    const updatedList = records.map((r, idx) =>
-      idx === matchIdx
-        ? { ...r, ...updatedRecord, rowNumber: r.rowNumber || updatedRecord.rowNumber, _lastModified: Date.now(), _needsSheetSync: isOfflineOrGuest }
-        : r
-    );
+    const updatedList =
+      matchIdx !== -1
+        ? records.map((r, idx) =>
+            idx === matchIdx
+              ? { ...r, ...updatedRecord, rowNumber: r.rowNumber || updatedRecord.rowNumber, _lastModified: Date.now(), _needsSheetSync: isOfflineOrGuest }
+              : r
+          )
+        : [
+            ...records,
+            { ...updatedRecord, _lastModified: Date.now(), _needsSheetSync: isOfflineOrGuest }
+          ];
     const sortedRefreshed = [...updatedList].sort(compareLandRecords);
     setRecords(sortedRefreshed);
     try {
       localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(sortedRefreshed));
     } catch (e) {}
-    saveRecordsToFirestoreCache(activeProjectId, sortedRefreshed);
+    await saveRecordsToFirestoreCache(activeProjectId, sortedRefreshed, isOfflineOrGuest);
 
     // 2. Synchronize to Google Spreadsheet if connected
     if (!isOfflineOrGuest && targetSpreadsheetId) {
@@ -2884,18 +2934,30 @@ export default function App() {
           try {
             localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(finalSorted));
           } catch (e) {}
-          saveRecordsToFirestoreCache(activeProjectId, finalSorted);
+          await saveRecordsToFirestoreCache(activeProjectId, finalSorted, false);
         });
         setSyncFeedback({
           type: 'success',
-          message: `✅ Perubahan berhasil disimpan ke spreadsheet (${updatedRecord.CODE}).`,
+          message: `✅ Perubahan & tautan berkas berhasil disimpan ke Google Spreadsheet (${updatedRecord.CODE}).`,
           timestamp: Date.now()
         });
       } catch (sheetErr: any) {
         console.warn("Sinkronisasi update spreadsheet tertunda:", sheetErr);
+        // CRITICAL: Flag hasPendingSheetMutation = true so links in Firestore are NEVER overwritten by stale Spreadsheet on next sync!
+        const flaggedRefreshed = sortedRefreshed.map(r =>
+          (origId && r.ID_UNIK === origId) ||
+          (targetCode && (r.CODE || '').trim().toUpperCase() === targetCode)
+            ? { ...r, _needsSheetSync: true }
+            : r
+        );
+        setRecords(flaggedRefreshed);
+        try {
+          localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(flaggedRefreshed));
+        } catch (e) {}
+        await saveRecordsToFirestoreCache(activeProjectId, flaggedRefreshed, true);
         setSyncFeedback({
           type: 'warning',
-          message: `✅ Perubahan (${updatedRecord.CODE}) aman tersimpan di cache lokal & Cloud Firestore. Sinkronisasi spreadsheet tertunda.`,
+          message: `⚠️ Tautan berkas (${updatedRecord.CODE}) tersimpan di Cloud Firestore, namun Google Sheets menolak pembaruan (${sheetErr?.message || 'Pastikan akun Google memiliki izin Editor pada Spreadsheet'}). Otomatis tersinkron saat Admin/Editor melakukan Sync.`,
           timestamp: Date.now()
         });
       }

@@ -298,6 +298,47 @@ export default function FormInput({
     }
   }, [selectedEditRecord, isFieldDesaRestricted, normalizedAssignedDesas, formData.DESA]);
 
+  // Sync uploaded Drive links & folder ID from parent `records` into local `formData` & `selectedEditRecord`
+  // Prevents stale `formData` from wiping out freshly uploaded photos/PDFs when user saves FormInput afterward!
+  const MEDIA_SYNC_KEYS: (keyof LandRecord)[] = [
+    'LINK_KTP', 'LINK_KK', 'LINK_ALAS_HAK', 'LINK_PERALIHAN_HAK',
+    'LINK_JUAL_BELI', 'LINK_KETERANGAN_WARIS', 'LINK_KUASA_WARIS', 'LINK_SURAT_KUASA',
+    'LINK_KET_BEDA_NAMA', 'LINK_WAKAF', 'LINK_KLAIM_TANAMAN', 'LINK_KLAIM_BANGUNAN',
+    'LINK_DOKUMEN_LAIN', 'LINK_DOKUMENTASI_BIDANG', 'LINK_DOKUMENTASI_BIDANG_2',
+    'LINK_DOKUMENTASI_BIDANG_3', 'LINK_DOKUMENTASI_BIDANG_4', 'LINK_WAJAH_PEMILIK',
+    'DRIVE_FOLDER_ID', 'TTD_PEMILIK', 'TTD_SAKSI_1', 'TTD_SAKSI_2',
+    'TTD_TIM_1', 'TTD_TIM_2', 'TTD_KADES', 'CAP_DESA'
+  ];
+
+  useEffect(() => {
+    if (!selectedEditRecord) return;
+    const latest = records.find(
+      r =>
+        (selectedEditRecord.ID_UNIK && r.ID_UNIK === selectedEditRecord.ID_UNIK) ||
+        (selectedEditRecord.CODE && r.CODE && r.CODE.toUpperCase() === selectedEditRecord.CODE.toUpperCase())
+    );
+    if (!latest) return;
+
+    const patch: Partial<LandRecord> = {};
+    let hasDiff = false;
+    for (const k of MEDIA_SYNC_KEYS) {
+      const latestVal = String((latest as any)[k] || '').trim();
+      const currVal = String((formData as any)[k] || '').trim();
+      if (latestVal && latestVal !== currVal) {
+        (patch as any)[k] = latestVal;
+        hasDiff = true;
+      }
+    }
+    if (latest.rowNumber && !formData.rowNumber) {
+      patch.rowNumber = latest.rowNumber;
+      hasDiff = true;
+    }
+    if (hasDiff) {
+      setFormData(prev => ({ ...prev, ...patch }));
+      setSelectedEditRecord(prev => (prev ? { ...prev, ...patch } : prev));
+    }
+  }, [records, selectedEditRecord?.ID_UNIK, selectedEditRecord?.CODE]);
+
   const isSubmittedPending =
     String(formData.AJUKAN_QC || '').trim().toUpperCase() === 'IYA' &&
     (!formData.QC_STATUS || formData.QC_STATUS === 'PENDING');
@@ -3380,7 +3421,23 @@ export default function FormInput({
               <DocUpload
                 records={records}
                 accessToken={accessToken}
-                onUpdateRecord={onUpdateRecord || (async () => {})}
+                onUpdateRecord={async (updatedRec) => {
+                  // Immediately sync uploaded/deleted file links into FormInput's local state so saving Tab 1-4 NEVER wipes uploaded links!
+                  const isSameRecord =
+                    (selectedEditRecord.ID_UNIK && updatedRec.ID_UNIK === selectedEditRecord.ID_UNIK) ||
+                    (selectedEditRecord.CODE && updatedRec.CODE && updatedRec.CODE.toUpperCase() === selectedEditRecord.CODE.toUpperCase());
+                  if (isSameRecord) {
+                    const mediaPatch: Partial<LandRecord> = {};
+                    for (const k of MEDIA_SYNC_KEYS) {
+                      (mediaPatch as any)[k] = (updatedRec as any)[k] || '';
+                    }
+                    setFormData(prev => ({ ...prev, ...mediaPatch }));
+                    setSelectedEditRecord(prev => (prev ? { ...prev, ...mediaPatch } : prev));
+                  }
+                  if (onUpdateRecord) {
+                    await onUpdateRecord(updatedRec);
+                  }
+                }}
                 uploadsFolderId={uploadsFolderId}
                 activeProjectId={activeProjectId}
                 activeProjectName={activeProjectName}
