@@ -7,6 +7,7 @@ import {
   isPlantSlotOccupied
 } from '../types';
 import { formatProjectedXYFormal } from './geoUtils';
+import { renderCogAerialCanvas } from './cogDriveLayer';
 
 export interface BangkinangMatchedGeoContext {
   polygonPoints: [number, number][];
@@ -38,6 +39,12 @@ export interface BangkinangRenderParams {
   };
   photoBase64s: string[];
   geoContext: BangkinangMatchedGeoContext;
+  aerialCog?: {
+    fileId: string;
+    epsgOverride?: string;
+    googleApiKey?: string;
+    accessToken?: string | null;
+  } | null;
 }
 
 const BLUE_HEADER: [number, number, number] = [180, 198, 231]; // #B4C6E7 matching owner's Word/Excel formal header
@@ -160,13 +167,14 @@ function lngLatToWorldPx(lng: number, lat: number, zoom: number): { x: number; y
 }
 
 /**
- * Renders a crisp high-resolution satellite + rotated GeoJSON parcel map on an offscreen Canvas
- * matching Page 3 of the Bangkinang-Petapahan Form Inventarisasi template.
- * Automatically falls back to a clean light-slate vector map if satellite tiles are offline/blocked.
+ * Renders the crisp "previous sketch style" (clean parcel boundaries, sky-blue highlighted active parcel,
+ * royal-blue vertex points A/B/C/D, ROW/tower markers, and rotated Compass Rose U/S/T/B)
+ * on top of the high-resolution Google Drive COG Drone Aerial Orthophoto basemap (with Esri satellite & vector fallback).
  */
-async function renderSatelliteParcelMapCanvas(
+async function renderCogSketchMapCanvas(
   record: LandRecord,
-  geoContext: BangkinangMatchedGeoContext
+  geoContext: BangkinangMatchedGeoContext,
+  aerialCog?: BangkinangRenderParams['aerialCog']
 ): Promise<string | null> {
   const { polygonPoints, geojsonData, matchedFeat, rotationDeg, customMapping, candidateGeoJSONs } = geoContext;
   if (!polygonPoints || polygonPoints.length === 0) return null;
@@ -180,7 +188,7 @@ async function renderSatelliteParcelMapCanvas(
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  // Compute parcel center & rotated bounding box in Web Mercator-like degrees
+  // Compute parcel center & rotated bounding box in ground meters
   const uniqueCount = polygonPoints.length > 1 ? polygonPoints.length - 1 : polygonPoints.length;
   let centerLng = 0;
   let centerLat = 0;
@@ -195,7 +203,6 @@ async function renderSatelliteParcelMapCanvas(
   const cosR = Math.cos(rad);
   const sinR = Math.sin(rad);
 
-  // Pick a crisp satellite zoom level based on parcel span so surrounding span context is clearly visible
   const latRad = (centerLat * Math.PI) / 180;
   const metersPerDegLat = 111320;
   const metersPerDegLng = 111320 * Math.cos(latRad);
@@ -212,26 +219,40 @@ async function renderSatelliteParcelMapCanvas(
     if (ry > maxRY) maxRY = ry;
   });
 
-  // Ensure nice surrounding neighborhood context (~120m to 220m horizontal view)
-  const parcelW = Math.max(maxRX - minRX, 28);
-  const parcelH = Math.max(maxRY - minRY, 18);
-  const desiredMetersW = Math.max(parcelW * 3.8, 130);
-  const desiredMetersH = Math.max(parcelH * 3.6, 80);
+  // Match the crisp zoom framing of the previous sketch so parcel & immediate neighbors are clear and sharp
+  const parcelW = Math.max(maxRX - minRX, 22);
+  const parcelH = Math.max(maxRY - minRY, 16);
+  const desiredMetersW = Math.max(parcelW * 2.4, 72);
+  const desiredMetersH = Math.max(parcelH * 2.4, 48);
   const metersPerPx = Math.max(desiredMetersW / width, desiredMetersH / height);
 
-  // Esri World Imagery max crisp zoom is 19 (18 is fast, sharp, reliable everywhere in Riau)
-  const exactZoom = Math.log2((156543.03392 * Math.cos(latRad)) / Math.max(metersPerPx, 0.15));
+  const exactZoom = Math.log2((156543.03392 * Math.cos(latRad)) / Math.max(metersPerPx, 0.08));
   const tileZoom = Math.max(15, Math.min(18, Math.round(exactZoom)));
-
   const centerWorld = lngLatToWorldPx(centerLng, centerLat, tileZoom);
   const tileMetersPerPx = (156543.03392 * Math.cos(latRad)) / Math.pow(2, tileZoom);
-  const zoomRatio = tileMetersPerPx / metersPerPx; // worldPx -> canvasPx multiplier
+  const zoomRatio = tileMetersPerPx / metersPerPx;
 
-  // Fill clean fallback background first
-  ctx.fillStyle = '#e2e8f0';
+  // Fill clean white base first
+  ctx.fillStyle = '#f8fafc';
   ctx.fillRect(0, 0, width, height);
 
-  // Compute required tile range covering the rotated canvas diagonal
+  // Run COG Drone Orthophoto fetch + Esri Satellite fallback tiles IN PARALLEL!
+  const cogPromise = aerialCog?.fileId
+    ? renderCogAerialCanvas({
+        fileId: aerialCog.fileId,
+        accessToken: aerialCog.accessToken,
+        googleApiKey: aerialCog.googleApiKey,
+        epsgOverride: aerialCog.epsgOverride,
+        centerLng,
+        centerLat,
+        metersPerPx,
+        rotationDeg,
+        width,
+        height,
+        timeoutMs: 18000
+      })
+    : Promise.resolve(null);
+
   const halfDiagWorldPx = (Math.hypot(width, height) / 2) / Math.max(zoomRatio, 0.01) + 256;
   const minTileX = Math.floor((centerWorld.x - halfDiagWorldPx) / 256);
   const maxTileX = Math.floor((centerWorld.x + halfDiagWorldPx) / 256);
@@ -239,35 +260,38 @@ async function renderSatelliteParcelMapCanvas(
   const maxTileY = Math.floor((centerWorld.y + halfDiagWorldPx) / 256);
 
   const tileTasks: Array<{ tx: number; ty: number; promise: Promise<HTMLImageElement | null> }> = [];
-  const maxTilesAllowed = 36;
   for (let tx = minTileX; tx <= maxTileX; tx++) {
     for (let ty = minTileY; ty <= maxTileY; ty++) {
-      if (tileTasks.length >= maxTilesAllowed) break;
+      if (tileTasks.length >= 25) break;
       const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${tileZoom}/${ty}/${tx}`;
-      tileTasks.push({ tx, ty, promise: loadTileImage(url, 3200) });
+      tileTasks.push({ tx, ty, promise: loadTileImage(url, 2800) });
     }
   }
 
-  const loadedTiles = await Promise.all(
-    tileTasks.map(async (t) => ({ tx: t.tx, ty: t.ty, img: await t.promise }))
-  );
-  const hasSatelliteBg = loadedTiles.some(t => t.img !== null);
+  const [cogCanvas, loadedTiles] = await Promise.all([
+    cogPromise,
+    Promise.all(tileTasks.map(async (t) => ({ tx: t.tx, ty: t.ty, img: await t.promise })))
+  ]);
 
-  if (hasSatelliteBg) {
+  const hasEsriBg = loadedTiles.some(t => t.img !== null);
+  const hasAerialBg = Boolean(cogCanvas) || hasEsriBg;
+
+  // Layer 1: Esri Satellite base (covers edges outside the drone COG swath seamlessly)
+  if (hasEsriBg) {
     ctx.save();
     ctx.translate(width / 2, height / 2);
     ctx.rotate(rad);
     ctx.scale(zoomRatio, zoomRatio);
     loadedTiles.forEach(({ tx, ty, img }) => {
       if (!img) return;
-      const dx = tx * 256 - centerWorld.x;
-      const dy = ty * 256 - centerWorld.y;
-      ctx.drawImage(img, dx, dy, 256.6, 256.6);
+      ctx.drawImage(img, tx * 256 - centerWorld.x, ty * 256 - centerWorld.y, 256.6, 256.6);
     });
     ctx.restore();
-  } else {
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillRect(0, 0, width, height);
+  }
+
+  // Layer 2: Razor-sharp Google Drive COG Drone Aerial Orthophoto right on top!
+  if (cogCanvas) {
+    ctx.drawImage(cogCanvas, 0, 0, width, height);
   }
 
   const projectToCanvas = (lng: number, lat: number) => {
@@ -292,7 +316,7 @@ async function renderSatelliteParcelMapCanvas(
     return { x: sx / n, y: sy / n };
   };
 
-  // 1. Draw neighboring parcels
+  // Layer 3: Previous Sketch Style — Neighboring parcels (crisp outlines & clean NOBID numbers)
   if (geojsonData && Array.isArray(geojsonData.features)) {
     geojsonData.features.forEach((feat: any) => {
       if (feat === matchedFeat || !feat?.geometry) return;
@@ -308,10 +332,10 @@ async function renderSatelliteParcelMapCanvas(
       ctx.beginPath();
       cPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
       ctx.closePath();
-      ctx.fillStyle = hasSatelliteBg ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.9)';
+      ctx.fillStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.96)';
       ctx.fill();
-      ctx.strokeStyle = hasSatelliteBg ? 'rgba(255, 255, 255, 0.85)' : '#334155';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.92)' : '#334155';
+      ctx.lineWidth = hasAerialBg ? 2.4 : 2.0;
       ctx.stroke();
 
       const props = feat.properties || {};
@@ -319,45 +343,29 @@ async function renderSatelliteParcelMapCanvas(
         (customMapping?.nobid && props[customMapping.nobid] !== undefined
           ? String(props[customMapping.nobid])
           : '') ||
-        findPropFuzzy(props, ['nobid', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']);
-      const fNama =
-        (customMapping?.nama && props[customMapping.nama] !== undefined
-          ? String(props[customMapping.nama])
-          : '') ||
-        findPropFuzzy(props, ['nama', 'pemilik', 'owner']);
+        findPropFuzzy(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']);
 
       const c = getPolyCentroid(cPts);
-      if (c.x >= 24 && c.x <= width - 24 && c.y >= 24 && c.y <= height - 24 && fNobid) {
-        ctx.font = 'bold 18px sans-serif';
+      if (c.x >= 20 && c.x <= width - 20 && c.y >= 20 && c.y <= height - 20 && fNobid) {
+        ctx.font = 'bold 20px sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        if (hasSatelliteBg) {
-          ctx.lineWidth = 4;
-          ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+        if (hasAerialBg) {
+          ctx.lineWidth = 4.5;
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
           ctx.strokeText(fNobid, c.x, c.y);
           ctx.fillStyle = '#ffffff';
         } else {
           ctx.fillStyle = '#0f172a';
         }
         ctx.fillText(fNobid, c.x, c.y);
-        if (fNama) {
-          ctx.font = 'bold 12px sans-serif';
-          const shortName = fNama.length > 16 ? fNama.slice(0, 15) + '…' : fNama;
-          if (hasSatelliteBg) {
-            ctx.lineWidth = 3;
-            ctx.strokeText(shortName, c.x, c.y + 17);
-            ctx.fillStyle = '#fef08a';
-          } else {
-            ctx.fillStyle = '#475569';
-          }
-          ctx.fillText(shortName, c.x, c.y + 17);
-        }
       }
     });
   }
 
-  // 2. Draw ROW / As Tower lines & Tower points
+  // Layer 4: ROW / As Tower orange line & Tapak Tower red cross-box (☒)
   if (candidateGeoJSONs && candidateGeoJSONs.length > 0) {
+    const hasLineTapak = candidateGeoJSONs.some(c => c.type === 'jalur' && /tower|tapak|tiang/i.test(c.name || ''));
     candidateGeoJSONs.forEach(cand => {
       if (cand.type === 'jalur' && cand.data?.features) {
         const isTapak = /tower|tapak|tiang/i.test(cand.name || '');
@@ -366,8 +374,8 @@ async function renderSatelliteParcelMapCanvas(
           if (!g?.coordinates) return;
           const lines: number[][][] =
             g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
-          ctx.strokeStyle = isTapak ? '#ef4444' : '#facc15';
-          ctx.lineWidth = isTapak ? 3 : 2.5;
+          ctx.strokeStyle = isTapak ? '#dc2626' : '#f97316';
+          ctx.lineWidth = isTapak ? 3.2 : 2.6;
           lines.forEach(line => {
             ctx.beginPath();
             line.forEach((pt, idx) => {
@@ -395,88 +403,152 @@ async function renderSatelliteParcelMapCanvas(
           }
           if (isNaN(pLng) || isNaN(pLat)) return;
           const p = projectToCanvas(pLng, pLat);
-          if (p.x < 10 || p.x > width - 10 || p.y < 10 || p.y > height - 10) return;
+          if (p.x < 12 || p.x > width - 12 || p.y < 12 || p.y > height - 12) return;
 
-          ctx.fillStyle = '#dc2626';
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 2.5;
-          ctx.fillRect(p.x - 10, p.y - 10, 20, 20);
-          ctx.strokeRect(p.x - 10, p.y - 10, 20, 20);
+          if (!hasLineTapak) {
+            ctx.fillStyle = 'rgba(254, 226, 226, 0.92)';
+            ctx.strokeStyle = '#b91c1c';
+            ctx.lineWidth = 2.6;
+            ctx.fillRect(p.x - 11, p.y - 11, 22, 22);
+            ctx.strokeRect(p.x - 11, p.y - 11, 22, 22);
+            ctx.beginPath();
+            ctx.moveTo(p.x - 11, p.y - 11);
+            ctx.lineTo(p.x + 11, p.y + 11);
+            ctx.moveTo(p.x - 11, p.y + 11);
+            ctx.lineTo(p.x + 11, p.y - 11);
+            ctx.stroke();
+          }
 
           const twName = findPropFuzzy(f.properties, ['towernumb', 'tower_numb', 'tower', 'no_tower', 'nama', 'name']);
           if (twName) {
             ctx.font = 'bold 17px sans-serif';
             ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
             ctx.lineWidth = 4;
-            ctx.strokeStyle = 'rgba(0,0,0,0.9)';
-            ctx.strokeText(twName, p.x, p.y - 18);
-            ctx.fillStyle = '#ffffff';
-            ctx.fillText(twName, p.x, p.y - 18);
+            ctx.strokeStyle = '#ffffff';
+            ctx.strokeText(twName, p.x, p.y - 14);
+            ctx.fillStyle = '#b91c1c';
+            ctx.fillText(twName, p.x, p.y - 14);
           }
         });
       }
     });
   }
 
-  // 3. Draw highlighted active parcel + corner labels A, B, C, D...
+  // Layer 5: Active matched parcel — exact previous sky-blue translucent fill + crisp royal-blue border
   const activePts = polygonPoints.map(([lng, lat]) => projectToCanvas(lng, lat));
   ctx.beginPath();
   activePts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
   ctx.closePath();
-  ctx.fillStyle = hasSatelliteBg ? 'rgba(250, 204, 21, 0.34)' : 'rgba(125, 211, 252, 0.55)';
+  ctx.fillStyle = hasAerialBg ? 'rgba(56, 189, 248, 0.30)' : 'rgba(125, 211, 252, 0.65)';
   ctx.fill();
-  ctx.strokeStyle = hasSatelliteBg ? '#facc15' : '#0284c7';
-  ctx.lineWidth = 4.5;
+  ctx.strokeStyle = '#0284c7';
+  ctx.lineWidth = 4.2;
   ctx.stroke();
 
-  const ac = getPolyCentroid(activePts);
-  const badgeText = `${record.NOBID || '-'}`;
-  ctx.font = 'bold 24px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.lineWidth = 5;
-  ctx.strokeStyle = 'rgba(15, 23, 42, 0.92)';
-  ctx.strokeText(badgeText, ac.x, ac.y - 8);
-  ctx.fillStyle = '#fef08a';
-  ctx.fillText(badgeText, ac.x, ac.y - 8);
-
-  if (record.NAMA) {
-    ctx.font = 'bold 15px sans-serif';
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = 'rgba(15, 23, 42, 0.92)';
-    const cleanName = record.NAMA.toUpperCase().slice(0, 24);
-    ctx.strokeText(cleanName, ac.x, ac.y + 16);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(cleanName, ac.x, ac.y + 16);
+  // Subtle bright inner outline for extra crispness over dense palm/forest drone imagery
+  if (hasAerialBg) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
   }
 
-  // Draw vertex letters A, B, C, D... matching Page 3 Koordinat table
+  // Center NOBID badge inside highlighted parcel
+  const ac = getPolyCentroid(activePts);
+  const nobidText = String(record.NOBID || '-');
+  ctx.font = 'bold 26px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 5.5;
+  ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.92)' : '#ffffff';
+  ctx.strokeText(nobidText, ac.x, ac.y);
+  ctx.fillStyle = hasAerialBg ? '#fef08a' : '#0f172a';
+  ctx.fillText(nobidText, ac.x, ac.y);
+
+  // Vertex points A, B, C, D... matching Page 3 Koordinat table (previous blue dot style!)
   const uniqueVerts = activePts.slice(0, Math.max(1, activePts.length - 1));
-  if (uniqueVerts.length <= 16) {
+  if (uniqueVerts.length <= 24) {
     uniqueVerts.forEach((pt, idx) => {
+      if (pt.x < 6 || pt.x > width - 6 || pt.y < 6 || pt.y > height - 6) return;
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#ef4444';
+      ctx.arc(pt.x, pt.y, 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#0284c7';
       ctx.fill();
       ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 2.2;
       ctx.stroke();
 
       const letter = vertexIndexToLetter(idx);
-      ctx.font = 'bold 14px sans-serif';
+      ctx.font = 'bold 16px sans-serif';
       ctx.textAlign = 'left';
-      ctx.lineWidth = 3.5;
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
-      ctx.strokeText(letter, pt.x + 7, pt.y - 6);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(letter, pt.x + 7, pt.y - 6);
+      ctx.textBaseline = 'bottom';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.92)' : '#ffffff';
+      ctx.strokeText(letter, pt.x + 8, pt.y - 5);
+      ctx.fillStyle = hasAerialBg ? '#ffffff' : '#0f172a';
+      ctx.fillText(letter, pt.x + 8, pt.y - 5);
     });
   }
 
+  // Layer 6: Rotated Compass Rose (U, S, T, B) in clean frosted-white badge at top-right (previous sketch style!)
+  const compX = width - 62;
+  const compY = 62;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(compX, compY, 44, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const theta = rad;
+  const rNeedle = 22;
+  const rBase = 6;
+  const perp = theta + Math.PI / 2;
+  const ux = compX + Math.sin(theta) * rNeedle;
+  const uy = compY - Math.cos(theta) * rNeedle;
+  const sx = compX - Math.sin(theta) * rNeedle;
+  const sy = compY + Math.cos(theta) * rNeedle;
+  const w1x = compX + Math.sin(perp) * rBase;
+  const w1y = compY - Math.cos(perp) * rBase;
+  const w2x = compX - Math.sin(perp) * rBase;
+  const w2y = compY + Math.cos(perp) * rBase;
+
+  // Crimson North needle
+  ctx.beginPath();
+  ctx.moveTo(w1x, w1y);
+  ctx.lineTo(w2x, w2y);
+  ctx.lineTo(ux, uy);
+  ctx.closePath();
+  ctx.fillStyle = '#b91c1c';
+  ctx.fill();
+
+  // Slate South needle
+  ctx.beginPath();
+  ctx.moveTo(w1x, w1y);
+  ctx.lineTo(w2x, w2y);
+  ctx.lineTo(sx, sy);
+  ctx.closePath();
+  ctx.fillStyle = '#64748b';
+  ctx.fill();
+
+  // U, S, T, B labels
+  ctx.font = 'bold 13px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#0f172a';
+  const lDist = 33;
+  ctx.fillText('U', compX + Math.sin(theta) * lDist, compY - Math.cos(theta) * lDist);
+  ctx.fillText('S', compX - Math.sin(theta) * lDist, compY + Math.cos(theta) * lDist);
+  ctx.fillText('T', compX + Math.sin(perp) * lDist, compY - Math.cos(perp) * lDist);
+  ctx.fillText('B', compX - Math.sin(perp) * lDist, compY + Math.cos(perp) * lDist);
+  ctx.restore();
+
   try {
-    return canvas.toDataURL('image/jpeg', 0.9);
+    return canvas.toDataURL('image/jpeg', 0.92);
   } catch (e) {
-    console.warn('Canvas toDataURL failed for satellite map:', e);
+    console.warn('Canvas toDataURL failed for COG sketch map:', e);
     return null;
   }
 }
@@ -494,7 +566,8 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
     customRightLogo,
     signatures,
     photoBase64s,
-    geoContext
+    geoContext,
+    aerialCog
   } = params;
 
   const leftMargin = 24;
@@ -1094,7 +1167,7 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   const mapW = contentWidth; // 162mm
   const mapH = 98;
 
-  const mapDataUrl = await renderSatelliteParcelMapCanvas(record, geoContext);
+  const mapDataUrl = await renderCogSketchMapCanvas(record, geoContext, aerialCog);
   doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.3);
   doc.setFillColor(248, 250, 252);

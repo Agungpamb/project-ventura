@@ -46,6 +46,7 @@ import {
 import { saveActivityLog, saveIntegrityLog } from './lib/activityStorage';
 import CacheDiffModal from './components/CacheDiffModal';
 import ProjectPdfConfigModal from './components/ProjectPdfConfigModal';
+import BackgroundPdfToast from './components/BackgroundPdfToast';
 import { getCoordinateProjectionOption } from './lib/geoUtils';
 import ModuleLoadingFallback from './components/ModuleLoadingFallback';
 import { TutorialGuideModal } from './components/TutorialGuideModal';
@@ -9826,6 +9827,9 @@ export default function App() {
         onClose={() => setEditingPdfConfigProjectId(null)}
         onSave={handleSaveProjectPdfConfig}
       />
+
+      {/* Non-blocking Background PDF Queue Toast (for heavy COG + 4-photo PDFs on Bangkinang-Petapahan) */}
+      <BackgroundPdfToast />
     </div>
   );
 }

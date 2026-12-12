@@ -10,8 +10,9 @@ import {
   FileText,
   Lock
 } from 'lucide-react';
-import { type LandRecord, type InventoryFormPdfConfig } from '../types';
+import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryTemplateStyle } from '../types';
 import { generateInventoryPDF, getVendorPresetDefaults } from '../lib/pdfGenerator';
+import { enqueueBackgroundPdfJob } from '../lib/backgroundPdfQueue';
 import { getCoordinateProjectionOption } from '../lib/geoUtils';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
 import {
@@ -72,6 +73,8 @@ export default function InventoryFormExportModal({
   if (!record) return null;
 
   const isBusy = busyAction !== 'idle';
+  const useBackgroundQueue =
+    resolveInventoryTemplateStyle(inventoryPdfConfig, activeProjectName) === 'BANGKINANG_PETAPAHAN';
   const pdfFileName = buildSanitizedFileName('FORM_INVENT', record, 'pdf');
   const kopName =
     inventoryPdfConfig?.headerCompanyName ||
@@ -87,6 +90,24 @@ export default function InventoryFormExportModal({
 
   const handleDownloadDirect = async () => {
     if (processingLockRef.current || isBusy) return;
+
+    // For Bangkinang-Petapahan (high-res COG drone basemap + 4 photos), process in background so user isn't blocked!
+    if (useBackgroundQueue) {
+      enqueueBackgroundPdfJob({
+        mode: 'download',
+        record,
+        activeProjectId,
+        activeProjectName,
+        inventoryPdfConfig,
+        loadedGeoJSONs,
+        uploadsFolderId,
+        accessToken,
+        onUpdateRecord
+      });
+      onClose();
+      return;
+    }
+
     processingLockRef.current = true;
     setBusyAction('download');
     setFeedback(null);
@@ -146,6 +167,26 @@ export default function InventoryFormExportModal({
         throw new Error(
           'Koneksi Google Drive belum aktif. Silakan hubungkan akun Google terlebih dahulu untuk mengunggah PDF ke Drive.'
         );
+      }
+
+      // For Bangkinang-Petapahan (high-res COG drone basemap + 4 photos), hand off to background queue!
+      if (useBackgroundQueue) {
+        enqueueBackgroundPdfJob({
+          mode: 'drive',
+          record,
+          activeProjectId,
+          activeProjectName,
+          inventoryPdfConfig,
+          loadedGeoJSONs,
+          uploadsFolderId: uploadsFolderId && uploadsFolderId !== 'guest_bypass' ? uploadsFolderId : undefined,
+          accessToken: validToken,
+          onUpdateRecord
+        });
+        processingLockRef.current = false;
+        setBusyAction('idle');
+        setStepLabel('');
+        onClose();
+        return;
       }
 
       // 2. Generate PDF blob

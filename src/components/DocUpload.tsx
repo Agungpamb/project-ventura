@@ -5,7 +5,8 @@ import {
   FileDown, Cloud, PenTool, Trash2, Layers, FolderCheck, Image as ImageIcon,
   X, Archive, Zap, RefreshCw, Images
 } from 'lucide-react';
-import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryPhotoLayout } from '../types';
+import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryPhotoLayout, resolveInventoryTemplateStyle } from '../types';
+import { enqueueBackgroundPdfJob } from '../lib/backgroundPdfQueue';
 import { 
   findOrCreateFolder, 
   uploadFileToDrive, 
@@ -701,6 +702,24 @@ export default function DocUpload({
 
   const handleDownloadPDFDirectly = async () => {
     if (!selectedRecord) return;
+    if (resolveInventoryTemplateStyle(inventoryPdfConfig, activeProjectName) === 'BANGKINANG_PETAPAHAN') {
+      enqueueBackgroundPdfJob({
+        mode: 'download',
+        record: selectedRecord,
+        activeProjectId,
+        activeProjectName,
+        inventoryPdfConfig,
+        loadedGeoJSONs,
+        uploadsFolderId,
+        accessToken,
+        onUpdateRecord
+      });
+      setStatusMessage({
+        type: 'success',
+        text: `⏳ Form Inventarisasi (${selectedRecord.CODE}) dengan Citra COG sedang diproses di latar belakang (lihat pojok kanan bawah). Anda tetap bebas melanjutkan pekerjaan!`
+      });
+      return;
+    }
     setIsDownloadingPDF(true);
     setStatusMessage(null);
     try {
@@ -733,6 +752,24 @@ export default function DocUpload({
 
   const handleSavePDFToDrive = async () => {
     if (!selectedRecord) return;
+    if (resolveInventoryTemplateStyle(inventoryPdfConfig, activeProjectName) === 'BANGKINANG_PETAPAHAN') {
+      enqueueBackgroundPdfJob({
+        mode: 'drive',
+        record: selectedRecord,
+        activeProjectId,
+        activeProjectName,
+        inventoryPdfConfig,
+        loadedGeoJSONs,
+        uploadsFolderId,
+        accessToken,
+        onUpdateRecord
+      });
+      setStatusMessage({
+        type: 'success',
+        text: `⏳ Penyimpanan Form Inventarisasi (${selectedRecord.CODE}) dengan Citra COG ke Google Drive sedang diproses di latar belakang (lihat pojok kanan bawah). Anda tetap bisa pindah bidang atau lanjut input!`
+      });
+      return;
+    }
     setIsSavingPDFToDrive(true);
     setStatusMessage(null);
     try {

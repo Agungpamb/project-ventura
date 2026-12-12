@@ -10,6 +10,11 @@ import {
   renderBangkinangPetapahanPDF,
   type BangkinangMatchedGeoContext
 } from './bangkinangPdfRenderer';
+import {
+  getLocalAerialCogConfig,
+  loadAerialCogConfigFromCloud,
+  getLocalCustomDriveApiKey
+} from './aerialCogStorage';
 import { db } from './firebase';
 import { collection, getDocs } from 'firebase/firestore';
 import { loadGeoJSONLayersFromSnapshotDocs } from './geojsonStorage';
@@ -865,9 +870,25 @@ export async function generateInventoryPDF(
       record.LINK_DOKUMENTASI_BIDANG_3 || '',
       record.LINK_DOKUMENTASI_BIDANG_4 || ''
     ];
-    const [geoContext, bpPhotoBase64s] = await Promise.all([
+
+    // Resolve per-project Google Drive COG Drone Orthophoto config automatically (local cache -> Firestore cloud)
+    const resolveProjectCog = async () => {
+      if (!activeProjectId) return null;
+      const localCfg = getLocalAerialCogConfig(activeProjectId);
+      const cfg = localCfg?.fileId ? localCfg : await loadAerialCogConfigFromCloud(activeProjectId);
+      if (!cfg || !cfg.fileId || cfg.enabled === false) return null;
+      return {
+        fileId: cfg.fileId,
+        epsgOverride: cfg.epsgOverride || undefined,
+        googleApiKey: getLocalCustomDriveApiKey() || undefined,
+        accessToken: pdfAccessToken
+      };
+    };
+
+    const [geoContext, bpPhotoBase64s, aerialCog] = await Promise.all([
       resolveMatchedGeoForPdf(record, projectName, effectiveProjectGeoJSONs, activeProjectId),
-      Promise.all(bpPhotoUrls.map(url => (url ? loadImageAsBase64(url, 950, false) : Promise.resolve(''))))
+      Promise.all(bpPhotoUrls.map(url => (url ? loadImageAsBase64(url, 950, false) : Promise.resolve('')))),
+      resolveProjectCog()
     ]);
 
     return await renderBangkinangPetapahanPDF({
@@ -890,7 +911,8 @@ export async function generateInventoryPDF(
         capDesa
       },
       photoBase64s: bpPhotoBase64s,
-      geoContext
+      geoContext,
+      aerialCog
     });
   }
 

@@ -1024,3 +1024,381 @@ export class CogDriveGridLayer extends L.GridLayer {
     ctx2d.putImageData(imgData, 0, 0);
   }
 }
+
+// ============================================================================
+// STANDALONE CACHED COG REGION RENDERER (For PDF Form Inventarisasi Page 3)
+// Streams ONLY the small overview window covering the parcel via HTTP Range!
+// ============================================================================
+const standaloneCogContextCache = new Map<string, Promise<ParsedCogContext>>();
+
+async function getStandaloneCogContext(params: {
+  fileId: string;
+  accessToken?: string;
+  googleApiKey?: string;
+  epsgOverride?: string;
+}): Promise<ParsedCogContext> {
+  const cacheKey = `${params.fileId}|${(params.epsgOverride || '').trim().toUpperCase()}`;
+  const existing = standaloneCogContextCache.get(cacheKey);
+  if (existing) return existing;
+
+  const loaderPromise = (async (): Promise<ParsedCogContext> => {
+    const client = new GoogleDriveRangeClient(
+      params.fileId,
+      params.accessToken,
+      params.googleApiKey,
+      false
+    );
+
+    const [tiff, driveMeta] = await Promise.all([
+      fromCustomClient(client, {
+        allowFullFile: false,
+        maxRanges: 0,
+        blockSize: 262144,
+        cacheSize: 160
+      } as any),
+      fetchDriveFileMeta(params.fileId, params.accessToken, params.googleApiKey, false)
+    ]);
+
+    const mainImage = await tiff.getImage(0);
+    const width = mainImage.getWidth();
+    const height = mainImage.getHeight();
+    const rawBbox = mainImage.getBoundingBox();
+    const cogBbox: [number, number, number, number] = [
+      Math.min(rawBbox[0], rawBbox[2]),
+      Math.min(rawBbox[1], rawBbox[3]),
+      Math.max(rawBbox[0], rawBbox[2]),
+      Math.max(rawBbox[1], rawBbox[3])
+    ];
+
+    const cogEpsg = detectEpsgFromImage(mainImage, params.epsgOverride);
+    const cogToWgs84 = proj4(cogEpsg, 'EPSG:4326');
+    const mercatorToCog = proj4('EPSG:3857', cogEpsg);
+
+    const sampleCoords: Array<[number, number]> = [
+      [cogBbox[0], cogBbox[1]],
+      [cogBbox[2], cogBbox[1]],
+      [cogBbox[2], cogBbox[3]],
+      [cogBbox[0], cogBbox[3]]
+    ];
+    let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+    for (const [cx, cy] of sampleCoords) {
+      const [lng, lat] = cogToWgs84.forward([cx, cy]);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lng < minLng) minLng = lng;
+        if (lng > maxLng) maxLng = lng;
+      }
+    }
+    const boundsLatLng = L.latLngBounds(L.latLng(minLat, minLng), L.latLng(maxLat, maxLng));
+
+    const imageCount = await tiff.getImageCount();
+    const overviews: OverviewEntry[] = [];
+    const mainSpanX = cogBbox[2] - cogBbox[0];
+    const mainSpanY = cogBbox[3] - cogBbox[1];
+
+    for (let idx = 0; idx < imageCount; idx++) {
+      try {
+        const img = idx === 0 ? mainImage : await tiff.getImage(idx);
+        const fd: any = img.fileDirectory || {};
+        const subfileType = Number(fd.NewSubfileType || 0);
+        const photometric = Number(fd.PhotometricInterpretation ?? -1);
+        if (idx > 0 && ((subfileType & 4) !== 0 || photometric === 4)) continue;
+        const w = img.getWidth();
+        const h = img.getHeight();
+        if (w <= 0 || h <= 0) continue;
+        overviews.push({
+          index: idx,
+          image: img,
+          width: w,
+          height: h,
+          resX: mainSpanX / w,
+          resY: mainSpanY / h
+        });
+      } catch {
+        // skip corrupted/mask overview
+      }
+    }
+    overviews.sort((a, b) => a.resX - b.resX);
+
+    const fdMain: any = mainImage.fileDirectory || {};
+    const metadata: CogLayerMetadata = {
+      fileId: params.fileId,
+      fileName: driveMeta.name,
+      fileSizeBytes: driveMeta.size,
+      width,
+      height,
+      epsgCode: cogEpsg,
+      crsLabel: formatCrsLabel(cogEpsg),
+      overviewCount: Math.max(0, overviews.length - 1),
+      compressionName: getCompressionLabel(Number(fdMain.Compression)),
+      samplesPerPixel: mainImage.getSamplesPerPixel(),
+      boundsLatLng,
+      authMode: client.activeAuthMode
+    };
+
+    return {
+      tiff,
+      mainImage,
+      overviews,
+      cogEpsg,
+      cogBbox,
+      noDataValue: mainImage.getGDALNoData(),
+      samplesPerPixel: mainImage.getSamplesPerPixel(),
+      metadata,
+      mercatorToCog
+    };
+  })().catch((err) => {
+    standaloneCogContextCache.delete(cacheKey);
+    throw err;
+  });
+
+  standaloneCogContextCache.set(cacheKey, loaderPromise);
+  return loaderPromise;
+}
+
+/**
+ * Renders a rotated high-resolution crop of a Google Drive COG aerial image onto an offscreen Canvas
+ * matching the exact geographic viewport of the parcel sketch in Form Inventarisasi PDF.
+ */
+export async function renderCogAerialCanvas(params: {
+  fileId: string;
+  accessToken?: string | null;
+  googleApiKey?: string;
+  epsgOverride?: string | null;
+  centerLng: number;
+  centerLat: number;
+  metersPerPx: number; // ground meters per canvas pixel at centerLat
+  rotationDeg: number; // clockwise screen rotation (degrees)
+  width: number;
+  height: number;
+  timeoutMs?: number;
+}): Promise<HTMLCanvasElement | null> {
+  if (!params.fileId || typeof document === 'undefined') return null;
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), params.timeoutMs ?? 15000);
+
+  try {
+    const ctx = await getStandaloneCogContext({
+      fileId: params.fileId,
+      accessToken: params.accessToken || undefined,
+      googleApiKey: params.googleApiKey,
+      epsgOverride: params.epsgOverride || undefined
+    });
+    if (controller.signal.aborted) return null;
+
+    const { width, height, centerLng, centerLat, metersPerPx, rotationDeg } = params;
+    const [cogMinX, cogMinY, cogMaxX, cogMaxY] = ctx.cogBbox;
+
+    // Convert parcel center to Web Mercator (EPSG:3857)
+    const wgs84ToMercator = proj4('EPSG:4326', 'EPSG:3857');
+    const [centerMx, centerMy] = wgs84ToMercator.forward([centerLng, centerLat]);
+
+    // Web Mercator scale correction at latitude: 1 ground meter = 1 / cos(lat) mercator meters
+    const cosLat = Math.max(0.1, Math.cos((centerLat * Math.PI) / 180));
+    const mercMetersPerPx = metersPerPx / cosLat;
+
+    // Inverse rotation (canvas pixel -> unrotated Web Mercator offset)
+    const rad = (rotationDeg * Math.PI) / 180;
+    const cosR = Math.cos(rad);
+    const sinR = Math.sin(rad);
+
+    // Build 12x12 control grid mapping canvas pixels -> COG CRS coordinates
+    const GRID_X = 12;
+    const GRID_Y = 8;
+    const gxCount = GRID_X + 1;
+    const gyCount = GRID_Y + 1;
+    const gridCogX = new Float64Array(gxCount * gyCount);
+    const gridCogY = new Float64Array(gxCount * gyCount);
+
+    let reqMinX = Infinity, reqMaxX = -Infinity, reqMinY = Infinity, reqMaxY = -Infinity;
+
+    for (let gy = 0; gy <= GRID_Y; gy++) {
+      const cyPx = (gy / GRID_Y) * height;
+      const ry = cyPx - height / 2;
+      for (let gx = 0; gx <= GRID_X; gx++) {
+        const cxPx = (gx / GRID_X) * width;
+        const rx = cxPx - width / 2;
+        // Inverse of (rx = ux*cos - uy*sin, ry = ux*sin + uy*cos)
+        const ux = rx * cosR + ry * sinR;
+        const uy = -rx * sinR + ry * cosR;
+        const mx = centerMx + ux * mercMetersPerPx;
+        const my = centerMy - uy * mercMetersPerPx;
+
+        const [cx, cy] = ctx.mercatorToCog.forward([mx, my]);
+        const idx = gy * gxCount + gx;
+        gridCogX[idx] = cx;
+        gridCogY[idx] = cy;
+        if (cx < reqMinX) reqMinX = cx;
+        if (cx > reqMaxX) reqMaxX = cx;
+        if (cy < reqMinY) reqMinY = cy;
+        if (cy > reqMaxY) reqMaxY = cy;
+      }
+    }
+
+    const interMinX = Math.max(reqMinX, cogMinX);
+    const interMaxX = Math.min(reqMaxX, cogMaxX);
+    const interMinY = Math.max(reqMinY, cogMinY);
+    const interMaxY = Math.min(reqMaxY, cogMaxY);
+    if (interMinX >= interMaxX || interMinY >= interMaxY) {
+      return null;
+    }
+
+    // Pick sharpest appropriate overview level matching ground resolution
+    const desiredRes = Math.max(0.02, metersPerPx * 0.9);
+    let chosen = ctx.overviews[0];
+    for (let i = 0; i < ctx.overviews.length; i++) {
+      const ov = ctx.overviews[i];
+      if (ov.resX <= desiredRes * 1.2) {
+        chosen = ov;
+      } else {
+        break;
+      }
+    }
+    if (desiredRes > ctx.overviews[ctx.overviews.length - 1].resX) {
+      chosen = ctx.overviews[ctx.overviews.length - 1];
+    }
+
+    const cogSpanX = cogMaxX - cogMinX;
+    const cogSpanY = cogMaxY - cogMinY;
+
+    const rawWinX0 = Math.floor(((interMinX - cogMinX) / cogSpanX) * chosen.width) - 2;
+    const rawWinX1 = Math.ceil(((interMaxX - cogMinX) / cogSpanX) * chosen.width) + 2;
+    const rawWinY0 = Math.floor(((cogMaxY - interMaxY) / cogSpanY) * chosen.height) - 2;
+    const rawWinY1 = Math.ceil(((cogMaxY - interMinY) / cogSpanY) * chosen.height) + 2;
+
+    const winX0 = Math.max(0, Math.min(chosen.width - 1, rawWinX0));
+    const winX1 = Math.max(winX0 + 1, Math.min(chosen.width, rawWinX1));
+    const winY0 = Math.max(0, Math.min(chosen.height - 1, rawWinY0));
+    const winY1 = Math.max(winY0 + 1, Math.min(chosen.height, rawWinY1));
+
+    const srcWinW = winX1 - winX0;
+    const srcWinH = winY1 - winY0;
+    if (srcWinW <= 0 || srcWinH <= 0) return null;
+
+    // Cap decoded raster window to 1024px max side for fast, sharp PDF rendering
+    const maxReadDim = 1024;
+    const scaleDown = Math.min(1, maxReadDim / Math.max(srcWinW, srcWinH));
+    const outW = Math.max(1, Math.round(srcWinW * scaleDown));
+    const outH = Math.max(1, Math.round(srcWinH * scaleDown));
+
+    const raster: any = await chosen.image.readRasters({
+      window: [winX0, winY0, winX1, winY1],
+      width: outW,
+      height: outH,
+      interleave: true,
+      resampleMethod: 'bilinear',
+      signal: controller.signal
+    });
+    if (controller.signal.aborted || !raster) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx2d = canvas.getContext('2d');
+    if (!ctx2d) return null;
+
+    const imgData = ctx2d.createImageData(width, height);
+    const dst = imgData.data;
+    const spp = chosen.image.getSamplesPerPixel();
+    const noData = ctx.noDataValue;
+
+    const invSpanX = chosen.width / cogSpanX;
+    const invSpanY = chosen.height / cogSpanY;
+    const bufScaleX = outW / srcWinW;
+    const bufScaleY = outH / srcWinH;
+    const cellW = width / GRID_X;
+    const cellH = height / GRID_Y;
+
+    let paintedPixels = 0;
+
+    for (let gy = 0; gy < GRID_Y; gy++) {
+      const pyStart = Math.round(gy * cellH);
+      const pyEnd = Math.round((gy + 1) * cellH);
+      const row0 = gy * gxCount;
+      const row1 = (gy + 1) * gxCount;
+
+      for (let gx = 0; gx < GRID_X; gx++) {
+        const pxStart = Math.round(gx * cellW);
+        const pxEnd = Math.round((gx + 1) * cellW);
+
+        const c00x = gridCogX[row0 + gx];
+        const c10x = gridCogX[row0 + gx + 1];
+        const c01x = gridCogX[row1 + gx];
+        const c11x = gridCogX[row1 + gx + 1];
+
+        const c00y = gridCogY[row0 + gx];
+        const c10y = gridCogY[row0 + gx + 1];
+        const c01y = gridCogY[row1 + gx];
+        const c11y = gridCogY[row1 + gx + 1];
+
+        const spanPy = Math.max(1, pyEnd - pyStart);
+        const spanPx = Math.max(1, pxEnd - pxStart);
+
+        for (let py = pyStart; py < pyEnd; py++) {
+          const v = (py - pyStart + 0.5) / spanPy;
+          const oneMinusV = 1 - v;
+          const leftX = c00x * oneMinusV + c01x * v;
+          const rightX = c10x * oneMinusV + c11x * v;
+          const leftY = c00y * oneMinusV + c01y * v;
+          const rightY = c10y * oneMinusV + c11y * v;
+
+          let dstIdx = (py * width + pxStart) * 4;
+
+          for (let px = pxStart; px < pxEnd; px++, dstIdx += 4) {
+            const u = (px - pxStart + 0.5) / spanPx;
+            const cx = leftX + (rightX - leftX) * u;
+            const cy = leftY + (rightY - leftY) * u;
+
+            if (cx < cogMinX || cx > cogMaxX || cy < cogMinY || cy > cogMaxY) continue;
+
+            const ovPx = (cx - cogMinX) * invSpanX - winX0;
+            const ovPy = (cogMaxY - cy) * invSpanY - winY0;
+            const sx = Math.floor(ovPx * bufScaleX);
+            const sy = Math.floor(ovPy * bufScaleY);
+            if (sx < 0 || sx >= outW || sy < 0 || sy >= outH) continue;
+
+            const srcIdx = (sy * outW + sx) * spp;
+            if (spp >= 4) {
+              const a = raster[srcIdx + 3];
+              if (a === 0) continue;
+              dst[dstIdx] = raster[srcIdx];
+              dst[dstIdx + 1] = raster[srcIdx + 1];
+              dst[dstIdx + 2] = raster[srcIdx + 2];
+              dst[dstIdx + 3] = a;
+              paintedPixels++;
+            } else if (spp === 3) {
+              const r = raster[srcIdx];
+              const g = raster[srcIdx + 1];
+              const b = raster[srcIdx + 2];
+              if (noData !== null && r === noData && g === noData && b === noData) continue;
+              dst[dstIdx] = r;
+              dst[dstIdx + 1] = g;
+              dst[dstIdx + 2] = b;
+              dst[dstIdx + 3] = 255;
+              paintedPixels++;
+            } else {
+              const val = raster[srcIdx];
+              if (noData !== null && val === noData) continue;
+              dst[dstIdx] = val;
+              dst[dstIdx + 1] = val;
+              dst[dstIdx + 2] = val;
+              dst[dstIdx + 3] = 255;
+              paintedPixels++;
+            }
+          }
+        }
+      }
+    }
+
+    if (paintedPixels === 0) return null;
+    ctx2d.putImageData(imgData, 0, 0);
+    return canvas;
+  } catch (err) {
+    console.warn('[CogDriveLayer] renderCogAerialCanvas gagal (fallback ke Esri/vektor):', err);
+    return null;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
