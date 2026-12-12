@@ -1,0 +1,1274 @@
+import { jsPDF } from 'jspdf';
+import {
+  type LandRecord,
+  type InventoryFormPdfConfig,
+  type CoordinateProjectionId,
+  isBuildingSlotOccupied,
+  isPlantSlotOccupied
+} from '../types';
+import { formatProjectedXYFormal } from './geoUtils';
+
+export interface BangkinangMatchedGeoContext {
+  polygonPoints: [number, number][];
+  geojsonData: any;
+  matchedFeat: any;
+  rotationDeg: number;
+  customMapping: any;
+  candidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }[];
+}
+
+export interface BangkinangRenderParams {
+  doc: jsPDF;
+  record: LandRecord;
+  effectiveProjectTitle: string;
+  pdfCfg: InventoryFormPdfConfig;
+  projectionId: CoordinateProjectionId;
+  logos: { danantara?: string; idsurvey?: string; surveyor?: string };
+  customLeftLogo: { dataUrl: string; ratio: number } | null;
+  customCenterLogo: { dataUrl: string; ratio: number } | null;
+  customRightLogo: { dataUrl: string; ratio: number } | null;
+  signatures: {
+    tim1: string;
+    tim2: string;
+    pemilik: string;
+    saksi1: string;
+    saksi2: string;
+    kades: string;
+    capDesa: string;
+  };
+  photoBase64s: string[];
+  geoContext: BangkinangMatchedGeoContext;
+}
+
+const BLUE_HEADER: [number, number, number] = [180, 198, 231]; // #B4C6E7 matching owner's Word/Excel formal header
+const BLACK: [number, number, number] = [0, 0, 0];
+
+function toTitleCase(input?: string | null): string {
+  const clean = String(input || '').trim();
+  if (!clean) return '';
+  return clean
+    .toLowerCase()
+    .split(/\s+/)
+    .map(w => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+}
+
+function formatIndonesianDate(rawDate?: string | null): string {
+  const fallback = new Date().toLocaleDateString('id-ID', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric'
+  });
+  const s = String(rawDate || '').trim();
+  if (!s) return fallback;
+
+  // Handle ISO YYYY-MM-DD
+  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    const dt = new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
+    if (!isNaN(dt.getTime())) {
+      return dt.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+    }
+  }
+  // Handle DD/MM/YYYY or DD-MM-YYYY
+  const dmyMatch = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+  if (dmyMatch) {
+    const dt = new Date(Number(dmyMatch[3]), Number(dmyMatch[2]) - 1, Number(dmyMatch[1]));
+    if (!isNaN(dt.getTime())) {
+      return dt.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+    }
+  }
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+  }
+  return s;
+}
+
+function formatLuasValue(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const num = parseFloat(s.replace(',', '.'));
+  if (isNaN(num)) return s;
+  // Format with up to 2 decimal digits if fractional, e.g. 889.93 or 354
+  return Number.isInteger(num) ? String(num) : num.toFixed(2);
+}
+
+function vertexIndexToLetter(index: number): string {
+  let n = index;
+  let label = '';
+  do {
+    label = String.fromCharCode(65 + (n % 26)) + label;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return label;
+}
+
+function findPropFuzzy(props: Record<string, any> | undefined, candidates: string[]): string {
+  if (!props) return '';
+  const keys = Object.keys(props);
+  for (const cand of candidates) {
+    const hit = keys.find(k => k.toLowerCase() === cand.toLowerCase());
+    if (hit && props[hit] !== undefined && props[hit] !== null && String(props[hit]).trim() !== '') {
+      return String(props[hit]).trim();
+    }
+  }
+  for (const cand of candidates) {
+    const hit = keys.find(k => k.toLowerCase().includes(cand.toLowerCase()));
+    if (hit && props[hit] !== undefined && props[hit] !== null && String(props[hit]).trim() !== '') {
+      return String(props[hit]).trim();
+    }
+  }
+  return '';
+}
+
+function loadTileImage(url: string, timeoutMs = 3500): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, timeoutMs);
+    img.onload = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(img);
+      }
+    };
+    img.onerror = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(null);
+      }
+    };
+    img.src = url;
+  });
+}
+
+function lngLatToWorldPx(lng: number, lat: number, zoom: number): { x: number; y: number } {
+  const scale = 256 * Math.pow(2, zoom);
+  const x = ((lng + 180) / 360) * scale;
+  const sinLat = Math.sin((lat * Math.PI) / 180);
+  const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+  return { x, y };
+}
+
+/**
+ * Renders a crisp high-resolution satellite + rotated GeoJSON parcel map on an offscreen Canvas
+ * matching Page 3 of the Bangkinang-Petapahan Form Inventarisasi template.
+ * Automatically falls back to a clean light-slate vector map if satellite tiles are offline/blocked.
+ */
+async function renderSatelliteParcelMapCanvas(
+  record: LandRecord,
+  geoContext: BangkinangMatchedGeoContext
+): Promise<string | null> {
+  const { polygonPoints, geojsonData, matchedFeat, rotationDeg, customMapping, candidateGeoJSONs } = geoContext;
+  if (!polygonPoints || polygonPoints.length === 0) return null;
+  if (typeof document === 'undefined') return null;
+
+  const width = 1245;
+  const height = 735;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  // Compute parcel center & rotated bounding box in Web Mercator-like degrees
+  const uniqueCount = polygonPoints.length > 1 ? polygonPoints.length - 1 : polygonPoints.length;
+  let centerLng = 0;
+  let centerLat = 0;
+  for (let i = 0; i < uniqueCount; i++) {
+    centerLng += polygonPoints[i][0];
+    centerLat += polygonPoints[i][1];
+  }
+  centerLng /= Math.max(1, uniqueCount);
+  centerLat /= Math.max(1, uniqueCount);
+
+  const rad = (rotationDeg * Math.PI) / 180;
+  const cosR = Math.cos(rad);
+  const sinR = Math.sin(rad);
+
+  // Pick a crisp satellite zoom level based on parcel span so surrounding span context is clearly visible
+  const latRad = (centerLat * Math.PI) / 180;
+  const metersPerDegLat = 111320;
+  const metersPerDegLng = 111320 * Math.cos(latRad);
+
+  let minRX = Infinity, maxRX = -Infinity, minRY = Infinity, maxRY = -Infinity;
+  polygonPoints.forEach(([lng, lat]) => {
+    const mx = (lng - centerLng) * metersPerDegLng;
+    const my = -(lat - centerLat) * metersPerDegLat;
+    const rx = mx * cosR - my * sinR;
+    const ry = mx * sinR + my * cosR;
+    if (rx < minRX) minRX = rx;
+    if (rx > maxRX) maxRX = rx;
+    if (ry < minRY) minRY = ry;
+    if (ry > maxRY) maxRY = ry;
+  });
+
+  // Ensure nice surrounding neighborhood context (~120m to 220m horizontal view)
+  const parcelW = Math.max(maxRX - minRX, 28);
+  const parcelH = Math.max(maxRY - minRY, 18);
+  const desiredMetersW = Math.max(parcelW * 3.8, 130);
+  const desiredMetersH = Math.max(parcelH * 3.6, 80);
+  const metersPerPx = Math.max(desiredMetersW / width, desiredMetersH / height);
+
+  // Esri World Imagery max crisp zoom is 19 (18 is fast, sharp, reliable everywhere in Riau)
+  const exactZoom = Math.log2((156543.03392 * Math.cos(latRad)) / Math.max(metersPerPx, 0.15));
+  const tileZoom = Math.max(15, Math.min(18, Math.round(exactZoom)));
+
+  const centerWorld = lngLatToWorldPx(centerLng, centerLat, tileZoom);
+  const tileMetersPerPx = (156543.03392 * Math.cos(latRad)) / Math.pow(2, tileZoom);
+  const zoomRatio = tileMetersPerPx / metersPerPx; // worldPx -> canvasPx multiplier
+
+  // Fill clean fallback background first
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillRect(0, 0, width, height);
+
+  // Compute required tile range covering the rotated canvas diagonal
+  const halfDiagWorldPx = (Math.hypot(width, height) / 2) / Math.max(zoomRatio, 0.01) + 256;
+  const minTileX = Math.floor((centerWorld.x - halfDiagWorldPx) / 256);
+  const maxTileX = Math.floor((centerWorld.x + halfDiagWorldPx) / 256);
+  const minTileY = Math.floor((centerWorld.y - halfDiagWorldPx) / 256);
+  const maxTileY = Math.floor((centerWorld.y + halfDiagWorldPx) / 256);
+
+  const tileTasks: Array<{ tx: number; ty: number; promise: Promise<HTMLImageElement | null> }> = [];
+  const maxTilesAllowed = 36;
+  for (let tx = minTileX; tx <= maxTileX; tx++) {
+    for (let ty = minTileY; ty <= maxTileY; ty++) {
+      if (tileTasks.length >= maxTilesAllowed) break;
+      const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${tileZoom}/${ty}/${tx}`;
+      tileTasks.push({ tx, ty, promise: loadTileImage(url, 3200) });
+    }
+  }
+
+  const loadedTiles = await Promise.all(
+    tileTasks.map(async (t) => ({ tx: t.tx, ty: t.ty, img: await t.promise }))
+  );
+  const hasSatelliteBg = loadedTiles.some(t => t.img !== null);
+
+  if (hasSatelliteBg) {
+    ctx.save();
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate(rad);
+    ctx.scale(zoomRatio, zoomRatio);
+    loadedTiles.forEach(({ tx, ty, img }) => {
+      if (!img) return;
+      const dx = tx * 256 - centerWorld.x;
+      const dy = ty * 256 - centerWorld.y;
+      ctx.drawImage(img, dx, dy, 256.6, 256.6);
+    });
+    ctx.restore();
+  } else {
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  const projectToCanvas = (lng: number, lat: number) => {
+    const wp = lngLatToWorldPx(lng, lat, tileZoom);
+    const dx = (wp.x - centerWorld.x) * zoomRatio;
+    const dy = (wp.y - centerWorld.y) * zoomRatio;
+    const rx = dx * cosR - dy * sinR;
+    const ry = dx * sinR + dy * cosR;
+    return { x: width / 2 + rx, y: height / 2 + ry };
+  };
+
+  const getPolyCentroid = (pts: { x: number; y: number }[]) => {
+    const n = pts.length > 1 && pts[0].x === pts[pts.length - 1].x && pts[0].y === pts[pts.length - 1].y
+      ? pts.length - 1
+      : pts.length;
+    if (n <= 0) return { x: 0, y: 0 };
+    let sx = 0, sy = 0;
+    for (let i = 0; i < n; i++) {
+      sx += pts[i].x;
+      sy += pts[i].y;
+    }
+    return { x: sx / n, y: sy / n };
+  };
+
+  // 1. Draw neighboring parcels
+  if (geojsonData && Array.isArray(geojsonData.features)) {
+    geojsonData.features.forEach((feat: any) => {
+      if (feat === matchedFeat || !feat?.geometry) return;
+      let ptsRaw: [number, number][] = [];
+      if (feat.geometry.type === 'Polygon') ptsRaw = feat.geometry.coordinates?.[0] || [];
+      else if (feat.geometry.type === 'MultiPolygon') ptsRaw = feat.geometry.coordinates?.[0]?.[0] || [];
+      if (!ptsRaw.length) return;
+
+      const cPts = ptsRaw.map(([lng, lat]) => projectToCanvas(Number(lng), Number(lat)));
+      const inBounds = cPts.some(p => p.x >= -150 && p.x <= width + 150 && p.y >= -150 && p.y <= height + 150);
+      if (!inBounds) return;
+
+      ctx.beginPath();
+      cPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.closePath();
+      ctx.fillStyle = hasSatelliteBg ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = hasSatelliteBg ? 'rgba(255, 255, 255, 0.85)' : '#334155';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const props = feat.properties || {};
+      const fNobid =
+        (customMapping?.nobid && props[customMapping.nobid] !== undefined
+          ? String(props[customMapping.nobid])
+          : '') ||
+        findPropFuzzy(props, ['nobid', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']);
+      const fNama =
+        (customMapping?.nama && props[customMapping.nama] !== undefined
+          ? String(props[customMapping.nama])
+          : '') ||
+        findPropFuzzy(props, ['nama', 'pemilik', 'owner']);
+
+      const c = getPolyCentroid(cPts);
+      if (c.x >= 24 && c.x <= width - 24 && c.y >= 24 && c.y <= height - 24 && fNobid) {
+        ctx.font = 'bold 18px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        if (hasSatelliteBg) {
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+          ctx.strokeText(fNobid, c.x, c.y);
+          ctx.fillStyle = '#ffffff';
+        } else {
+          ctx.fillStyle = '#0f172a';
+        }
+        ctx.fillText(fNobid, c.x, c.y);
+        if (fNama) {
+          ctx.font = 'bold 12px sans-serif';
+          const shortName = fNama.length > 16 ? fNama.slice(0, 15) + '…' : fNama;
+          if (hasSatelliteBg) {
+            ctx.lineWidth = 3;
+            ctx.strokeText(shortName, c.x, c.y + 17);
+            ctx.fillStyle = '#fef08a';
+          } else {
+            ctx.fillStyle = '#475569';
+          }
+          ctx.fillText(shortName, c.x, c.y + 17);
+        }
+      }
+    });
+  }
+
+  // 2. Draw ROW / As Tower lines & Tower points
+  if (candidateGeoJSONs && candidateGeoJSONs.length > 0) {
+    candidateGeoJSONs.forEach(cand => {
+      if (cand.type === 'jalur' && cand.data?.features) {
+        const isTapak = /tower|tapak|tiang/i.test(cand.name || '');
+        cand.data.features.forEach((f: any) => {
+          const g = f.geometry;
+          if (!g?.coordinates) return;
+          const lines: number[][][] =
+            g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+          ctx.strokeStyle = isTapak ? '#ef4444' : '#facc15';
+          ctx.lineWidth = isTapak ? 3 : 2.5;
+          lines.forEach(line => {
+            ctx.beginPath();
+            line.forEach((pt, idx) => {
+              const p = projectToCanvas(Number(pt[0]), Number(pt[1]));
+              if (idx === 0) ctx.moveTo(p.x, p.y);
+              else ctx.lineTo(p.x, p.y);
+            });
+            ctx.stroke();
+          });
+        });
+      } else if (cand.type === 'tower' && cand.data?.features) {
+        cand.data.features.forEach((f: any) => {
+          const g = f.geometry;
+          if (!g?.coordinates) return;
+          let pLng = NaN, pLat = NaN;
+          if (g.type === 'Point') {
+            pLng = Number(g.coordinates[0]);
+            pLat = Number(g.coordinates[1]);
+          } else if (g.type === 'Polygon' || g.type === 'MultiPolygon') {
+            const pts = g.type === 'Polygon' ? g.coordinates[0] : g.coordinates[0]?.[0];
+            if (Array.isArray(pts) && pts.length > 0) {
+              pLng = pts.reduce((acc: number, p: any) => acc + Number(p[0]), 0) / pts.length;
+              pLat = pts.reduce((acc: number, p: any) => acc + Number(p[1]), 0) / pts.length;
+            }
+          }
+          if (isNaN(pLng) || isNaN(pLat)) return;
+          const p = projectToCanvas(pLng, pLat);
+          if (p.x < 10 || p.x > width - 10 || p.y < 10 || p.y > height - 10) return;
+
+          ctx.fillStyle = '#dc2626';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2.5;
+          ctx.fillRect(p.x - 10, p.y - 10, 20, 20);
+          ctx.strokeRect(p.x - 10, p.y - 10, 20, 20);
+
+          const twName = findPropFuzzy(f.properties, ['towernumb', 'tower_numb', 'tower', 'no_tower', 'nama', 'name']);
+          if (twName) {
+            ctx.font = 'bold 17px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.lineWidth = 4;
+            ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+            ctx.strokeText(twName, p.x, p.y - 18);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(twName, p.x, p.y - 18);
+          }
+        });
+      }
+    });
+  }
+
+  // 3. Draw highlighted active parcel + corner labels A, B, C, D...
+  const activePts = polygonPoints.map(([lng, lat]) => projectToCanvas(lng, lat));
+  ctx.beginPath();
+  activePts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  ctx.closePath();
+  ctx.fillStyle = hasSatelliteBg ? 'rgba(250, 204, 21, 0.34)' : 'rgba(125, 211, 252, 0.55)';
+  ctx.fill();
+  ctx.strokeStyle = hasSatelliteBg ? '#facc15' : '#0284c7';
+  ctx.lineWidth = 4.5;
+  ctx.stroke();
+
+  const ac = getPolyCentroid(activePts);
+  const badgeText = `${record.NOBID || '-'}`;
+  ctx.font = 'bold 24px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.92)';
+  ctx.strokeText(badgeText, ac.x, ac.y - 8);
+  ctx.fillStyle = '#fef08a';
+  ctx.fillText(badgeText, ac.x, ac.y - 8);
+
+  if (record.NAMA) {
+    ctx.font = 'bold 15px sans-serif';
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.92)';
+    const cleanName = record.NAMA.toUpperCase().slice(0, 24);
+    ctx.strokeText(cleanName, ac.x, ac.y + 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(cleanName, ac.x, ac.y + 16);
+  }
+
+  // Draw vertex letters A, B, C, D... matching Page 3 Koordinat table
+  const uniqueVerts = activePts.slice(0, Math.max(1, activePts.length - 1));
+  if (uniqueVerts.length <= 16) {
+    uniqueVerts.forEach((pt, idx) => {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ef4444';
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      const letter = vertexIndexToLetter(idx);
+      ctx.font = 'bold 14px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.strokeText(letter, pt.x + 7, pt.y - 6);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(letter, pt.x + 7, pt.y - 6);
+    });
+  }
+
+  try {
+    return canvas.toDataURL('image/jpeg', 0.9);
+  } catch (e) {
+    console.warn('Canvas toDataURL failed for satellite map:', e);
+    return null;
+  }
+}
+
+export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParams): Promise<jsPDF> {
+  const {
+    doc,
+    record,
+    effectiveProjectTitle,
+    pdfCfg,
+    projectionId,
+    logos,
+    customLeftLogo,
+    customCenterLogo,
+    customRightLogo,
+    signatures,
+    photoBase64s,
+    geoContext
+  } = params;
+
+  const leftMargin = 24;
+  const rightMargin = 186;
+  const contentWidth = rightMargin - leftMargin; // 162mm
+  const wideLeft = 15;
+  const wideRight = 195;
+  const wideWidth = wideRight - wideLeft; // 180mm
+
+  const desaTitle = toTitleCase(record.DESA) || 'Desa';
+  const displayDate = formatIndonesianDate(record.TANGGAL_PELAKSANAAN);
+  const dateHeaderLine = `${desaTitle}, ${displayDate}`;
+  const formattedLuas = formatLuasValue(record.LUAS);
+
+  // Extract unique polygon vertices for Page 1 Row III.1 & Page 3 Koordinat table
+  const uniquePolygonPts: [number, number][] =
+    geoContext.polygonPoints && geoContext.polygonPoints.length > 1
+      ? geoContext.polygonPoints.slice(0, geoContext.polygonPoints.length - 1)
+      : geoContext.polygonPoints || [];
+
+  // Default Bangkinang-Petapahan (Riau) uses AUTO_UTM (Zone 47N) unless explicitly overridden in project PDF config
+  const effectiveProjId: CoordinateProjectionId = projectionId || 'AUTO_UTM';
+
+  const firstCoordText =
+    uniquePolygonPts.length > 0
+      ? formatProjectedXYFormal(uniquePolygonPts[0][0], uniquePolygonPts[0][1], effectiveProjId)
+      : '-';
+
+  const drawFittedLogo = (
+    logoObj: { dataUrl: string; ratio: number },
+    boxX: number,
+    boxY: number,
+    maxW: number,
+    maxH: number,
+    align: 'left' | 'center' | 'right',
+    alias: string
+  ) => {
+    let drawW = maxW;
+    let drawH = drawW / Math.max(logoObj.ratio, 0.2);
+    if (drawH > maxH) {
+      drawH = maxH;
+      drawW = drawH * logoObj.ratio;
+    }
+    const drawX =
+      align === 'center'
+        ? boxX + (maxW - drawW) / 2
+        : align === 'right'
+        ? boxX + (maxW - drawW)
+        : boxX;
+    const drawY = boxY + (maxH - drawH) / 2;
+    const fmt = logoObj.dataUrl.includes('image/jpeg') ? 'JPEG' : 'PNG';
+    doc.addImage(logoObj.dataUrl, fmt, drawX, drawY, drawW, drawH, alias, 'FAST');
+  };
+
+  // Header on all 4 pages: 3 official logos (NO horizontal line under logos, NO footer) + right-aligned date
+  const drawFormalTopHeader = () => {
+    const isDefaultSI = (pdfCfg.vendorPreset || 'SURVEYOR_INDONESIA') === 'SURVEYOR_INDONESIA';
+
+    // Left Logo (Danantara)
+    if (customLeftLogo) {
+      try { drawFittedLogo(customLeftLogo, 12, 6, 36, 13, 'left', 'bp_left_logo'); } catch {}
+    } else if (isDefaultSI && logos.danantara) {
+      try { doc.addImage(logos.danantara, 'PNG', 10, 6.5, 34, 10.5, 'bp_danantara', 'FAST'); } catch {}
+    }
+
+    // Center Logo (IDSurvey)
+    if (customCenterLogo) {
+      try { drawFittedLogo(customCenterLogo, 80, 6, 50, 13, 'center', 'bp_center_logo'); } catch {}
+    } else if (isDefaultSI && logos.idsurvey) {
+      try { doc.addImage(logos.idsurvey, 'PNG', 86, 6.5, 36, 11, 'bp_idsurvey', 'FAST'); } catch {}
+    }
+
+    // Right Logo (Surveyor Indonesia)
+    if (customRightLogo) {
+      try { drawFittedLogo(customRightLogo, 160, 6, 38, 13, 'right', 'bp_right_logo'); } catch {}
+    } else if (isDefaultSI && logos.surveyor) {
+      try { doc.addImage(logos.surveyor, 'PNG', 180, 6, 18, 13, 'bp_surveyor', 'FAST'); } catch {}
+    }
+
+    // Right-aligned date line
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.5);
+    doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
+    doc.text(dateHeaderLine, rightMargin, 26.5, { align: 'right' });
+  };
+
+  // Helper to draw clean bordered key-value table matching Page 1 Sections I, II, III
+  const drawNumberedKVTable = (
+    startY: number,
+    rows: Array<{ num: string; label: string; value: string }>,
+    colWidths: [number, number, number, number]
+  ): number => {
+    const [wNo, wLabel, wColon, wVal] = colWidths;
+    let currY = startY;
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.22);
+
+    rows.forEach((row) => {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(0, 0, 0);
+
+      const labelLines = doc.splitTextToSize(row.label, wLabel - 4);
+      const valLines = doc.splitTextToSize(row.value || '', wVal - 4);
+      const maxLines = Math.max(labelLines.length, valLines.length, 1);
+      const rowH = Math.max(6.2, maxLines * 4.3 + 2.4);
+
+      const x0 = leftMargin;
+      const x1 = x0 + wNo;
+      const x2 = x1 + wLabel;
+      const x3 = x2 + wColon;
+
+      doc.setFillColor(255, 255, 255);
+      doc.rect(x0, currY, wNo, rowH, 'FD');
+      doc.rect(x1, currY, wLabel, rowH, 'FD');
+      doc.rect(x2, currY, wColon, rowH, 'FD');
+      doc.rect(x3, currY, wVal, rowH, 'FD');
+
+      const firstLineY = currY + 4.3;
+      doc.text(row.num, x0 + 2.2, firstLineY);
+      doc.text(labelLines, x1 + 2.0, firstLineY);
+      doc.text(':', x2 + wColon / 2, firstLineY, { align: 'center' });
+      // Center vertically if value has 1 line inside a multi-line label row (matching screenshot III.1)
+      const valStartY =
+        valLines.length === 1 && maxLines > 1
+          ? currY + rowH / 2 + 1.2
+          : firstLineY;
+      doc.text(valLines, x3 + 2.2, valStartY);
+
+      currY += rowH;
+    });
+
+    return currY;
+  };
+
+  // =========================================================================
+  // PAGE 1: FORMULIR INVENTARISASI (SECTIONS I, II, III, IV)
+  // =========================================================================
+  drawFormalTopHeader();
+
+  // Centered Title Block
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(0, 0, 0);
+  const title1 = (pdfCfg.docTitleLine1 || 'FORMULIR INVENTARISASI').toUpperCase();
+  const title2 = (pdfCfg.docTitleLine2 || 'PEMERIKSAAN RENCANA JALUR TRANSMISI TENAGA LISTRIK').toUpperCase();
+  const title3 = effectiveProjectTitle.toUpperCase();
+
+  doc.text(title1, 105, 34.5, { align: 'center' });
+  doc.text(title2, 105, 39.2, { align: 'center' });
+  const title3Lines = doc.splitTextToSize(title3, 174);
+  doc.text(title3Lines, 105, 43.9, { align: 'center' });
+
+  let y = 43.9 + title3Lines.length * 4.5 + 8;
+
+  // I. DATA JARINGAN TRANSMISI
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.text('I. DATA JARINGAN TRANSMISI', leftMargin, y);
+  y += 3;
+  y = drawNumberedKVTable(
+    y,
+    [
+      { num: '1.', label: 'Jaringan Transmisi', value: title3 },
+      { num: '2.', label: 'Nomor Span', value: (record.SPAN || '-').trim() },
+      { num: '3.', label: 'Nomor Bidang', value: (record.NOBID || '-').trim() }
+    ],
+    [9, 34, 5, contentWidth - 48]
+  );
+
+  y += 10;
+
+  // II. DATA PIHAK YANG BERHAK
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.text('II. DATA PIHAK YANG BERHAK', leftMargin, y);
+  y += 3;
+  y = drawNumberedKVTable(
+    y,
+    [
+      { num: '1.', label: 'Status kepemilikan', value: (record.STATUS_KEPEMILIKAN || 'PEMILIK DIKETAHUI').toUpperCase() },
+      { num: '2.', label: 'Nama Pemilik:', value: (record.NAMA || '-').toUpperCase() },
+      { num: '3.', label: 'Pekerjaan:', value: (record.PEKERJAAN || '-').toUpperCase() },
+      { num: '4.', label: 'Nomor Identitas:', value: (record.NIK || '-').trim() }
+    ],
+    [9, 34, 5, contentWidth - 48]
+  );
+
+  y += 10;
+
+  // III. DATA BIDANG TANAH
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.text('III. DATA BIDANG TANAH', leftMargin, y);
+  y += 3;
+  y = drawNumberedKVTable(
+    y,
+    [
+      { num: '1.', label: 'Koordinat Universal\nTransverse Mercator', value: firstCoordText },
+      { num: '2.', label: 'RT/RW-Desa/Kelurahan', value: (record.DESA || '-').toUpperCase() },
+      { num: '3.', label: 'Kecamatan', value: (record.KECAMATAN || '-').toUpperCase() },
+      { num: '4.', label: 'Kabupaten/Kota', value: (record.KABUPATEN || '-').toUpperCase() },
+      { num: '5.', label: 'Jenis Bukti\nPenguasaan/Kepemilikan', value: (record.JENIS_ALAS_HAK || '-').toUpperCase() },
+      { num: '6.', label: 'Penutup Lahan:', value: (record.PENUTUP_LAHAN || '-').toUpperCase() }
+    ],
+    [9, 44, 5, contentWidth - 58]
+  );
+
+  y += 10;
+
+  // IV. DATA TANAH DAN BANGUNAN
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.text('IV. DATA TANAH DAN BANGUNAN', leftMargin, y);
+  y += 3;
+
+  const w4No = 10;
+  const w4Uraian = 42;
+  const w4Luas = 36;
+  const w4Ket = contentWidth - w4No - w4Uraian - w4Luas;
+
+  // Blue header row
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.22);
+  doc.setFillColor(BLUE_HEADER[0], BLUE_HEADER[1], BLUE_HEADER[2]);
+  doc.rect(leftMargin, y, w4No, 6.2, 'FD');
+  doc.rect(leftMargin + w4No, y, w4Uraian, 6.2, 'FD');
+  doc.rect(leftMargin + w4No + w4Uraian, y, w4Luas, 6.2, 'FD');
+  doc.rect(leftMargin + w4No + w4Uraian + w4Luas, y, w4Ket, 6.2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(0, 0, 0);
+  doc.text('No', leftMargin + w4No / 2, y + 4.3, { align: 'center' });
+  doc.text('Uraian', leftMargin + w4No + w4Uraian / 2, y + 4.3, { align: 'center' });
+  doc.text('Luas (m²)', leftMargin + w4No + w4Uraian + w4Luas / 2, y + 4.3, { align: 'center' });
+  doc.text('Keterangan', leftMargin + w4No + w4Uraian + w4Luas + w4Ket / 2, y + 4.3, { align: 'center' });
+  y += 6.2;
+
+  const populatedBuildings = (record.buildings || []).filter(isBuildingSlotOccupied);
+  const section4Rows: Array<{ no: string; uraian: string; luas: string; ket: string }> = [
+    {
+      no: '1.',
+      uraian: 'Luas Tanah',
+      luas: formattedLuas ? `${formattedLuas} M²` : '',
+      ket: ''
+    }
+  ];
+
+  if (populatedBuildings.length === 0) {
+    section4Rows.push({ no: '2.', uraian: 'Luas Bangunan', luas: '', ket: '' });
+  } else {
+    populatedBuildings.forEach((b, idx) => {
+      const bLuas = formatLuasValue(b.luas);
+      const ketParts = [b.bentuk, b.jenis].map(s => String(s || '').trim()).filter(Boolean);
+      section4Rows.push({
+        no: `${idx + 2}.`,
+        uraian: idx === 0 ? 'Luas Bangunan' : `Luas Bangunan ${idx + 1}`,
+        luas: bLuas ? `${bLuas} M²` : '',
+        ket: ketParts.join(' - ').toUpperCase()
+      });
+    });
+  }
+  section4Rows.push({ no: 'dst', uraian: '', luas: '', ket: '' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  section4Rows.forEach((r) => {
+    const ketLines = doc.splitTextToSize(r.ket || '', w4Ket - 4);
+    const rowH = Math.max(6.2, ketLines.length * 4.2 + 2.0);
+    doc.setFillColor(255, 255, 255);
+    doc.rect(leftMargin, y, w4No, rowH, 'FD');
+    doc.rect(leftMargin + w4No, y, w4Uraian, rowH, 'FD');
+    doc.rect(leftMargin + w4No + w4Uraian, y, w4Luas, rowH, 'FD');
+    doc.rect(leftMargin + w4No + w4Uraian + w4Luas, y, w4Ket, rowH, 'FD');
+
+    doc.text(r.no, leftMargin + w4No / 2, y + 4.3, { align: 'center' });
+    doc.text(r.uraian, leftMargin + w4No + 2.2, y + 4.3);
+    if (r.luas) {
+      doc.text(r.luas, leftMargin + w4No + w4Uraian + w4Luas / 2, y + 4.3, { align: 'center' });
+    }
+    if (r.ket) {
+      doc.text(ketLines, leftMargin + w4No + w4Uraian + w4Luas + 2.2, y + 4.3);
+    }
+    y += rowH;
+  });
+
+  // =========================================================================
+  // PAGE 2: V. DATA TANAMAN + PERNYATAAN + TANDA TANGAN + KEPALA DESA
+  // =========================================================================
+  doc.addPage();
+  drawFormalTopHeader();
+
+  let y2 = 34.5;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text('V. DATA TANAMAN', wideLeft, y2);
+  y2 += 3.5;
+
+  // 7-column multi-tier table (sum = 180mm)
+  const pCols = {
+    no: 10,
+    jenis: 64,
+    prod: 18,
+    tprod: 20,
+    kecil: 20,
+    sedang: 22,
+    besar: 26
+  };
+
+  const drawPlantTableHeader = (startY: number): number => {
+    const h1 = 5.5;
+    const h2 = 5.5;
+    const h3 = 9.0;
+    const totalH = h1 + h2 + h3;
+
+    const xNo = wideLeft;
+    const xJenis = xNo + pCols.no;
+    const xProd = xJenis + pCols.jenis;
+    const xTProd = xProd + pCols.prod;
+    const xKecil = xTProd + pCols.tprod;
+    const xSedang = xKecil + pCols.kecil;
+    const xBesar = xSedang + pCols.sedang;
+
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.22);
+    doc.setFillColor(BLUE_HEADER[0], BLUE_HEADER[1], BLUE_HEADER[2]);
+
+    // Merged No. and Jenis Tanaman columns
+    doc.rect(xNo, startY, pCols.no, totalH, 'FD');
+    doc.rect(xJenis, startY, pCols.jenis, totalH, 'FD');
+
+    // Tier 1: Jenis Tanaman spanning 5 count columns
+    doc.rect(xProd, startY, pCols.prod + pCols.tprod + pCols.kecil + pCols.sedang + pCols.besar, h1, 'FD');
+
+    // Tier 2: Tanaman Buah (2 cols) | Tanaman Keras (3 cols)
+    doc.rect(xProd, startY + h1, pCols.prod + pCols.tprod, h2, 'FD');
+    doc.rect(xKecil, startY + h1, pCols.kecil + pCols.sedang + pCols.besar, h2, 'FD');
+
+    // Tier 3: Produktif | Tidak Produktif | Kecil | Sedang | Besar
+    doc.rect(xProd, startY + h1 + h2, pCols.prod, h3, 'FD');
+    doc.rect(xTProd, startY + h1 + h2, pCols.tprod, h3, 'FD');
+    doc.rect(xKecil, startY + h1 + h2, pCols.kecil, h3, 'FD');
+    doc.rect(xSedang, startY + h1 + h2, pCols.sedang, h3, 'FD');
+    doc.rect(xBesar, startY + h1 + h2, pCols.besar, h3, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.8);
+    doc.setTextColor(0, 0, 0);
+    doc.text('No.', xNo + pCols.no / 2, startY + totalH / 2 + 1, { align: 'center' });
+    doc.text('Jenis Tanaman', xJenis + pCols.jenis / 2, startY + totalH / 2 + 1, { align: 'center' });
+    doc.text('Jenis Tanaman', xProd + (pCols.prod + pCols.tprod + pCols.kecil + pCols.sedang + pCols.besar) / 2, startY + 3.9, { align: 'center' });
+    doc.text('Tanaman Buah', xProd + (pCols.prod + pCols.tprod) / 2, startY + h1 + 3.9, { align: 'center' });
+    doc.text('Tanaman Keras', xKecil + (pCols.kecil + pCols.sedang + pCols.besar) / 2, startY + h1 + 3.9, { align: 'center' });
+
+    doc.setFontSize(8.3);
+    doc.text('Produktif', xProd + pCols.prod / 2, startY + h1 + h2 + 4.3, { align: 'center' });
+    doc.text(['Tidak', 'Produktif'], xTProd + pCols.tprod / 2, startY + h1 + h2 + 3.8, { align: 'center' });
+    doc.text('Kecil', xKecil + pCols.kecil / 2, startY + h1 + h2 + 4.3, { align: 'center' });
+    doc.text('Sedang', xSedang + pCols.sedang / 2, startY + h1 + h2 + 4.3, { align: 'center' });
+    doc.text('Besar', xBesar + pCols.besar / 2, startY + h1 + h2 + 4.3, { align: 'center' });
+
+    return startY + totalH;
+  };
+
+  y2 = drawPlantTableHeader(y2);
+
+  const populatedPlants = (record.plants || []).filter(isPlantSlotOccupied);
+  const cleanNum = (v?: string | null) => {
+    const s = String(v || '').trim();
+    if (!s || s === '0' || s === '-') return '';
+    return s;
+  };
+
+  const plantRowsToDraw =
+    populatedPlants.length > 0
+      ? populatedPlants
+      : [
+          { jenis: '', sudah_menghasilkan: '', belum_menghasilkan: '', kecil: '', sedang: '', besar: '', keterangan: '' },
+          { jenis: '', sudah_menghasilkan: '', belum_menghasilkan: '', kecil: '', sedang: '', besar: '', keterangan: '' }
+        ];
+
+  plantRowsToDraw.forEach((p, idx) => {
+    const displayName = [String(p.jenis || '').trim(), String(p.keterangan || '').trim()]
+      .filter(Boolean)
+      .join('/')
+      .toUpperCase();
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.8);
+    const nameLines = doc.splitTextToSize(displayName, pCols.jenis - 3.5);
+    const rowH = Math.max(5.8, nameLines.length * 4.0 + 1.8);
+
+    // Paginate cleanly if plant list gets very long
+    if (y2 + rowH > 265) {
+      doc.addPage();
+      drawFormalTopHeader();
+      y2 = 34.5;
+      y2 = drawPlantTableHeader(y2);
+    }
+
+    const xNo = wideLeft;
+    const xJenis = xNo + pCols.no;
+    const xProd = xJenis + pCols.jenis;
+    const xTProd = xProd + pCols.prod;
+    const xKecil = xTProd + pCols.tprod;
+    const xSedang = xKecil + pCols.kecil;
+    const xBesar = xSedang + pCols.sedang;
+
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.22);
+    doc.setFillColor(255, 255, 255);
+    doc.rect(xNo, y2, pCols.no, rowH, 'FD');
+    doc.rect(xJenis, y2, pCols.jenis, rowH, 'FD');
+    doc.rect(xProd, y2, pCols.prod, rowH, 'FD');
+    doc.rect(xTProd, y2, pCols.tprod, rowH, 'FD');
+    doc.rect(xKecil, y2, pCols.kecil, rowH, 'FD');
+    doc.rect(xSedang, y2, pCols.sedang, rowH, 'FD');
+    doc.rect(xBesar, y2, pCols.besar, rowH, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.text(`${idx + 1}.`, xNo + 2.2, y2 + 4.1);
+    doc.setFont('helvetica', 'normal');
+    if (displayName) doc.text(nameLines, xJenis + 2.0, y2 + 4.1);
+
+    const vProd = cleanNum(p.sudah_menghasilkan);
+    const vTProd = cleanNum(p.belum_menghasilkan);
+    const vKecil = cleanNum(p.kecil);
+    const vSedang = cleanNum(p.sedang);
+    const vBesar = cleanNum(p.besar);
+
+    if (vProd) doc.text(vProd, xProd + pCols.prod / 2, y2 + 4.1, { align: 'center' });
+    if (vTProd) doc.text(vTProd, xTProd + pCols.tprod / 2, y2 + 4.1, { align: 'center' });
+    if (vKecil) doc.text(vKecil, xKecil + pCols.kecil / 2, y2 + 4.1, { align: 'center' });
+    if (vSedang) doc.text(vSedang, xSedang + pCols.sedang / 2, y2 + 4.1, { align: 'center' });
+    if (vBesar) doc.text(vBesar, xBesar + pCols.besar / 2, y2 + 4.1, { align: 'center' });
+
+    y2 += rowH;
+  });
+
+  // Check if signature + Kades block fits on current page (~110mm needed)
+  if (y2 + 108 > 282) {
+    doc.addPage();
+    drawFormalTopHeader();
+    y2 = 34;
+  } else {
+    y2 += 7;
+  }
+
+  // Statement paragraph
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.2);
+  doc.setTextColor(0, 0, 0);
+  const statementText =
+    'Yang bertanda tangan di bawah ini, menyatakan bahwa secara bersama-sama telah melakukan inventarisasi dengan hasil yang sesuai dengan di lapangan dan tidak akan mengubah hasil inventarisasi ini sampai proses Kompensasi selesai.';
+  const stmtLines = doc.splitTextToSize(statementText, contentWidth);
+  doc.text(stmtLines, leftMargin, y2);
+  y2 += stmtLines.length * 4.5 + 6;
+
+  // Signature Table (3 groups: Tim Inventarisasi | Pemilik [merged tall] | Para Saksi)
+  const sCols = {
+    timNama: 37,
+    timTtd: 27,
+    pemilik: 59,
+    saksiNama: 32,
+    saksiTtd: 25
+  };
+  const sX0 = wideLeft;
+  const sX1 = sX0 + sCols.timNama;
+  const sX2 = sX1 + sCols.timTtd;
+  const sX3 = sX2 + sCols.pemilik;
+  const sX4 = sX3 + sCols.saksiNama;
+
+  const sh1 = 5.5;
+  const sh2 = 9.0;
+  const sigRowH = 22;
+
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.22);
+  doc.setFillColor(BLUE_HEADER[0], BLUE_HEADER[1], BLUE_HEADER[2]);
+
+  // Header tier 1 & 2
+  doc.rect(sX0, y2, sCols.timNama + sCols.timTtd, sh1, 'FD');
+  doc.rect(sX2, y2, sCols.pemilik, sh1 + sh2, 'FD'); // Merged Pemilik header
+  doc.rect(sX3, y2, sCols.saksiNama + sCols.saksiTtd, sh1, 'FD');
+
+  doc.rect(sX0, y2 + sh1, sCols.timNama, sh2, 'FD');
+  doc.rect(sX1, y2 + sh1, sCols.timTtd, sh2, 'FD');
+  doc.rect(sX3, y2 + sh1, sCols.saksiNama, sh2, 'FD');
+  doc.rect(sX4, y2 + sh1, sCols.saksiTtd, sh2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(0, 0, 0);
+  doc.text('Tim Inventarisasi', sX0 + (sCols.timNama + sCols.timTtd) / 2, y2 + 3.9, { align: 'center' });
+  doc.text('Pemilik', sX2 + sCols.pemilik / 2, y2 + (sh1 + sh2) / 2 + 1, { align: 'center' });
+  doc.text('Para Saksi', sX3 + (sCols.saksiNama + sCols.saksiTtd) / 2, y2 + 3.9, { align: 'center' });
+
+  doc.setFontSize(8.5);
+  doc.text('Nama dan Jabatan', sX0 + sCols.timNama / 2, y2 + sh1 + 4.8, { align: 'center' });
+  doc.text(['Tanda', 'Tangan'], sX1 + sCols.timTtd / 2, y2 + sh1 + 3.8, { align: 'center' });
+  doc.text('Nama', sX3 + sCols.saksiNama / 2, y2 + sh1 + 4.8, { align: 'center' });
+  doc.text(['Tanda', 'Tangan'], sX4 + sCols.saksiTtd / 2, y2 + sh1 + 3.8, { align: 'center' });
+
+  const bodyY = y2 + sh1 + sh2;
+
+  // Body cells (2 rows on left & right, 1 tall merged center Pemilik cell!)
+  doc.setFillColor(255, 255, 255);
+  doc.rect(sX0, bodyY, sCols.timNama, sigRowH, 'FD');
+  doc.rect(sX1, bodyY, sCols.timTtd, sigRowH, 'FD');
+  doc.rect(sX0, bodyY + sigRowH, sCols.timNama, sigRowH, 'FD');
+  doc.rect(sX1, bodyY + sigRowH, sCols.timTtd, sigRowH, 'FD');
+
+  // Tall center Pemilik cell
+  doc.rect(sX2, bodyY, sCols.pemilik, sigRowH * 2, 'FD');
+
+  doc.rect(sX3, bodyY, sCols.saksiNama, sigRowH, 'FD');
+  doc.rect(sX4, bodyY, sCols.saksiTtd, sigRowH, 'FD');
+  doc.rect(sX3, bodyY + sigRowH, sCols.saksiNama, sigRowH, 'FD');
+  doc.rect(sX4, bodyY + sigRowH, sCols.saksiTtd, sigRowH, 'FD');
+
+  const drawSigSafe = (dataUrl: string, x: number, yPos: number, w: number, h: number) => {
+    if (!dataUrl || !dataUrl.startsWith('data:image/')) return;
+    try {
+      const fmt = dataUrl.includes('image/jpeg') ? 'JPEG' : 'PNG';
+      doc.addImage(dataUrl, fmt, x, yPos, w, h, undefined, 'FAST');
+    } catch {}
+  };
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.8);
+  doc.setTextColor(0, 0, 0);
+
+  // Tim 1 & 2 names
+  doc.text(doc.splitTextToSize(`1. ${record.nama_tim_1 || ''}`, sCols.timNama - 4), sX0 + 2, bodyY + 4.5);
+  doc.text(doc.splitTextToSize(`2. ${record.nama_tim_2 || ''}`, sCols.timNama - 4), sX0 + 2, bodyY + sigRowH + 4.5);
+
+  // Saksi 1 & 2 names
+  doc.text(doc.splitTextToSize(`1. ${record.NAMA_SAKSI_1 || ''}`, sCols.saksiNama - 4), sX3 + 2, bodyY + 4.5);
+  doc.text(doc.splitTextToSize(`2. ${record.NAMA_SAKSI_2 || ''}`, sCols.saksiNama - 4), sX3 + 2, bodyY + sigRowH + 4.5);
+
+  // Dotted lines inside signature cells
+  doc.text('........................', sX1 + sCols.timTtd / 2, bodyY + sigRowH - 1.5, { align: 'center' });
+  doc.text('........................', sX1 + sCols.timTtd / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
+  doc.text('........................', sX2 + sCols.pemilik / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
+  doc.text('......................', sX4 + sCols.saksiTtd / 2, bodyY + sigRowH - 1.5, { align: 'center' });
+  doc.text('......................', sX4 + sCols.saksiTtd / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
+
+  // Draw digital signatures if available
+  drawSigSafe(signatures.tim1, sX1 + 2, bodyY + 2, sCols.timTtd - 4, sigRowH - 5.5);
+  drawSigSafe(signatures.tim2, sX1 + 2, bodyY + sigRowH + 2, sCols.timTtd - 4, sigRowH - 5.5);
+  drawSigSafe(signatures.pemilik, sX2 + 12, bodyY + 8, sCols.pemilik - 24, sigRowH * 2 - 14);
+  drawSigSafe(signatures.saksi1, sX4 + 2, bodyY + 2, sCols.saksiTtd - 4, sigRowH - 5.5);
+  drawSigSafe(signatures.saksi2, sX4 + 2, bodyY + sigRowH + 2, sCols.saksiTtd - 4, sigRowH - 5.5);
+
+  // Mengetahui Kepala Desa centered block
+  const kadesY = bodyY + sigRowH * 2 + 15;
+  const kepalaTitle =
+    String(record.STATUS_KEPALA || '').trim().toUpperCase() === 'LURAH'
+      ? 'Lurah'
+      : 'Kepala Desa';
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text(dateHeaderLine, 105, kadesY, { align: 'center' });
+  doc.text('Mengetahui,', 105, kadesY + 6.5, { align: 'center' });
+  doc.text(`${kepalaTitle} ${desaTitle}`, 105, kadesY + 13, { align: 'center' });
+
+  if (signatures.capDesa) {
+    drawSigSafe(signatures.capDesa, 82, kadesY + 15, 22, 22);
+  }
+  if (signatures.kades) {
+    drawSigSafe(signatures.kades, 92, kadesY + 16, 28, 18);
+  }
+  if (record.NAMA_KADES && record.NAMA_KADES.trim()) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text(record.NAMA_KADES.trim().toUpperCase(), 105, kadesY + 38, { align: 'center' });
+  }
+
+  // =========================================================================
+  // PAGE 3: SITUASI DAN DENAH BIDANG TANAH + KOORDINAT + BATAS-BATAS TANAH
+  // =========================================================================
+  doc.addPage();
+  drawFormalTopHeader();
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text('SITUASI DAN DENAH BIDANG TANAH UNTUK KOMPENSASI ROW', 105, 34, { align: 'center' });
+
+  // Large Map Box
+  const mapX = leftMargin;
+  const mapY = 38.5;
+  const mapW = contentWidth; // 162mm
+  const mapH = 98;
+
+  const mapDataUrl = await renderSatelliteParcelMapCanvas(record, geoContext);
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.3);
+  doc.setFillColor(248, 250, 252);
+  doc.rect(mapX, mapY, mapW, mapH, 'FD');
+
+  if (mapDataUrl) {
+    try {
+      doc.addImage(mapDataUrl, 'JPEG', mapX + 0.3, mapY + 0.3, mapW - 0.6, mapH - 0.6, 'bp_p3_map', 'FAST');
+    } catch {}
+  } else {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(9);
+    doc.setTextColor(100, 116, 139);
+    doc.text('Denah situasi bidang tanah belum tersedia (GeoJSON belum cocok)', 105, mapY + mapH / 2, { align: 'center' });
+  }
+  // Crisp outer border over map
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.3);
+  doc.rect(mapX, mapY, mapW, mapH, 'D');
+
+  let y3 = mapY + mapH + 9;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text('SITUASI MENGGAMBARKAN KONDISI SEMPADAN DAN BIDANG TANAH', 105, y3, { align: 'center' });
+
+  y3 += 8.5;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.2);
+  doc.text('Koordinat Bidang Tanah', leftMargin, y3);
+  y3 += 3;
+
+  // Build Coordinate Rows (Nama Pemilik, Luas Bidang, Koordinat A..D + blank row or all vertices up to 10)
+  const coordRows: Array<{ label: string; value: string }> = [
+    { label: 'Nama Pemilik', value: (record.NAMA || '-').toUpperCase() },
+    { label: 'Luas Bidang', value: formattedLuas ? `${formattedLuas} M²` : '-' }
+  ];
+
+  const maxCoordRows = 10;
+  if (uniquePolygonPts.length <= 4) {
+    for (let i = 0; i < 4; i++) {
+      const pt = uniquePolygonPts[i];
+      coordRows.push({
+        label: `Koordinat ${vertexIndexToLetter(i)}`,
+        value: pt ? formatProjectedXYFormal(pt[0], pt[1], effectiveProjId) : ''
+      });
+    }
+    coordRows.push({ label: 'Koordinat __________', value: '' });
+  } else {
+    const countToShow = Math.min(uniquePolygonPts.length, maxCoordRows);
+    for (let i = 0; i < countToShow; i++) {
+      const pt = uniquePolygonPts[i];
+      coordRows.push({
+        label: `Koordinat ${vertexIndexToLetter(i)}`,
+        value: formatProjectedXYFormal(pt[0], pt[1], effectiveProjId)
+      });
+    }
+  }
+
+  const drawSimple3ColTable = (
+    startY: number,
+    rows: Array<{ label: string; value: string }>,
+    rowH: number
+  ): number => {
+    const c1 = 48;
+    const c2 = 5;
+    const c3 = contentWidth - c1 - c2;
+    let cy = startY;
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.22);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(0, 0, 0);
+
+    rows.forEach((r) => {
+      doc.setFillColor(255, 255, 255);
+      doc.rect(leftMargin, cy, c1, rowH, 'FD');
+      doc.rect(leftMargin + c1, cy, c2, rowH, 'FD');
+      doc.rect(leftMargin + c1 + c2, cy, c3, rowH, 'FD');
+
+      const textY = cy + rowH * 0.68;
+      doc.text(r.label, leftMargin + 2.2, textY);
+      doc.text(':', leftMargin + c1 + c2 / 2, textY, { align: 'center' });
+      doc.text(r.value || '', leftMargin + c1 + c2 + 2.2, textY);
+      cy += rowH;
+    });
+    return cy;
+  };
+
+  const coordRowH = coordRows.length > 8 ? 5.2 : 5.8;
+  y3 = drawSimple3ColTable(y3, coordRows, coordRowH);
+
+  y3 += 9;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.2);
+  doc.setTextColor(0, 0, 0);
+  doc.text('Batas-batas Tanah', leftMargin, y3);
+  y3 += 3;
+
+  drawSimple3ColTable(
+    y3,
+    [
+      { label: 'Utara Berbatas Dengan', value: (record.BATAS_UTARA || '').toUpperCase() },
+      { label: 'Selatan Berbatas Dengan', value: (record.BATAS_SELATAN || '').toUpperCase() },
+      { label: 'Timur Berbatas Dengan', value: (record.BATAS_TIMUR || '').toUpperCase() },
+      { label: 'Barat Berbatas Dengan', value: (record.BATAS_BARAT || '').toUpperCase() }
+    ],
+    5.8
+  );
+
+  // =========================================================================
+  // PAGE 4: DOKUMENTASI SITUASI BIDANG TANAH (2x2 BORDERED TABLE, NO CAPTIONS)
+  // =========================================================================
+  doc.addPage();
+  drawFormalTopHeader();
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(0, 0, 0);
+  doc.text('DOKUMENTASI SITUASI BIDANG TANAH', 105, 34, { align: 'center' });
+
+  // Compact borderless metadata block matching Page 4 screenshot
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.2);
+  const metaX = 27;
+  const metaColonX = 56;
+  const metaValX = 60;
+  let metaY = 42;
+  const metaRows = [
+    { label: 'Nama Pemilik', value: (record.NAMA || '-').toUpperCase() },
+    { label: 'Span', value: (record.SPAN || '-').trim() },
+    { label: 'Persil', value: (record.NOBID || '-').trim() }
+  ];
+  metaRows.forEach((m) => {
+    doc.text(m.label, metaX, metaY);
+    doc.text(':', metaColonX, metaY);
+    doc.text(m.value, metaValX, metaY);
+    metaY += 4.7;
+  });
+
+  // 2x2 Bordered Table (exact Word 2x2 table look, zero captions, wide clean frame)
+  const gridX = 12;
+  const gridY = 60;
+  const gridW = 186;
+  const gridH = 136;
+  const cellW = gridW / 2; // 93mm
+  const cellH = gridH / 2; // 68mm
+  const pad = 1.8;
+
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.25);
+
+  for (let i = 0; i < 4; i++) {
+    const col = i % 2;
+    const row = Math.floor(i / 2);
+    const cx = gridX + col * cellW;
+    const cy = gridY + row * cellH;
+
+    doc.setFillColor(255, 255, 255);
+    doc.rect(cx, cy, cellW, cellH, 'FD');
+
+    const imgData = photoBase64s[i];
+    if (imgData && imgData.startsWith('data:image/')) {
+      try {
+        doc.addImage(imgData, 'JPEG', cx + pad, cy + pad, cellW - pad * 2, cellH - pad * 2, undefined, 'FAST');
+      } catch (err) {
+        console.warn(`Gagal menempel Foto ${i + 1} di halaman 4:`, err);
+      }
+    } else {
+      // Subtle clean placeholder when photo slot is still empty
+      doc.setFillColor(248, 250, 252);
+      doc.rect(cx + pad, cy + pad, cellW - pad * 2, cellH - pad * 2, 'F');
+    }
+  }
+
+  return doc;
+}

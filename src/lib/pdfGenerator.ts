@@ -3,8 +3,13 @@ import {
   type LandRecord,
   type InventoryFormPdfConfig,
   type VendorHeaderPreset,
-  resolveInventoryPhotoLayout
+  resolveInventoryPhotoLayout,
+  resolveInventoryTemplateStyle
 } from '../types';
+import {
+  renderBangkinangPetapahanPDF,
+  type BangkinangMatchedGeoContext
+} from './bangkinangPdfRenderer';
 import { db } from './firebase';
 import { collection, getDocs } from 'firebase/firestore';
 import { loadGeoJSONLayersFromSnapshotDocs } from './geojsonStorage';
@@ -414,14 +419,16 @@ function normalizeTowerToken(raw: any): { canonicalId: string; displayName: stri
     };
   }
 
-  const m = str.match(/^(?:t(?:ower|wr|pk|apak)?[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+  const m = str.match(/^(?:(t(?:ower|wr|pk|apak)?|bp|tw|tiang|p(?:ole)?)[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
   if (m) {
-    const numVal = parseInt(m[1], 10);
+    const rawPrefix = (m[1] || '').toUpperCase();
+    const isBp = rawPrefix === 'BP';
+    const numVal = parseInt(m[2], 10);
     const numStr = String(isNaN(numVal) ? 0 : numVal);
-    const suffix = (m[2] || '').toUpperCase();
+    const suffix = (m[3] || '').toUpperCase();
     return {
-      canonicalId: `T.${numStr}${suffix}`,
-      displayName: `T.${numStr}${suffix}`,
+      canonicalId: isBp ? `BP.${numStr}${suffix}` : `T.${numStr}${suffix}`,
+      displayName: isBp ? `BP ${numStr}${suffix}` : `T.${numStr}${suffix}`,
       sortNum: numVal,
       suffix
     };
@@ -586,6 +593,208 @@ async function loadSignatureAsBase64(url: string, maxWidth: number = 400): Promi
  * Generates a beautiful, high-fidelity 4-page Formulir Inventarisasi PDF
  * based on the provided LandRecord, Project Name, and optional per-jalur PDF configuration.
  */
+async function resolveMatchedGeoForPdf(
+  record: LandRecord,
+  projectName: string,
+  effectiveProjectGeoJSONs?: any[],
+  activeProjectId?: string
+): Promise<BangkinangMatchedGeoContext> {
+  let polygonPoints: [number, number][] = [];
+  let geojsonData: any = null;
+  let matchedFeat: any = null;
+  let rotationDeg = 0;
+  let customMapping: any = null;
+  let candidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }[] = [];
+
+  try {
+    if (Array.isArray(effectiveProjectGeoJSONs) && effectiveProjectGeoJSONs.length > 0) {
+      effectiveProjectGeoJSONs.forEach((l: any) => {
+        if (l?.data && Array.isArray(l.data.features) && l.data.features.length > 0) {
+          candidateGeoJSONs.push({
+            id: l.id,
+            name: l.name,
+            type: l.type || 'bidang',
+            data: l.data,
+            fieldMapping: l.fieldMapping
+          });
+        }
+      });
+    } else if (cachedCandidateGeoJSONs && cachedCandidateGeoJSONs.length > 0 && !activeProjectId) {
+      candidateGeoJSONs = cachedCandidateGeoJSONs;
+    } else {
+      try {
+        const localLayers = JSON.parse(localStorage.getItem('local_geojson_layers') || '[]');
+        localLayers.forEach((l: any) => {
+          if (l.data && Array.isArray(l.data.features) && l.data.features.length > 0) {
+            const inferredType: 'bidang' | 'tower' | 'jalur' =
+              l.type === 'tower' || /tower|tapak/i.test(l.name || '') || /tower|tapak/i.test(l.id || '')
+                ? 'tower'
+                : l.type === 'jalur' || /jalur|as_tower|astower|row|koridor/i.test(l.name || '') || /jalur|as_tower|astower/i.test(l.id || '')
+                ? 'jalur'
+                : 'bidang';
+            candidateGeoJSONs.push({
+              id: l.id,
+              name: l.name,
+              type: inferredType,
+              data: l.data,
+              fieldMapping: l.fieldMapping
+            });
+          }
+        });
+      } catch {}
+
+      try {
+        const snap = await getDocs(collection(db, 'geojson_layers'));
+        const loadedDocs = await loadGeoJSONLayersFromSnapshotDocs(snap.docs);
+        loadedDocs.forEach(l => {
+          if (l && l.data && Array.isArray(l.data.features) && l.data.features.length > 0) {
+            const exists = candidateGeoJSONs.some(c => c.id && c.id === l.id && c.data?.features?.length >= l.data.features.length);
+            if (!exists) {
+              candidateGeoJSONs.push({
+                id: l.id,
+                name: l.name,
+                type: l.type || 'bidang',
+                data: l.data,
+                fieldMapping: l.fieldMapping
+              });
+            }
+          }
+        });
+      } catch {}
+    }
+
+    for (const candidate of candidateGeoJSONs) {
+      if (candidate.type !== 'bidang') continue;
+      const gData = candidate.data;
+      if (!gData || !Array.isArray(gData.features)) continue;
+      const cMapping = candidate.fieldMapping || customMapping;
+
+      const found = gData.features.find((f: any) => {
+        const props = f.properties;
+        if (!props) return false;
+        if (record.CODE) {
+          const recCodeNorm = String(record.CODE).trim().toUpperCase();
+          if (props.DRIVEN && String(props.DRIVEN).trim().toUpperCase() === recCodeNorm) return true;
+          if (props.CODE && String(props.CODE).trim().toUpperCase() === recCodeNorm) return true;
+          if (props.kode && String(props.kode).trim().toUpperCase() === recCodeNorm) return true;
+          if (props.KODE_BIDANG && String(props.KODE_BIDANG).trim().toUpperCase() === recCodeNorm) return true;
+        }
+        let featDesa = cMapping?.desa && props[cMapping.desa] !== undefined ? String(props[cMapping.desa] || '') : '';
+        let featSpan = cMapping?.span && props[cMapping.span] !== undefined ? String(props[cMapping.span] || '') : '';
+        let featNobid = cMapping?.nobid && props[cMapping.nobid] !== undefined ? String(props[cMapping.nobid] || '') : '';
+        if (!featDesa) featDesa = findPropInObj(props, ['desa', 'village', 'kelurahan', 'distrik', 'kecamatan', 'kabupaten']);
+        if (!featSpan) featSpan = findPropInObj(props, ['span', 'section', 'jalur', 'row', 'koridor', 'corridor']);
+        if (!featNobid) featNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'id', 'fid', 'objectid', 'nib']);
+
+        return isRecordMatched(String(featNobid), String(featDesa), String(featSpan), record.NOBID, record.DESA, record.SPAN);
+      });
+
+      if (found) {
+        matchedFeat = found;
+        geojsonData = gData;
+        customMapping = cMapping;
+        const geom = matchedFeat.geometry;
+        if (geom?.type === 'Polygon' && geom.coordinates?.[0]) {
+          polygonPoints = geom.coordinates[0];
+        } else if (geom?.type === 'MultiPolygon' && geom.coordinates?.[0]?.[0]) {
+          polygonPoints = geom.coordinates[0][0];
+        }
+
+        const props = matchedFeat.properties || {};
+        const userOffset = Number(props.userRotationOffset || props.rotasiOffset || cMapping?.rotasiOffset || 0);
+        const projCorr = Number(props.projectionCorrection || cMapping?.projectionCorrection || 0);
+        const activeSpanStr = record.SPAN || findPropInObj(props, ['span', 'section', 'jalur']) || '';
+        const targetEndpoints = parseSpanEndpoints(activeSpanStr);
+        const targetIds = new Set(targetEndpoints.map(e => e.canonicalId));
+
+        let pdfTowerCalcRotation: number | null = null;
+        const foundTowersMap = new Map<string, { name: string; canonicalId: string; sortNum: number; lng: number; lat: number }>();
+
+        if (targetIds.size > 0) {
+          for (const cand of candidateGeoJSONs) {
+            const isTowerLayer = cand.type === 'tower' || /tower|tapak|tw/i.test(cand.name || '') || /tower|tapak|tw/i.test(cand.id || '');
+            if (cand.type === 'bidang' && !isTowerLayer) continue;
+            const cData = cand.data;
+            if (!cData?.features) continue;
+            for (const f of cData.features) {
+              const fProps = f.properties || {};
+              const fGeom = f.geometry;
+              if (!fGeom?.coordinates) continue;
+              let ptLng = NaN, ptLat = NaN;
+              if (fGeom.type === 'Point' && fGeom.coordinates.length >= 2) {
+                ptLng = Number(fGeom.coordinates[0]);
+                ptLat = Number(fGeom.coordinates[1]);
+              } else if (fGeom.type === 'Polygon' || fGeom.type === 'MultiPolygon') {
+                const pts = fGeom.type === 'Polygon' ? (fGeom.coordinates[0] || []) : (fGeom.coordinates[0]?.[0] || []);
+                let sLng = 0, sLat = 0, cnt = 0;
+                pts.forEach((p: any) => {
+                  if (Array.isArray(p) && p.length >= 2) { sLng += Number(p[0]); sLat += Number(p[1]); cnt++; }
+                });
+                if (cnt > 0) { ptLng = sLng / cnt; ptLat = sLat / cnt; }
+              }
+              if (isNaN(ptLng) || isNaN(ptLat)) continue;
+              const vals: any[] = [];
+              if (cand.fieldMapping?.tower && fProps[cand.fieldMapping.tower] !== undefined) vals.push(fProps[cand.fieldMapping.tower]);
+              const expTw = findPropInObj(fProps, ['towernumb', 'tower_numb', 'tower', 'no_tower', 'id_tower', 'nomor_tower', 'tower_no', 'nama', 'namobj', 'name', 'label']);
+              if (expTw) vals.push(expTw);
+              if (vals.length === 0 && isTowerLayer) {
+                const np = findPropInObj(fProps, ['nomer', 'nomor']);
+                if (np) vals.push(np);
+              }
+              for (const rawVal of vals) {
+                const tok = normalizeTowerToken(rawVal);
+                if (tok && targetIds.has(tok.canonicalId) && !foundTowersMap.has(tok.canonicalId)) {
+                  foundTowersMap.set(tok.canonicalId, { name: tok.displayName, canonicalId: tok.canonicalId, sortNum: tok.sortNum, lng: ptLng, lat: ptLat });
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        const towersList = Array.from(foundTowersMap.values()).sort((a, b) =>
+          a.sortNum !== b.sortNum ? a.sortNum - b.sortNum : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        );
+        if (towersList.length >= 2) {
+          const merc1 = wgs84ToWebMercator(towersList[0].lat, towersList[0].lng);
+          const merc2 = wgs84ToWebMercator(towersList[towersList.length - 1].lat, towersList[towersList.length - 1].lng);
+          const dMercX = merc2.x - merc1.x;
+          const dMercY = merc2.y - merc1.y;
+          if (Math.abs(dMercX) > 1e-6 || Math.abs(dMercY) > 1e-6) {
+            pdfTowerCalcRotation = ((Math.atan2(dMercY, dMercX) * 180) / Math.PI + 360) % 360;
+          }
+        }
+
+        let geojsonBaseRotasi = 0;
+        const rotRaw =
+          cMapping?.rotasi && props[cMapping.rotasi] !== undefined
+            ? props[cMapping.rotasi]
+            : findPropInObj(props, ['rotate', 'rotasi', 'rotation', 'rotdetec', 'sudut', 'angle']);
+        const rotNum = parseFloat(String(rotRaw || '0'));
+        if (!isNaN(rotNum) && rotNum !== 0) {
+          geojsonBaseRotasi = ((360 - rotNum) % 360 + 360) % 360;
+        }
+
+        rotationDeg = pdfTowerCalcRotation !== null ? pdfTowerCalcRotation : geojsonBaseRotasi;
+        if (isNaN(rotationDeg)) rotationDeg = 0;
+        rotationDeg = ((rotationDeg + userOffset + projCorr) % 360 + 360) % 360;
+        break;
+      }
+    }
+  } catch (err) {
+    console.warn('Gagal resolve GeoJSON untuk Bangkinang-Petapahan PDF:', err);
+  }
+
+  return {
+    polygonPoints,
+    geojsonData,
+    matchedFeat,
+    rotationDeg,
+    customMapping,
+    candidateGeoJSONs
+  };
+}
+
 export async function generateInventoryPDF(
   record: LandRecord,
   projectName: string,
@@ -646,6 +855,44 @@ export async function generateInventoryPDF(
     record.TTD_KADES ? loadSignatureAsBase64(record.TTD_KADES) : Promise.resolve(''),
     record.CAP_DESA ? loadSignatureAsBase64(record.CAP_DESA) : Promise.resolve('')
   ]);
+
+  // Dedicated formal 4-page template specifically for Bangkinang-Petapahan (other projects stay on STANDARD untouched!)
+  const templateStyle = resolveInventoryTemplateStyle(pdfCfg, projectName);
+  if (templateStyle === 'BANGKINANG_PETAPAHAN') {
+    const bpPhotoUrls = [
+      record.LINK_DOKUMENTASI_BIDANG || '',
+      record.LINK_DOKUMENTASI_BIDANG_2 || '',
+      record.LINK_DOKUMENTASI_BIDANG_3 || '',
+      record.LINK_DOKUMENTASI_BIDANG_4 || ''
+    ];
+    const [geoContext, bpPhotoBase64s] = await Promise.all([
+      resolveMatchedGeoForPdf(record, projectName, effectiveProjectGeoJSONs, activeProjectId),
+      Promise.all(bpPhotoUrls.map(url => (url ? loadImageAsBase64(url, 950, false) : Promise.resolve(''))))
+    ]);
+
+    return await renderBangkinangPetapahanPDF({
+      doc,
+      record,
+      effectiveProjectTitle,
+      pdfCfg,
+      projectionId: options?.pdfConfig?.coordinateProjection || 'AUTO_UTM',
+      logos,
+      customLeftLogo,
+      customCenterLogo,
+      customRightLogo,
+      signatures: {
+        tim1: sigTim1,
+        tim2: sigTim2,
+        pemilik: sigPemilik,
+        saksi1: sigSaksi1,
+        saksi2: sigSaksi2,
+        kades: sigKades,
+        capDesa
+      },
+      photoBase64s: bpPhotoBase64s,
+      geoContext
+    });
+  }
 
   // Formatted date
   const today = new Date();

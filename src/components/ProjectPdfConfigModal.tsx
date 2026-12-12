@@ -20,7 +20,9 @@ import {
   type HeaderLayoutMode,
   type CoordinateProjectionId,
   type InventoryPhotoLayoutMode,
-  resolveInventoryPhotoLayout
+  type InventoryTemplateStyle,
+  resolveInventoryPhotoLayout,
+  resolveInventoryTemplateStyle
 } from '../types';
 import { getVendorPresetDefaults, resolveDriveOrUrlLogoToDataUrl } from '../lib/pdfGenerator';
 import {
@@ -139,9 +141,11 @@ export default function ProjectPdfConfigModal({
     const saved = project.inventoryPdfConfig;
     const base = getVendorPresetDefaults(saved?.vendorPreset || 'SURVEYOR_INDONESIA');
     const resolvedPhoto = resolveInventoryPhotoLayout(saved, project.name);
+    const resolvedTemplate = resolveInventoryTemplateStyle(saved, project.name);
     setConfig({
       ...base,
       ...(saved || {}),
+      templateStyle: saved?.templateStyle || resolvedTemplate,
       photoLayoutMode: saved?.photoLayoutMode || resolvedPhoto.mode,
       hidePhotoCaptions:
         typeof saved?.hidePhotoCaptions === 'boolean'
@@ -157,9 +161,10 @@ export default function ProjectPdfConfigModal({
     const presetDefaults = getVendorPresetDefaults(preset);
     setConfig(prev => ({
       ...presetDefaults,
-      // Preserve projection, photo layout & any uploaded custom logos when switching presets
+      // Preserve projection, template, photo layout & any uploaded custom logos when switching presets
       coordinateProjection: prev.coordinateProjection || presetDefaults.coordinateProjection,
       coordinateLabelOverride: prev.coordinateLabelOverride || '',
+      templateStyle: prev.templateStyle,
       photoLayoutMode: prev.photoLayoutMode,
       hidePhotoCaptions: prev.hidePhotoCaptions,
       headerLeftLogoUrl: preset === 'SURVEYOR_INDONESIA' ? '' : (prev.headerLeftLogoUrl || ''),
@@ -687,17 +692,61 @@ export default function ProjectPdfConfigModal({
             </div>
           </div>
 
-          {/* 4B. Tata Letak Foto Halaman 4 PDF (Per Jalur Proyek) */}
+          {/* 4B. Template Form Inventarisasi & Tata Letak Foto Halaman 4 PDF (Per Jalur Proyek) */}
           <div className="p-4 rounded-2xl bg-slate-950/60 border border-white/10 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs font-black text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
                 <Images className="w-4 h-4" />
-                Tata Letak Foto Dokumentasi (Halaman 4 Form Inventarisasi)
+                Template Form Inventarisasi &amp; Tata Letak Foto (Per Jalur)
               </div>
               <span className="text-[10px] text-slate-400">Berlaku khusus jalur ini</span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {(
+                [
+                  {
+                    id: 'STANDARD' as InventoryTemplateStyle,
+                    title: 'Template Standar Aplikasi',
+                    desc: 'Format standar proyek lain (header bergaris, tabel standar, footer halaman).'
+                  },
+                  {
+                    id: 'BANGKINANG_PETAPAHAN' as InventoryTemplateStyle,
+                    title: 'Format Formal Bangkinang – Petapahan',
+                    desc: 'Persis contoh owner: header biru muda, tanggal kanan atas, tabel TTD Pemilik di tengah, peta satelit + Koordinat A–D, & 4 foto 2×2 tanpa caption.'
+                  }
+                ]
+              ).map(tpl => {
+                const active = (config.templateStyle || 'STANDARD') === tpl.id;
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() =>
+                      setConfig(prev => ({
+                        ...prev,
+                        templateStyle: tpl.id,
+                        photoLayoutMode: tpl.id === 'BANGKINANG_PETAPAHAN' ? 'FOUR_GRID_2X2' : (prev.photoLayoutMode || 'THREE_INLINE'),
+                        hidePhotoCaptions: tpl.id === 'BANGKINANG_PETAPAHAN' ? true : prev.hidePhotoCaptions
+                      }))
+                    }
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
+                      active
+                        ? 'bg-sky-500/15 border-sky-400 text-white shadow-sm'
+                        : 'bg-slate-900/70 border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">{tpl.title}</span>
+                      {active && <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0" />}
+                    </div>
+                    <p className="text-[10px] text-slate-400 leading-snug">{tpl.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               {(
                 [
                   {

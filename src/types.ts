@@ -1126,6 +1126,8 @@ export type HeaderLayoutMode = 'THREE_LOGOS' | 'TWO_LOGOS_WITH_TEXT' | 'CUSTOM_T
 
 export type InventoryPhotoLayoutMode = 'THREE_INLINE' | 'FOUR_GRID_2X2';
 
+export type InventoryTemplateStyle = 'STANDARD' | 'BANGKINANG_PETAPAHAN';
+
 export interface InventoryFormPdfConfig {
   vendorPreset?: VendorHeaderPreset;
   headerMode?: HeaderLayoutMode;
@@ -1150,6 +1152,19 @@ export interface InventoryFormPdfConfig {
   coordinateLabelOverride?: string;
   photoLayoutMode?: InventoryPhotoLayoutMode;
   hidePhotoCaptions?: boolean;
+  templateStyle?: InventoryTemplateStyle;
+}
+
+export function resolveInventoryTemplateStyle(
+  pdfConfig?: InventoryFormPdfConfig | null,
+  projectName?: string | null
+): InventoryTemplateStyle {
+  if (pdfConfig?.templateStyle) return pdfConfig.templateStyle;
+  const upperName = String(projectName || '').toUpperCase();
+  if (upperName.includes('BANGKINANG') && upperName.includes('PETAPAHAN')) {
+    return 'BANGKINANG_PETAPAHAN';
+  }
+  return 'STANDARD';
 }
 
 export function resolveInventoryPhotoLayout(

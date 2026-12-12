@@ -249,6 +249,81 @@ export function formatProjectedCoordinate(
 }
 
 /**
+ * Formats a WGS84 (lng, lat) pair into the formal "X = 346724.13, Y = 9830278.05" style
+ * required by the Bangkinang-Petapahan Form Inventarisasi template.
+ * Uses the configured projection (defaulting to AUTO_UTM if unspecified so Riau / UTM 47N is exact!).
+ */
+export function formatProjectedXYFormal(
+  lng: number,
+  lat: number,
+  projectionId: CoordinateProjectionId = 'AUTO_UTM'
+): string {
+  if (projectionId === 'WGS84_DD') {
+    return `Lat = ${lat.toFixed(6)}, Lng = ${lng.toFixed(6)}`;
+  }
+  if (projectionId === 'WGS84_DMS') {
+    return `${formatDMS(lat, true)}, ${formatDMS(lng, false)}`;
+  }
+  if (projectionId === 'AUTO_UTM') {
+    const zone = Math.floor((lng + 180) / 6) + 1;
+    const isSouth = lat < 0;
+    const centralMeridianDeg = (zone - 1) * 6 - 180 + 3;
+    const { x, y } = projectTransverseMercator(
+      lng,
+      lat,
+      centralMeridianDeg,
+      UTM_K0,
+      FALSE_EASTING,
+      isSouth ? FALSE_NORTHING_SOUTH : 0
+    );
+    return `X = ${x.toFixed(2)}, Y = ${y.toFixed(2)}`;
+  }
+  const utmMatch = projectionId.match(/^UTM_(\d+)([NS])$/);
+  if (utmMatch) {
+    const zone = parseInt(utmMatch[1], 10);
+    const isSouth = utmMatch[2] === 'S';
+    const centralMeridianDeg = (zone - 1) * 6 - 180 + 3;
+    const { x, y } = projectTransverseMercator(
+      lng,
+      lat,
+      centralMeridianDeg,
+      UTM_K0,
+      FALSE_EASTING,
+      isSouth ? FALSE_NORTHING_SOUTH : 0
+    );
+    return `X = ${x.toFixed(2)}, Y = ${y.toFixed(2)}`;
+  }
+  const tm3Match = projectionId.match(/^TM3_(\d+)_([12])$/);
+  if (tm3Match) {
+    const utmZone = parseInt(tm3Match[1], 10);
+    const half = parseInt(tm3Match[2], 10);
+    const centralMeridianDeg = (utmZone - 1) * 6 - 180 + (half === 1 ? 1.5 : 4.5);
+    const { x, y } = projectTransverseMercator(
+      lng,
+      lat,
+      centralMeridianDeg,
+      TM3_K0,
+      TM3_FALSE_EASTING,
+      TM3_FALSE_NORTHING
+    );
+    return `X = ${x.toFixed(2)}, Y = ${y.toFixed(2)}`;
+  }
+  // Auto UTM fallback
+  const zone = Math.floor((lng + 180) / 6) + 1;
+  const isSouth = lat < 0;
+  const centralMeridianDeg = (zone - 1) * 6 - 180 + 3;
+  const { x, y } = projectTransverseMercator(
+    lng,
+    lat,
+    centralMeridianDeg,
+    UTM_K0,
+    FALSE_EASTING,
+    isSouth ? FALSE_NORTHING_SOUTH : 0
+  );
+  return `X = ${x.toFixed(2)}, Y = ${y.toFixed(2)}`;
+}
+
+/**
  * Converts WGS84 (longitude, latitude in degrees) to UTM planar meters (X, Y).
  * Automatically detects the UTM Zone based on longitude and hemisphere based on latitude.
  */
