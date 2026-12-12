@@ -665,10 +665,38 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   // Default Bangkinang-Petapahan (Riau) uses AUTO_UTM (Zone 47N) unless explicitly overridden in project PDF config
   const effectiveProjId: CoordinateProjectionId = projectionId || 'AUTO_UTM';
 
-  const firstCoordText =
-    uniquePolygonPts.length > 0
-      ? formatProjectedXYFormal(uniquePolygonPts[0][0], uniquePolygonPts[0][1], effectiveProjId)
-      : '-';
+  // Compute true polygon center point (area-weighted centroid, with vertex-average fallback) for Page 1 Row III.1
+  let centerPointText = '-';
+  if (uniquePolygonPts.length > 0) {
+    let cx = 0;
+    let cy = 0;
+    if (uniquePolygonPts.length >= 3) {
+      let signedArea2 = 0;
+      let sumX = 0;
+      let sumY = 0;
+      const n = uniquePolygonPts.length;
+      for (let i = 0; i < n; i++) {
+        const [x0, y0] = uniquePolygonPts[i];
+        const [x1, y1] = uniquePolygonPts[(i + 1) % n];
+        const cross = x0 * y1 - x1 * y0;
+        signedArea2 += cross;
+        sumX += (x0 + x1) * cross;
+        sumY += (y0 + y1) * cross;
+      }
+      if (Math.abs(signedArea2) > 1e-12) {
+        cx = sumX / (3 * signedArea2);
+        cy = sumY / (3 * signedArea2);
+      } else {
+        cx = uniquePolygonPts.reduce((acc, p) => acc + p[0], 0) / n;
+        cy = uniquePolygonPts.reduce((acc, p) => acc + p[1], 0) / n;
+      }
+    } else {
+      cx = uniquePolygonPts.reduce((acc, p) => acc + p[0], 0) / uniquePolygonPts.length;
+      cy = uniquePolygonPts.reduce((acc, p) => acc + p[1], 0) / uniquePolygonPts.length;
+    }
+    centerPointText = formatProjectedXYFormal(cx, cy, effectiveProjId);
+  }
+  const firstCoordText = centerPointText;
 
   const drawFittedLogo = (
     logoObj: { dataUrl: string; ratio: number },
