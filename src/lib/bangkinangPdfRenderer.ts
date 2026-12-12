@@ -111,6 +111,80 @@ function vertexIndexToLetter(index: number): string {
   return label;
 }
 
+function normalizeTowerLabelToken(raw: any): string | null {
+  if (raw === undefined || raw === null) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (/\bgi\b/i.test(str)) return str.replace(/\s+/g, ' ').toUpperCase();
+  const m = str.match(/^(?:(t(?:ower|wr|pk|apak)?|bp|tw|tiang|p(?:ole)?)[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+  if (m) {
+    const prefix = (m[1] || '').toUpperCase();
+    const numVal = parseInt(m[2], 10);
+    const numStr = String(isNaN(numVal) ? 0 : numVal);
+    const suffix = (m[3] || '').toUpperCase();
+    if (prefix === 'BP') return `BP ${numStr}${suffix}`;
+    if (prefix === 'TW') return `TW ${numStr}${suffix}`;
+    return `T.${numStr}${suffix}`;
+  }
+  return null;
+}
+
+function extractTowerLabelForPdf(props: Record<string, any> | undefined, fieldMapping?: any): string {
+  if (!props || typeof props !== 'object') return '';
+  const candidates: string[] = [];
+  const pushVal = (v: any) => {
+    if (v === undefined || v === null) return;
+    const s = String(v).trim();
+    if (s && !candidates.includes(s)) candidates.push(s);
+  };
+
+  if (fieldMapping?.tower && props[fieldMapping.tower] !== undefined) {
+    pushVal(props[fieldMapping.tower]);
+  }
+
+  const propKeys = Object.keys(props);
+  // 1. Explicit tower attributes (NEVER match desa/village/kecamatan/luas/tapak!)
+  const explicitKeys = [
+    'towernumb', 'tower_numb', 'no_tower', 'tower_no', 'notower',
+    'id_tower', 'nomor_tower', 'kode_tower', 'tower_id', 'no_twr', 'tower', 'twr'
+  ];
+  for (const k of explicitKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase() === k);
+    if (exact) pushVal(props[exact]);
+  }
+  for (const k of explicitKeys) {
+    const partial = propKeys.find(
+      pk => pk.toLowerCase().includes(k) && !/luas|tapak|jarak|tinggi|desa|village|kec|kab/i.test(pk)
+    );
+    if (partial) pushVal(props[partial]);
+  }
+
+  // 2. Exact secondary keys ONLY (never substring-match 'nama' against NAMA_DESA!)
+  const secondaryKeys = ['nomer', 'nomor', 'no', 'kode', 'label', 'namobj', 'nama', 'name'];
+  for (const k of secondaryKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase() === k);
+    if (exact) pushVal(props[exact]);
+  }
+
+  // Prefer the first candidate that parses as a real tower ID (BP 44, T.1, GI ...)
+  for (const val of candidates) {
+    const parsed = normalizeTowerLabelToken(val);
+    if (parsed) return parsed;
+  }
+
+  // Fallback: scan remaining non-location properties for explicit tower pattern (e.g. "BP 44", "T.15")
+  for (const pk of propKeys) {
+    if (/desa|village|kelurahan|kec|kab|prov|span|luas|ket|note|owner|pemilik/i.test(pk)) continue;
+    const val = props[pk];
+    if (typeof val === 'string' && /^(?:bp|t(?:ower|wr)?|tw)[\.\-_\s]*\d+[a-z]?$/i.test(val.trim())) {
+      const parsed = normalizeTowerLabelToken(val);
+      if (parsed) return parsed;
+    }
+  }
+
+  return candidates[0] || '';
+}
+
 function findPropFuzzy(props: Record<string, any> | undefined, candidates: string[]): string {
   if (!props) return '';
   const keys = Object.keys(props);
@@ -419,7 +493,7 @@ async function renderCogSketchMapCanvas(
             ctx.stroke();
           }
 
-          const twName = findPropFuzzy(f.properties, ['towernumb', 'tower_numb', 'tower', 'no_tower', 'nama', 'name']);
+          const twName = extractTowerLabelForPdf(f.properties, cand.fieldMapping);
           if (twName) {
             ctx.font = 'bold 17px sans-serif';
             ctx.textAlign = 'center';

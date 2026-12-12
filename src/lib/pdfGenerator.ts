@@ -2788,7 +2788,12 @@ export async function generateInventoryPDF(
                   doc.line(px - 2.2, py + 2.2, px + 2.2, py - 2.2);
                 }
 
-                const rawTw = findPropInObj(props, ['towernumb', 'tower_numb', 'tower', 'no_tower', 'nama', 'name', 'nomer']);
+                const mappedTw = cand.fieldMapping?.tower && props[cand.fieldMapping.tower] !== undefined
+                  ? String(props[cand.fieldMapping.tower]).trim()
+                  : '';
+                const explicitTw = findPropInObj(props, ['towernumb', 'tower_numb', 'no_tower', 'tower_no', 'notower', 'id_tower', 'nomor_tower', 'kode_tower', 'no_twr', 'tower', 'twr']);
+                const exactFallbackKey = Object.keys(props).find(pk => ['nomer', 'nomor', 'no', 'kode', 'label', 'namobj', 'nama', 'name'].includes(pk.toLowerCase()));
+                const rawTw = mappedTw || explicitTw || (exactFallbackKey ? String(props[exactFallbackKey] || '').trim() : '');
                 const tok = normalizeTowerToken(rawTw);
                 const twName = tok ? tok.displayName : (rawTw || 'Tower');
                 doc.setFont('helvetica', 'bold');
