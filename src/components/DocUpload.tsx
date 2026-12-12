@@ -5,7 +5,7 @@ import {
   FileDown, Cloud, PenTool, Trash2, Layers, FolderCheck, Image as ImageIcon,
   X, Archive, Zap, RefreshCw, Images
 } from 'lucide-react';
-import { type LandRecord, type InventoryFormPdfConfig } from '../types';
+import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryPhotoLayout } from '../types';
 import { 
   findOrCreateFolder, 
   uploadFileToDrive, 
@@ -51,6 +51,7 @@ type DocType =
   | 'Dokumentasi_Bidang'
   | 'Dokumentasi_Bidang_2'
   | 'Dokumentasi_Bidang_3'
+  | 'Dokumentasi_Bidang_4'
   | 'Wajah_Pemilik'
   | 'TTD_PEMILIK'
   | 'TTD_SAKSI_1'
@@ -196,13 +197,23 @@ export default function DocUpload({
     });
   };
 
+  // Resolve per-project photo layout (Bangkinang-Petapahan uses 4 field photos + separate selfie = 5 photo slots)
+  const photoLayout = useMemo(
+    () => resolveInventoryPhotoLayout(inventoryPdfConfig, activeProjectName),
+    [inventoryPdfConfig, activeProjectName]
+  );
+  const isFourPhotoMode = photoLayout.mode === 'FOUR_GRID_2X2';
+
   // Configuration for Category 1: Dokumentasi Lapangan dan Foto Warga
-  const photoSlots: DocTypeConfig[] = [
+  const photoSlots = useMemo<DocTypeConfig[]>(() => [
     { key: 'LINK_DOKUMENTASI_BIDANG', label: 'Foto Kondisi Bidang Lahan 1', description: 'Foto/Gambar (JPG, JPEG, PNG) atau PDF kondisi fisik bidang tanah lokasi 1.', docType: 'Dokumentasi_Bidang' },
     { key: 'LINK_DOKUMENTASI_BIDANG_2', label: 'Foto Kondisi Bidang Lahan 2', description: 'Foto/Gambar (JPG, JPEG, PNG) atau PDF kondisi fisik bidang tanah lokasi 2.', docType: 'Dokumentasi_Bidang_2' },
     { key: 'LINK_DOKUMENTASI_BIDANG_3', label: 'Foto Kondisi Bidang Lahan 3', description: 'Foto/Gambar (JPG, JPEG, PNG) atau PDF kondisi fisik bidang tanah lokasi 3.', docType: 'Dokumentasi_Bidang_3' },
-    { key: 'LINK_WAJAH_PEMILIK', label: 'Foto Wajah Pemilik / Patok', description: 'Foto/Gambar (JPG, JPEG, PNG) atau PDF wajah dari pemilik lahan / patok batas.', docType: 'Wajah_Pemilik' }
-  ];
+    ...(isFourPhotoMode
+      ? [{ key: 'LINK_DOKUMENTASI_BIDANG_4' as keyof LandRecord, label: 'Foto Kondisi Bidang Lahan 4', description: 'Foto/Gambar (JPG, JPEG, PNG) atau PDF kondisi fisik bidang tanah lokasi 4 (Form Inventarisasi 2×2).', docType: 'Dokumentasi_Bidang_4' as DocType }]
+      : []),
+    { key: 'LINK_WAJAH_PEMILIK', label: 'Foto Wajah Pemilik / Patok', description: 'Foto/Gambar (JPG, JPEG, PNG) atau PDF wajah dari pemilik lahan / patok batas (terpisah dari 4 foto bidang).', docType: 'Wajah_Pemilik' }
+  ], [isFourPhotoMode]);
 
   const signatureSlots: DocTypeConfig[] = [
     { key: 'TTD_PEMILIK', label: 'Tanda Tangan Pemilik / Pihak Berhak', description: 'Tanda tangan digital Warga / Ahli Waris Pihak Berhak (PNG Transparan).', docType: 'TTD_PEMILIK', isSignature: true },
@@ -236,7 +247,7 @@ export default function DocUpload({
 
   const allSlots = useMemo<DocTypeConfig[]>(
     () => [...photoSlots, ...berkasSlots, ...dokumenSlots],
-    []
+    [photoSlots]
   );
 
   const slotByDocType = useMemo(() => {
@@ -468,7 +479,7 @@ export default function DocUpload({
     } else if (overflow > 0) {
       setStatusMessage({
         type: 'success',
-        text: `${added} foto berhasil dimasukkan ke slot Foto Lapangan (maksimal 4 slot foto; ${overflow} file berlebih tidak dimasukkan). Cek preview lalu klik "Upload Semua".`
+        text: `${added} foto berhasil dimasukkan ke slot Foto Lapangan (maksimal ${photoSlots.length} slot foto; ${overflow} file berlebih tidak dimasukkan). Cek preview lalu klik "Upload Semua".`
       });
     } else if (added > 0) {
       setStatusMessage({
@@ -1164,7 +1175,7 @@ export default function DocUpload({
                   r.LINK_JUAL_BELI, r.LINK_KETERANGAN_WARIS, r.LINK_KUASA_WARIS,
                   r.LINK_SURAT_KUASA, r.LINK_KET_BEDA_NAMA, r.LINK_WAKAF,
                   r.LINK_KLAIM_TANAMAN, r.LINK_KLAIM_BANGUNAN, r.LINK_DOKUMEN_LAIN,
-                  r.LINK_DOKUMENTASI_BIDANG, r.LINK_DOKUMENTASI_BIDANG_2, r.LINK_DOKUMENTASI_BIDANG_3, r.LINK_WAJAH_PEMILIK,
+                  r.LINK_DOKUMENTASI_BIDANG, r.LINK_DOKUMENTASI_BIDANG_2, r.LINK_DOKUMENTASI_BIDANG_3, r.LINK_DOKUMENTASI_BIDANG_4, r.LINK_WAJAH_PEMILIK,
                   r.TTD_PEMILIK, r.TTD_SAKSI_1, r.TTD_SAKSI_2, r.TTD_TIM_1, r.TTD_TIM_2, r.TTD_KADES, r.CAP_DESA
                 ].filter(Boolean).length;
                 
@@ -1495,7 +1506,7 @@ export default function DocUpload({
                       </div>
                       <div className="min-w-0">
                         <p className="text-xs font-extrabold text-slate-900 dark:text-white">
-                          Pilih / Drag Banyak Foto Sekaligus (1–4 Foto)
+                          Pilih / Drag Banyak Foto Sekaligus (1–{photoSlots.length} Foto)
                         </p>
                         <p className="text-[11px] text-slate-600 dark:text-slate-400">
                           Otomatis mengisi slot Foto 1 → 2 → 3 → Wajah Pemilik yang masih kosong. Bisa diperiksa dulu sebelum upload.

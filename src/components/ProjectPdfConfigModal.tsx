@@ -10,14 +10,17 @@ import {
   RotateCcw,
   CheckCircle2,
   Sparkles,
-  Eye
+  Eye,
+  Images
 } from 'lucide-react';
 import {
   type ProjectConfig,
   type InventoryFormPdfConfig,
   type VendorHeaderPreset,
   type HeaderLayoutMode,
-  type CoordinateProjectionId
+  type CoordinateProjectionId,
+  type InventoryPhotoLayoutMode,
+  resolveInventoryPhotoLayout
 } from '../types';
 import { getVendorPresetDefaults, resolveDriveOrUrlLogoToDataUrl } from '../lib/pdfGenerator';
 import {
@@ -135,9 +138,15 @@ export default function ProjectPdfConfigModal({
     if (!project) return;
     const saved = project.inventoryPdfConfig;
     const base = getVendorPresetDefaults(saved?.vendorPreset || 'SURVEYOR_INDONESIA');
+    const resolvedPhoto = resolveInventoryPhotoLayout(saved, project.name);
     setConfig({
       ...base,
-      ...(saved || {})
+      ...(saved || {}),
+      photoLayoutMode: saved?.photoLayoutMode || resolvedPhoto.mode,
+      hidePhotoCaptions:
+        typeof saved?.hidePhotoCaptions === 'boolean'
+          ? saved.hidePhotoCaptions
+          : resolvedPhoto.hideCaptions
     });
     setUploadErr(null);
   }, [project]);
@@ -148,9 +157,11 @@ export default function ProjectPdfConfigModal({
     const presetDefaults = getVendorPresetDefaults(preset);
     setConfig(prev => ({
       ...presetDefaults,
-      // Preserve projection & any uploaded custom logos when switching presets
+      // Preserve projection, photo layout & any uploaded custom logos when switching presets
       coordinateProjection: prev.coordinateProjection || presetDefaults.coordinateProjection,
       coordinateLabelOverride: prev.coordinateLabelOverride || '',
+      photoLayoutMode: prev.photoLayoutMode,
+      hidePhotoCaptions: prev.hidePhotoCaptions,
       headerLeftLogoUrl: preset === 'SURVEYOR_INDONESIA' ? '' : (prev.headerLeftLogoUrl || ''),
       headerCenterLogoUrl: preset === 'SURVEYOR_INDONESIA' ? '' : (prev.headerCenterLogoUrl || ''),
       headerRightLogoUrl: preset === 'SURVEYOR_INDONESIA' ? '' : (prev.headerRightLogoUrl || ''),
@@ -674,6 +685,72 @@ export default function ProjectPdfConfigModal({
                 </p>
               </div>
             </div>
+          </div>
+
+          {/* 4B. Tata Letak Foto Halaman 4 PDF (Per Jalur Proyek) */}
+          <div className="p-4 rounded-2xl bg-slate-950/60 border border-white/10 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-black text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                <Images className="w-4 h-4" />
+                Tata Letak Foto Dokumentasi (Halaman 4 Form Inventarisasi)
+              </div>
+              <span className="text-[10px] text-slate-400">Berlaku khusus jalur ini</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {(
+                [
+                  {
+                    id: 'THREE_INLINE' as InventoryPhotoLayoutMode,
+                    title: '3 Foto Sejajar (1 Baris)',
+                    desc: 'Format standar proyek lain: 3 foto kondisi bidang sejajar horizontal.'
+                  },
+                  {
+                    id: 'FOUR_GRID_2X2' as InventoryPhotoLayoutMode,
+                    title: '4 Foto Grid 2×2 (Opsi B)',
+                    desc: 'Khusus proyek yang meminta 4 foto bidang (2 atas, 2 bawah). Foto Selfi tetap terpisah.'
+                  }
+                ]
+              ).map(opt => {
+                const active = (config.photoLayoutMode || 'THREE_INLINE') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      setConfig(prev => ({
+                        ...prev,
+                        photoLayoutMode: opt.id,
+                        hidePhotoCaptions: opt.id === 'FOUR_GRID_2X2' ? true : false
+                      }))
+                    }
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
+                      active
+                        ? 'bg-amber-500/15 border-amber-400 text-white shadow-sm'
+                        : 'bg-slate-900/70 border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">{opt.title}</span>
+                      {active && <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />}
+                    </div>
+                    <p className="text-[10px] text-slate-400 leading-snug">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <label className="flex items-center gap-2.5 pt-1 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(config.hidePhotoCaptions)}
+                onChange={(e) => setConfig(prev => ({ ...prev, hidePhotoCaptions: e.target.checked }))}
+                className="w-4 h-4 rounded border-white/20 bg-slate-900 accent-amber-500 cursor-pointer"
+              />
+              <span className="text-xs font-semibold text-slate-200">
+                Hilangkan tulisan caption di bawah masing-masing foto pada Halaman 4 PDF
+              </span>
+            </label>
           </div>
 
           {/* 5. Mini Live Preview */}

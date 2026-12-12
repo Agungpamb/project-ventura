@@ -10,7 +10,8 @@ import {
   type ProjectConfig,
   QC_JENIS_ALAS_HAK_OPTIONS,
   QC_PERALIHAN_HAK_OPTIONS,
-  computeQcAwalProgress
+  computeQcAwalProgress,
+  resolveInventoryPhotoLayout
 } from '../types';
 import { analyzeRecordPlantRepetition, consolidateRepeatedPlantsInRecord } from '../lib/parcelManagement';
 
@@ -462,8 +463,14 @@ export default function QCPanel({
   const hasPhotoInvLinks = Boolean(
     selectedRecord?.LINK_DOKUMENTASI_BIDANG ||
       selectedRecord?.LINK_DOKUMENTASI_BIDANG_2 ||
-      selectedRecord?.LINK_DOKUMENTASI_BIDANG_3
+      selectedRecord?.LINK_DOKUMENTASI_BIDANG_3 ||
+      selectedRecord?.LINK_DOKUMENTASI_BIDANG_4
   );
+  const activeProjectConfig = projects?.find(p => p.id === activeProjectId);
+  const isFourPhotoProject = resolveInventoryPhotoLayout(
+    activeProjectConfig?.inventoryPdfConfig,
+    activeProjectName || activeProjectConfig?.name
+  ).mode === 'FOUR_GRID_2X2';
   const hasDokPendukungLinks = Boolean(
     selectedRecord?.LINK_PERALIHAN_HAK ||
       selectedRecord?.LINK_JUAL_BELI ||
@@ -1412,6 +1419,9 @@ export default function QCPanel({
                       { label: 'Photo Inventarisasi 1', link: selectedRecord.LINK_DOKUMENTASI_BIDANG },
                       { label: 'Photo Inventarisasi 2', link: selectedRecord.LINK_DOKUMENTASI_BIDANG_2 },
                       { label: 'Photo Inventarisasi 3', link: selectedRecord.LINK_DOKUMENTASI_BIDANG_3 },
+                      ...(isFourPhotoProject || selectedRecord.LINK_DOKUMENTASI_BIDANG_4
+                        ? [{ label: 'Photo Inventarisasi 4', link: selectedRecord.LINK_DOKUMENTASI_BIDANG_4 }]
+                        : []),
                       ...(selectedRecord.LINK_PERALIHAN_HAK ? [{ label: 'Peralihan (Arsip)', link: selectedRecord.LINK_PERALIHAN_HAK }] : []),
                       { label: 'Jual-Beli / AJB', link: selectedRecord.LINK_JUAL_BELI },
                       { label: 'Keterangan Waris', link: selectedRecord.LINK_KETERANGAN_WARIS },

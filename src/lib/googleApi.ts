@@ -1127,7 +1127,7 @@ function doesDriveFileNameMatchDocTag(fileName: string, docTypeTag: string): boo
 
   if (cleanTag === 'DOKUMENTASI_BIDANG') {
     return (
-      (upper.startsWith('DOKUMENTASI_BIDANG_') && !/^DOKUMENTASI_BIDANG_[23](_|\.)/.test(upper)) ||
+      (upper.startsWith('DOKUMENTASI_BIDANG_') && !/^DOKUMENTASI_BIDANG_[234](_|\.)/.test(upper)) ||
       (upper.startsWith('BIDANG_1_') && !upper.startsWith('BIDANG_1_RAW_'))
     );
   }
@@ -1136,6 +1136,9 @@ function doesDriveFileNameMatchDocTag(fileName: string, docTypeTag: string): boo
   }
   if (cleanTag === 'DOKUMENTASI_BIDANG_3') {
     return upper.startsWith('DOKUMENTASI_BIDANG_3_') || upper.startsWith('BIDANG_3_');
+  }
+  if (cleanTag === 'DOKUMENTASI_BIDANG_4') {
+    return upper.startsWith('DOKUMENTASI_BIDANG_4_') || upper.startsWith('BIDANG_4_');
   }
   if (cleanTag === 'WAJAH_PEMILIK') {
     return upper.startsWith('WAJAH_PEMILIK_') || upper.startsWith('WAJAH_PATOK_');
@@ -1375,6 +1378,7 @@ export function getCategoryForDocType(docType: string): ParcelSubfolderCategory 
     dt.includes('BIDANG_1') || 
     dt.includes('BIDANG_2') || 
     dt.includes('BIDANG_3') || 
+    dt.includes('BIDANG_4') || 
     dt.includes('WAJAH') || 
     dt.includes('PATOK') || 
     dt.includes('DOKUMENTASI')

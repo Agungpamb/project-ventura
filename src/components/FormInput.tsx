@@ -17,7 +17,8 @@ import {
   isBuildingSlotOccupied,
   QC_JENIS_ALAS_HAK_OPTIONS,
   QC_PERALIHAN_HAK_OPTIONS,
-  computeQcAwalProgress
+  computeQcAwalProgress,
+  resolveInventoryPhotoLayout
 } from '../types';
 import DocUpload from './DocUpload';
 import DeleteParcelModal from './DeleteParcelModal';
@@ -3350,6 +3351,9 @@ export default function FormInput({
                       { label: 'Photo Inventarisasi 1', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG },
                       { label: 'Photo Inventarisasi 2', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_2 },
                       { label: 'Photo Inventarisasi 3', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_3 },
+                      ...(selectedEditRecord.LINK_DOKUMENTASI_BIDANG_4 || resolveInventoryPhotoLayout(inventoryPdfConfig, activeProjectName).mode === 'FOUR_GRID_2X2'
+                        ? [{ label: 'Photo Inventarisasi 4', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_4 }]
+                        : []),
                       { label: 'Dokumen Pendukung / Lainnya', link: selectedEditRecord.LINK_PERALIHAN_HAK || selectedEditRecord.LINK_JUAL_BELI || selectedEditRecord.LINK_KETERANGAN_WARIS || selectedEditRecord.LINK_DOKUMEN_LAIN }
                     ].map((item, idx) => (
                       <div key={idx} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-xs">

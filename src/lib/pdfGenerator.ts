@@ -2,7 +2,8 @@ import { jsPDF } from 'jspdf';
 import {
   type LandRecord,
   type InventoryFormPdfConfig,
-  type VendorHeaderPreset
+  type VendorHeaderPreset,
+  resolveInventoryPhotoLayout
 } from '../types';
 import { db } from './firebase';
 import { collection, getDocs } from 'firebase/firestore';
@@ -2769,15 +2770,26 @@ export async function generateInventoryPDF(
   });
 
 
+  // Resolve per-project photo layout (Bangkinang-Petapahan defaults to 4-photo 2x2 grid without captions; other projects stay 3-photo inline)
+  const photoLayout = resolveInventoryPhotoLayout(pdfCfg, projectName);
+  const isFourGrid = photoLayout.mode === 'FOUR_GRID_2X2';
+
   // Preload photo images asynchronously
-  const photoUrls = [
-    record.LINK_DOKUMENTASI_BIDANG || '',
-    record.LINK_DOKUMENTASI_BIDANG_2 || '',
-    record.LINK_DOKUMENTASI_BIDANG_3 || record.LINK_WAJAH_PEMILIK || ''
-  ];
+  const photoUrls = isFourGrid
+    ? [
+        record.LINK_DOKUMENTASI_BIDANG || '',
+        record.LINK_DOKUMENTASI_BIDANG_2 || '',
+        record.LINK_DOKUMENTASI_BIDANG_3 || '',
+        record.LINK_DOKUMENTASI_BIDANG_4 || ''
+      ]
+    : [
+        record.LINK_DOKUMENTASI_BIDANG || '',
+        record.LINK_DOKUMENTASI_BIDANG_2 || '',
+        record.LINK_DOKUMENTASI_BIDANG_3 || record.LINK_WAJAH_PEMILIK || ''
+      ];
 
   const photoBase64s = await Promise.all(
-    photoUrls.map(url => url ? loadImageAsBase64(url, 700, false) : Promise.resolve(''))
+    photoUrls.map(url => url ? loadImageAsBase64(url, isFourGrid ? 900 : 700, false) : Promise.resolve(''))
   );
 
   // ==========================================
@@ -2794,81 +2806,134 @@ export async function generateInventoryPDF(
     fontSize: 8, minFontSize: 6.0, fontStyle: 'normal', align: 'center', color: darkSlate
   });
 
-  // Large elegant container box for documentation photos (matching screenshot)
-  doc.setDrawColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-  doc.setLineWidth(0.35);
-  doc.setFillColor(255, 255, 255);
-  doc.rect(15, 45, 180, 110, 'FD');
+  const drawPhotoPlaceholderIcon = (px: number, py: number, w: number, h: number) => {
+    doc.setFillColor(241, 245, 249); // slate-100
+    doc.rect(px + 2, py + 2, w - 4, h - 4, 'F');
+    const cx = px + w / 2;
+    const cy = py + h / 2;
+    doc.setDrawColor(148, 163, 184);
+    doc.setLineWidth(0.4);
+    doc.circle(cx, cy, 3.5, 'S');
+    doc.rect(cx - 5.5, cy - 3, 11, 6, 'S');
+    doc.rect(cx - 2, cy - 4.5, 4, 1.5, 'S');
+  };
 
-  // Let's draw 3 beautiful landscape photo placeholder slots (matching the screenshot exactly)
-  const picW = 51;
-  const picH = 34;
-  const picY = 83; // vertically centered in the 110mm height box
-  const picGap = 8;
-  const picStartX = 15 + 10; // offset of 10mm inside the 180mm container
+  if (isFourGrid) {
+    // Large container box sized cleanly for 2x2 landscape photo grid on A4
+    const boxX = 15;
+    const boxY = 42;
+    const boxW = 180;
+    const boxH = 148;
+    doc.setDrawColor(darkSlate[0], darkSlate[1], darkSlate[2]);
+    doc.setLineWidth(0.35);
+    doc.setFillColor(255, 255, 255);
+    doc.rect(boxX, boxY, boxW, boxH, 'FD');
 
-  const photoLabels = [
-    'Foto Kondisi Bidang Lahan 1',
-    'Foto Kondisi Bidang Lahan 2',
-    'Foto Kondisi Bidang Lahan 3'
-  ];
+    const picW = 78;
+    const picH = 58;
+    const colGap = 8;
+    const rowGap = photoLayout.hideCaptions ? 10 : 14;
+    const totalGridW = picW * 2 + colGap;
+    const totalGridH = picH * 2 + rowGap;
+    const startX = boxX + (boxW - totalGridW) / 2;
+    const startY = boxY + (boxH - totalGridH) / 2;
 
-  for (let i = 0; i < 3; i++) {
-    const px = picStartX + i * (picW + picGap);
-    const photoData = photoBase64s[i];
-    
-    // Draw photo outer border
-    doc.setDrawColor(148, 163, 184); // slate-400
-    doc.setLineWidth(0.2);
-    doc.setFillColor(248, 250, 252); // slate-50
-    doc.rect(px, picY, picW, picH, 'FD');
+    const photoLabels4 = [
+      'Foto Kondisi Bidang Lahan 1',
+      'Foto Kondisi Bidang Lahan 2',
+      'Foto Kondisi Bidang Lahan 3',
+      'Foto Kondisi Bidang Lahan 4'
+    ];
 
-    if (photoData && photoData.startsWith('data:image/')) {
-      try {
-        // Embed the actual uploaded image inside the box!
-        doc.addImage(photoData, 'JPEG', px + 0.8, picY + 0.8, picW - 1.6, picH - 1.6, undefined, 'FAST');
-      } catch (err) {
-        console.warn(`Failed to add image ${i+1} to PDF:`, err);
-        // Fallback placeholder
-        doc.setFillColor(241, 245, 249);
-        doc.rect(px + 2, picY + 2, picW - 4, picH - 4, 'F');
+    for (let i = 0; i < 4; i++) {
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      const px = startX + col * (picW + colGap);
+      const py = startY + row * (picH + rowGap);
+      const photoData = photoBase64s[i];
 
-        const cx = px + picW / 2;
-        const cy = picY + picH / 2;
-        doc.setDrawColor(148, 163, 184);
-        doc.setLineWidth(0.4);
-        doc.circle(cx, cy, 3.5, 'S');
-        doc.rect(cx - 5.5, cy - 3, 11, 6, 'S');
-        doc.rect(cx - 2, cy - 4.5, 4, 1.5, 'S');
-      }
-    } else {
-      // Inner photo area placeholder
-      doc.setFillColor(241, 245, 249); // slate-100
-      doc.rect(px + 2, picY + 2, picW - 4, picH - 4, 'F');
-
-      // camera icon in center
-      const cx = px + picW / 2;
-      const cy = picY + picH / 2;
       doc.setDrawColor(148, 163, 184);
-      doc.setLineWidth(0.4);
-      doc.circle(cx, cy, 3.5, 'S');
-      doc.rect(cx - 5.5, cy - 3, 11, 6, 'S');
-      doc.rect(cx - 2, cy - 4.5, 4, 1.5, 'S');
+      doc.setLineWidth(0.25);
+      doc.setFillColor(248, 250, 252);
+      doc.rect(px, py, picW, picH, 'FD');
+
+      if (photoData && photoData.startsWith('data:image/')) {
+        try {
+          doc.addImage(photoData, 'JPEG', px + 0.8, py + 0.8, picW - 1.6, picH - 1.6, undefined, 'FAST');
+        } catch (err) {
+          console.warn(`Failed to add image ${i + 1} to PDF:`, err);
+          drawPhotoPlaceholderIcon(px, py, picW, picH);
+        }
+      } else {
+        drawPhotoPlaceholderIcon(px, py, picW, picH);
+      }
+
+      if (!photoLayout.hideCaptions) {
+        const cx = px + picW / 2;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7);
+        doc.setTextColor(71, 85, 105);
+        doc.text(photoLabels4[i], cx, py + picH + 5, { align: 'center' });
+      }
     }
 
-    // label
-    const cx = px + picW / 2;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(6.5);
-    doc.setTextColor(71, 85, 105);
-    doc.text(photoLabels[i], cx, picY + picH + 5, { align: 'center' });
-  }
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139);
+    doc.text('DOKUMENTASI INVENTARISASI LAPANGAN OLEH TIM BERSAMA', 105, boxY + boxH + 9, { align: 'center' });
+  } else {
+    // Default 3-photo horizontal container box (unchanged for all other projects)
+    doc.setDrawColor(darkSlate[0], darkSlate[1], darkSlate[2]);
+    doc.setLineWidth(0.35);
+    doc.setFillColor(255, 255, 255);
+    doc.rect(15, 45, 180, 110, 'FD');
 
-  // Draw some helpful descriptions
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(8);
-  doc.setTextColor(100, 116, 139);
-  doc.text('DOKUMENTASI INVENTARISASI LAPANGAN OLEH TIM BERSAMA', 105, 165, { align: 'center' });
+    const picW = 51;
+    const picH = 34;
+    const picY = 83;
+    const picGap = 8;
+    const picStartX = 15 + 10;
+
+    const photoLabels = [
+      'Foto Kondisi Bidang Lahan 1',
+      'Foto Kondisi Bidang Lahan 2',
+      'Foto Kondisi Bidang Lahan 3'
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const px = picStartX + i * (picW + picGap);
+      const photoData = photoBase64s[i];
+
+      doc.setDrawColor(148, 163, 184);
+      doc.setLineWidth(0.2);
+      doc.setFillColor(248, 250, 252);
+      doc.rect(px, picY, picW, picH, 'FD');
+
+      if (photoData && photoData.startsWith('data:image/')) {
+        try {
+          doc.addImage(photoData, 'JPEG', px + 0.8, picY + 0.8, picW - 1.6, picH - 1.6, undefined, 'FAST');
+        } catch (err) {
+          console.warn(`Failed to add image ${i + 1} to PDF:`, err);
+          drawPhotoPlaceholderIcon(px, picY, picW, picH);
+        }
+      } else {
+        drawPhotoPlaceholderIcon(px, picY, picW, picH);
+      }
+
+      if (!photoLayout.hideCaptions) {
+        const cx = px + picW / 2;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.5);
+        doc.setTextColor(71, 85, 105);
+        doc.text(photoLabels[i], cx, picY + picH + 5, { align: 'center' });
+      }
+    }
+
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139);
+    doc.text('DOKUMENTASI INVENTARISASI LAPANGAN OLEH TIM BERSAMA', 105, 165, { align: 'center' });
+  }
 
 
   // --- DYNAMIC PAGE NUMBERS LOOP ---

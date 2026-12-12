@@ -87,6 +87,7 @@ export interface LandRecord {
   LINK_DOKUMENTASI_BIDANG: string;
   LINK_DOKUMENTASI_BIDANG_2: string;
   LINK_DOKUMENTASI_BIDANG_3: string;
+  LINK_DOKUMENTASI_BIDANG_4?: string;
   LINK_WAJAH_PEMILIK: string;
   DRIVE_FOLDER_ID: string;
   
@@ -184,7 +185,7 @@ export const getSheetHeaders = (): string[] => {
     plantKeteranganHeaders.push(`KETERANGAN TANAMAN ${i}`);
   }
 
-  // Adding 15 QC Awal & Submission Workflow columns (indices 305..319) without shifting existing columns!
+  // Adding 15 QC Awal & Submission Workflow columns (indices 305..319) + 4th photo column (index 320) without shifting existing columns!
   const qcAwalHeaders: string[] = [
     "AJUKAN_QC",
     "DIAJUKAN_OLEH",
@@ -200,7 +201,8 @@ export const getSheetHeaders = (): string[] => {
     "BERKAS_FASUM",
     "STATUS_KELENGKAPAN_BERKAS",
     "PROGRES_BERKAS_PERSEN",
-    "KONSINYASI"
+    "KONSINYASI",
+    "LINK_DOKUMENTASI_BIDANG_4"
   ];
 
   return [...baseHeaders, ...buildingHeaders, ...plantHeaders, ...adminAndLinksHeaders, ...plantKeteranganHeaders, ...qcAwalHeaders];
@@ -258,7 +260,8 @@ export function computeQcAwalProgress(record: Partial<LandRecord>): QcAwalProgre
   const hasPhotoInvLink =
     hasVal(record.LINK_DOKUMENTASI_BIDANG) ||
     hasVal(record.LINK_DOKUMENTASI_BIDANG_2) ||
-    hasVal(record.LINK_DOKUMENTASI_BIDANG_3);
+    hasVal(record.LINK_DOKUMENTASI_BIDANG_3) ||
+    hasVal(record.LINK_DOKUMENTASI_BIDANG_4);
 
   const hasDokPendukungLink =
     hasVal(record.LINK_PERALIHAN_HAK) ||
@@ -560,7 +563,8 @@ export const recordToRow = (record: LandRecord): string[] => {
     record.BERKAS_FASUM || "-",
     record.STATUS_KELENGKAPAN_BERKAS || computedProgress.statusKelengkapan,
     record.PROGRES_BERKAS_PERSEN || computedProgress.percentLabel,
-    record.KONSINYASI || ""
+    record.KONSINYASI || "",
+    record.LINK_DOKUMENTASI_BIDANG_4 || ""
   );
 
   // Sanitize cells so Google Sheets API (50,000 char per cell limit) never rejects a row
@@ -763,6 +767,7 @@ export const rowToRecord = (row: any[], index?: number, headers?: any[]): LandRe
   record.STATUS_KELENGKAPAN_BERKAS = findColByHeader(['STATUS_KELENGKAPAN_BERKAS'], qcAwalStartIdx + 12);
   record.PROGRES_BERKAS_PERSEN = findColByHeader(['PROGRES_BERKAS_PERSEN'], qcAwalStartIdx + 13);
   record.KONSINYASI = findColByHeader(['KONSINYASI'], qcAwalStartIdx + 14);
+  record.LINK_DOKUMENTASI_BIDANG_4 = findColByHeader(['LINK_DOKUMENTASI_BIDANG_4'], qcAwalStartIdx + 15);
 
   // Automatically compact (shift-left) buildings and plants so any empty slots/gaps in the spreadsheet
   // are eliminated and all occupied plants + their keterangan align from slot #1 without holes
@@ -805,6 +810,7 @@ export const createEmptyRecord = (): LandRecord => {
     LINK_DOKUMENTASI_BIDANG: "",
     LINK_DOKUMENTASI_BIDANG_2: "",
     LINK_DOKUMENTASI_BIDANG_3: "",
+    LINK_DOKUMENTASI_BIDANG_4: "",
     LINK_WAJAH_PEMILIK: "",
     DRIVE_FOLDER_ID: "",
     BATAS_UTARA: "",
@@ -1118,6 +1124,8 @@ export type VendorHeaderPreset = 'SURVEYOR_INDONESIA' | 'PLN' | 'VENTURA' | 'CUS
 
 export type HeaderLayoutMode = 'THREE_LOGOS' | 'TWO_LOGOS_WITH_TEXT' | 'CUSTOM_TEXT_ONLY';
 
+export type InventoryPhotoLayoutMode = 'THREE_INLINE' | 'FOUR_GRID_2X2';
+
 export interface InventoryFormPdfConfig {
   vendorPreset?: VendorHeaderPreset;
   headerMode?: HeaderLayoutMode;
@@ -1140,6 +1148,38 @@ export interface InventoryFormPdfConfig {
   footerLeftPrefix?: string;
   coordinateProjection?: CoordinateProjectionId;
   coordinateLabelOverride?: string;
+  photoLayoutMode?: InventoryPhotoLayoutMode;
+  hidePhotoCaptions?: boolean;
+}
+
+export function resolveInventoryPhotoLayout(
+  pdfConfig?: InventoryFormPdfConfig | null,
+  projectName?: string | null
+): {
+  mode: InventoryPhotoLayoutMode;
+  photoCount: 3 | 4;
+  hideCaptions: boolean;
+  isAutoBangkinangPetapahan: boolean;
+} {
+  const upperName = String(projectName || '').toUpperCase();
+  const isBangkinangPetapahan =
+    upperName.includes('BANGKINANG') && upperName.includes('PETAPAHAN');
+
+  const mode: InventoryPhotoLayoutMode =
+    pdfConfig?.photoLayoutMode ||
+    (isBangkinangPetapahan ? 'FOUR_GRID_2X2' : 'THREE_INLINE');
+
+  const hideCaptions =
+    typeof pdfConfig?.hidePhotoCaptions === 'boolean'
+      ? pdfConfig.hidePhotoCaptions
+      : mode === 'FOUR_GRID_2X2';
+
+  return {
+    mode,
+    photoCount: mode === 'FOUR_GRID_2X2' ? 4 : 3,
+    hideCaptions,
+    isAutoBangkinangPetapahan: isBangkinangPetapahan && !pdfConfig?.photoLayoutMode
+  };
 }
 
 export interface ProjectConfig {
