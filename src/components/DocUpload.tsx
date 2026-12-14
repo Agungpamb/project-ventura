@@ -1648,10 +1648,18 @@ export default function DocUpload({
               {activeCategoryTab === '2. Berkas' && (
                 <div className="space-y-3 animate-fadeIn max-h-[460px] overflow-y-auto pr-2 scrollbar-thin">
                   <div className="border-b border-slate-200 dark:border-white/5 pb-1 mb-2">
-                    <span className="text-xs font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-wider">Subfolder: 2. Berkas (KTP, KK, Alas Hak, Surat Kuasa, Waris, dsb.)</span>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">Menyimpan seluruh dokumen identitas kependudukan, sertipikat/alas hak, serta dokumen peralihan hak.</p>
+                    <span className="text-xs font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-wider">
+                      {embedded
+                        ? 'Subfolder: 2. Berkas (KK, Alas Hak, Surat Kuasa, Waris, dsb.)'
+                        : 'Subfolder: 2. Berkas (KTP, KK, Alas Hak, Surat Kuasa, Waris, dsb.)'}
+                    </span>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      {embedded
+                        ? 'Menyimpan KK, sertipikat/alas hak, serta dokumen peralihan hak (untuk unggah KTP & OCR, gunakan panel Upload KTP di bagian paling atas Tab 1).'
+                        : 'Menyimpan seluruh dokumen identitas kependudukan, sertipikat/alas hak, serta dokumen peralihan hak.'}
+                    </p>
                   </div>
-                  {berkasSlots.map(renderSlot)}
+                  {(embedded ? berkasSlots.filter(s => s.docType !== 'KTP') : berkasSlots).map(renderSlot)}
                 </div>
               )}
 
