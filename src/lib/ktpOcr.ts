@@ -1,0 +1,703 @@
+/**
+ * Modular Indonesian e-KTP OCR Engine & Google Drive Streaming Helper.
+ *
+ * Currently runs 100% locally in the browser using Tesseract.js with:
+ *  - Blue-background e-KTP suppression (Red-channel weighted grayscale + contrast stretch)
+ *  - User-controlled 90° rotation before recognition
+ *  - PDF first-page rasterization via pdfjs-dist (supports JPG, PNG, WebP, and PDF KTPs)
+ *  - Indonesian e-KTP structured field parser + Dukcapil 16-digit NIK -> DOB/Gender cross-verification
+ *
+ * Designed modularly (`engine: 'tesseract' | 'gemini'`) so a future Gemini/OpenRouter endpoint
+ * can be plugged in without changing UI components.
+ */
+
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+// Ensure pdf.js worker is initialized for PDF KTP previews & OCR
+if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
+}
+
+export type KtpOcrEngine = 'tesseract' | 'gemini';
+
+export interface KtpParsedFields {
+  NIK: string;
+  NAMA: string;
+  TTL: string;
+  JENIS_KELAMIN: '' | 'Laki-laki' | 'Perempuan';
+  PEKERJAAN: string;
+  ALAMAT_KTP_BARIS_1: string; // Alamat + RT/RW
+  ALAMAT_KTP_BARIS_2: string; // Desa / Kelurahan
+  ALAMAT_KTP_BARIS_3: string; // Kecamatan
+  ALAMAT_KTP_BARIS_4: string; // Kabupaten & Provinsi
+}
+
+export interface KtpOcrResult {
+  engine: KtpOcrEngine;
+  fields: KtpParsedFields;
+  rawText: string;
+  confidence: number; // 0..100
+  durationMs: number;
+  detectedFieldCount: number;
+  nikVerified: boolean;
+}
+
+export interface KtpOcrProgress {
+  status: string;
+  progress: number; // 0..100
+}
+
+export interface DriveFilePreviewResult {
+  imageUrl: string; // Object URL or Data URL ready for <img> & OCR
+  isPdf: boolean;
+  mimeType: string;
+  shouldRevoke: boolean;
+}
+
+/**
+ * Extract Google Drive File ID from standard Drive sharing/view/uc URLs.
+ */
+export function extractDriveFileIdFromLink(url?: string | null): string | null {
+  if (!url) return null;
+  const trimmed = String(url).trim();
+  if (!trimmed) return null;
+  // Ignore folder links
+  if (/\/folders\//i.test(trimmed)) return null;
+
+  const patterns = [
+    /\/file\/d\/([a-zA-Z0-9_-]{15,})/i,
+    /[?&]id=([a-zA-Z0-9_-]{15,})/i,
+    /\/d\/([a-zA-Z0-9_-]{15,})/i
+  ];
+  for (const re of patterns) {
+    const m = trimmed.match(re);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+/**
+ * Render the first page of a PDF Blob/File into a high-resolution PNG Data URL.
+ */
+export async function renderPdfBlobToImageDataUrl(blob: Blob, scale = 2.4): Promise<string> {
+  const arrayBuffer = await blob.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
+  const pdf = await loadingTask.promise;
+  try {
+    const page = await pdf.getPage(1);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D tidak tersedia untuk merender PDF KTP.');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+    return canvas.toDataURL('image/png', 0.95);
+  } finally {
+    try {
+      await loadingTask.destroy();
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+/**
+ * Convert a local File (JPG/PNG/WebP/PDF) into an image URL ready for preview & OCR.
+ */
+export async function prepareLocalKtpPreview(file: File): Promise<DriveFilePreviewResult> {
+  const isPdf =
+    file.type === 'application/pdf' ||
+    file.name.toLowerCase().endsWith('.pdf');
+
+  if (isPdf) {
+    const dataUrl = await renderPdfBlobToImageDataUrl(file, 2.4);
+    return {
+      imageUrl: dataUrl,
+      isPdf: true,
+      mimeType: 'application/pdf',
+      shouldRevoke: false
+    };
+  }
+
+  const objUrl = URL.createObjectURL(file);
+  return {
+    imageUrl: objUrl,
+    isPdf: false,
+    mimeType: file.type || 'image/jpeg',
+    shouldRevoke: true
+  };
+}
+
+/**
+ * Stream a KTP file directly from Google Drive using the authenticated user's OAuth token.
+ * Zero Firebase storage/bandwidth usage!
+ */
+export async function fetchDriveKtpPreview(
+  driveUrl: string,
+  accessToken: string,
+  signal?: AbortSignal
+): Promise<DriveFilePreviewResult> {
+  const fileId = extractDriveFileIdFromLink(driveUrl);
+  if (!fileId) {
+    throw new Error('Link Google Drive KTP tidak memuat File ID yang valid.');
+  }
+  if (!accessToken || accessToken === 'GUEST_BYPASS') {
+    throw new Error('Token Google Drive diperlukan untuk menampilkan preview KTP langsung.');
+  }
+
+  const endpoint = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+  const resp = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal
+  });
+
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      throw new Error('Sesi Google Drive kedaluwarsa. Klik Perbarui Sesi Google untuk melihat KTP.');
+    }
+    if (resp.status === 404 || resp.status === 403) {
+      throw new Error('File KTP tidak dapat diakses di Google Drive (izin terbatas atau file terhapus).');
+    }
+    throw new Error(`Gagal memuat KTP dari Google Drive (HTTP ${resp.status}).`);
+  }
+
+  const blob = await resp.blob();
+  const contentType = (resp.headers.get('content-type') || blob.type || '').toLowerCase();
+
+  // Sniff PDF magic bytes (%PDF) in case Drive returns application/octet-stream
+  let isPdf = contentType.includes('pdf');
+  if (!isPdf && blob.size >= 4) {
+    try {
+      const head = await blob.slice(0, 5).text();
+      if (head.startsWith('%PDF')) isPdf = true;
+    } catch {
+      // ignore sniff failure
+    }
+  }
+
+  if (isPdf) {
+    const dataUrl = await renderPdfBlobToImageDataUrl(blob, 2.4);
+    return {
+      imageUrl: dataUrl,
+      isPdf: true,
+      mimeType: 'application/pdf',
+      shouldRevoke: false
+    };
+  }
+
+  const objUrl = URL.createObjectURL(blob);
+  return {
+    imageUrl: objUrl,
+    isPdf: false,
+    mimeType: contentType || 'image/jpeg',
+    shouldRevoke: true
+  };
+}
+
+/**
+ * Load an image URL into an HTMLImageElement.
+ */
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Gagal memuat gambar KTP untuk proses OCR.'));
+    img.src = src;
+  });
+}
+
+/**
+ * Preprocess an Indonesian e-KTP image on an offscreen canvas:
+ *  1. Applies user rotation (0 / 90 / 180 / 270 deg)
+ *  2. Normalizes scale to ~1600px long side (ideal ~300 DPI for Tesseract)
+ *  3. Suppresses the cyan/blue e-KTP background by heavily weighting the Red channel
+ *     (blue card background has high B & G, low-to-mid R, whereas black ink has low R, G, B)
+ *  4. Applies percentile contrast stretching (2%..92%) so text stands out sharply without
+ *     destroying strokes under uneven phone camera lighting.
+ */
+async function preprocessKtpImageForOcr(
+  imageUrl: string,
+  rotationDeg = 0
+): Promise<HTMLCanvasElement> {
+  const img = await loadHtmlImage(imageUrl);
+  const normRot = ((rotationDeg % 360) + 360) % 360;
+  const swapDims = normRot === 90 || normRot === 270;
+
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+  const rotW = swapDims ? srcH : srcW;
+  const rotH = swapDims ? srcW : srcH;
+
+  // Target ~1600px on the longest side (keeps OCR fast while razor-sharp)
+  const longest = Math.max(rotW, rotH, 1);
+  const scale = longest < 1200 ? Math.min(2.2, 1600 / longest) : longest > 2000 ? 1800 / longest : 1;
+
+  const outW = Math.max(1, Math.round(rotW * scale));
+  const outH = Math.max(1, Math.round(rotH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas 2D tidak tersedia.');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.save();
+  ctx.translate(outW / 2, outH / 2);
+  ctx.rotate((normRot * Math.PI) / 180);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(
+    img,
+    (-srcW * scale) / 2,
+    (-srcH * scale) / 2,
+    srcW * scale,
+    srcH * scale
+  );
+  ctx.restore();
+
+  // Blue-background suppression + contrast stretch
+  const imageData = ctx.getImageData(0, 0, outW, outH);
+  const data = imageData.data;
+  const pixelCount = outW * outH;
+  const gray = new Uint8Array(pixelCount);
+  const hist = new Uint32Array(256);
+
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    // Red-channel weighted luminance makes cyan/blue KTP background much brighter than black text
+    let v = Math.round(0.65 * r + 0.25 * g + 0.10 * b);
+    // Boost pixels that are strongly bluish/cyan (typical e-KTP background)
+    if (b > r + 18 && g > r + 8) {
+      v = Math.min(255, v + 32);
+    }
+    gray[p] = v;
+    hist[v]++;
+  }
+
+  // Find 2nd and 90th percentile for robust contrast stretch
+  const lowTarget = Math.floor(pixelCount * 0.02);
+  const highTarget = Math.floor(pixelCount * 0.90);
+  let acc = 0;
+  let lowVal = 0;
+  let highVal = 255;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= lowTarget) {
+      lowVal = v;
+      break;
+    }
+  }
+  acc = 0;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc >= highTarget) {
+      highVal = v;
+      break;
+    }
+  }
+
+  const range = Math.max(24, highVal - lowVal);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    let norm = ((gray[p] - lowVal) * 255) / range;
+    if (norm < 0) norm = 0;
+    if (norm > 255) norm = 255;
+    // Mild S-curve gamma to darken ink strokes & whiten background
+    const c = norm < 135 ? Math.max(0, norm * 0.82) : Math.min(255, 135 + (norm - 135) * 1.18);
+    const out = Math.round(c);
+    data[i] = out;
+    data[i + 1] = out;
+    data[i + 2] = out;
+    data[i + 3] = 255;
+  }
+
+  ctx.putImageData(imageData, 0, 0);
+  return canvas;
+}
+
+/**
+ * Fix common OCR character confusions inside numeric strings (NIK, dates, RT/RW).
+ */
+function fixOcrDigits(str: string): string {
+  return str
+    .replace(/[OoQqDd]/g, '0')
+    .replace(/[IiLl|!]/g, '1')
+    .replace(/[Zz]/g, '2')
+    .replace(/[Ss$]/g, '5')
+    .replace(/[Gb]/g, '6')
+    .replace(/[B]/g, '8')
+    .replace(/[g]/g, '9')
+    .replace(/[^0-9]/g, '');
+}
+
+/**
+ * Extract Date of Birth (DD-MM-YYYY) and Gender from a valid 16-digit Indonesian NIK.
+ * Dukcapil rule: digits 7-8 = DD (+40 if female), 9-10 = MM, 11-12 = YY.
+ */
+function decodeIndonesianNik(nik: string): {
+  valid: boolean;
+  dobFormatted: string;
+  gender: '' | 'Laki-laki' | 'Perempuan';
+} {
+  if (!/^\d{16}$/.test(nik)) {
+    return { valid: false, dobFormatted: '', gender: '' };
+  }
+  const rawDay = parseInt(nik.slice(6, 8), 10);
+  const month = parseInt(nik.slice(8, 10), 10);
+  const yy = parseInt(nik.slice(10, 12), 10);
+
+  if (month < 1 || month > 12) {
+    return { valid: false, dobFormatted: '', gender: '' };
+  }
+
+  let day = rawDay;
+  let gender: '' | 'Laki-laki' | 'Perempuan' = '';
+  if (rawDay >= 41 && rawDay <= 71) {
+    day = rawDay - 40;
+    gender = 'Perempuan';
+  } else if (rawDay >= 1 && rawDay <= 31) {
+    gender = 'Laki-laki';
+  } else {
+    return { valid: false, dobFormatted: '', gender: '' };
+  }
+
+  const currentYear = new Date().getFullYear();
+  const maxAdult2000Yy = (currentYear - 16) % 100;
+  const fullYear = yy <= maxAdult2000Yy ? 2000 + yy : 1900 + yy;
+  const dobFormatted = `${String(day).padStart(2, '0')}-${String(month).padStart(2, '0')}-${fullYear}`;
+
+  return { valid: true, dobFormatted, gender };
+}
+
+function cleanFieldValue(raw: string): string {
+  return raw
+    .replace(/^[\s:;=\-._|[\](){}"']+/, '')
+    .replace(/[\s|[\]{}"'_]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanNameValue(raw: string): string {
+  return cleanFieldValue(raw)
+    .replace(/[^A-Za-z0-9\s.'`,-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
+
+function extractValueAfterLabel(line: string, labelPattern: RegExp): string {
+  const cleaned = line.replace(labelPattern, '');
+  return cleanFieldValue(cleaned);
+}
+
+/**
+ * Parse raw OCR text from an Indonesian e-KTP into structured LandRecord identity fields.
+ */
+export function parseIndonesianKtpText(rawText: string): {
+  fields: KtpParsedFields;
+  nikVerified: boolean;
+} {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map(l => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  let nik = '';
+  let nama = '';
+  let ttlRaw = '';
+  let jenisKelamin: '' | 'Laki-laki' | 'Perempuan' = '';
+  let alamat = '';
+  let rtRw = '';
+  let kelDesa = '';
+  let kecamatan = '';
+  let pekerjaan = '';
+  let provinsi = '';
+  let kabKota = '';
+
+  // 1. Header lines (PROVINSI & KABUPATEN/KOTA)
+  for (let i = 0; i < Math.min(lines.length, 6); i++) {
+    const line = lines[i];
+    if (!provinsi && /PROV(?:INSI)?\b/i.test(line)) {
+      provinsi = cleanNameValue(line.replace(/.*PROV(?:INSI)?\b/i, ''));
+    } else if (!kabKota && /(KABUPATEN|KAB\.?|KOTA)\b/i.test(line)) {
+      const m = line.match(/(KABUPATEN|KAB\.?|KOTA)\s+(.+)/i);
+      if (m) {
+        const prefix = m[1].toUpperCase().startsWith('KOTA') ? 'KOTA' : 'KAB.';
+        const body = cleanNameValue(m[2]);
+        if (body) kabKota = `${prefix} ${body}`;
+      }
+    }
+  }
+
+  // 2. NIK extraction (explicit NIK label first, then fallback to 16-digit candidate line)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/\bN[I1L]K\b/i.test(line)) {
+      const after = line.replace(/.*\bN[I1L]K\b/i, '');
+      const digits = fixOcrDigits(after);
+      if (digits.length >= 16) {
+        nik = digits.slice(0, 16);
+        break;
+      }
+      // Sometimes NIK digits appear on the next line
+      if (i + 1 < lines.length) {
+        const nextDigits = fixOcrDigits(lines[i + 1]);
+        if (nextDigits.length >= 16) {
+          nik = nextDigits.slice(0, 16);
+          break;
+        }
+      }
+      if (digits.length >= 12 && !nik) {
+        nik = digits;
+      }
+    }
+  }
+
+  if (nik.length < 16) {
+    for (const line of lines) {
+      // Look for contiguous token(s) forming 16 digits
+      const tokens = line.split(/\s+/);
+      for (const tok of tokens) {
+        if (tok.length >= 14 && tok.length <= 20) {
+          const d = fixOcrDigits(tok);
+          if (d.length === 16) {
+            nik = d;
+            break;
+          }
+        }
+      }
+      if (nik.length === 16) break;
+      const allD = fixOcrDigits(line);
+      if (allD.length === 16) {
+        nik = allD;
+        break;
+      }
+    }
+  }
+
+  // 3. Labeled field extraction
+  const isAnyFieldLabel = (line: string) =>
+    /^(N[I1L]K|Nama|Tempat|Tgl|Jenis\s*Kel|Gol\.?\s*Dar|Alamat|RT\s*\/?\s*RW|Kel\s*\/?\s*Desa|Desa|Kecamatan|Agama|Status|Pekerjaan|Kewarganegaraan|Berlaku)/i.test(
+      line.replace(/^[^A-Za-z]+/, '')
+    );
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+
+    if (!nama && /\bNama\b/i.test(line) && !/Berlaku/i.test(line)) {
+      let val = extractValueAfterLabel(line, /^.*?\bNama\b/i);
+      if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
+        val = nextLine;
+      }
+      // Strip stray Gol. Darah or trailing noise
+      val = val.replace(/\bGol\.?\s*Darah.*$/i, '').trim();
+      nama = cleanNameValue(val);
+    } else if (!ttlRaw && /(Tempat\s*\/?\s*Tgl\.?\s*Lahir|Tempat.*Lahir|Tgl\.?\s*Lahir)/i.test(line)) {
+      let val = extractValueAfterLabel(line, /^.*?(Tempat\s*\/?\s*Tgl\.?\s*Lahir|Tempat.*?Lahir|Tgl\.?\s*Lahir)/i);
+      if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
+        val = nextLine;
+      }
+      ttlRaw = cleanFieldValue(val);
+    } else if (!jenisKelamin && /Jenis\s*Kel/i.test(line)) {
+      const val = extractValueAfterLabel(line, /^.*?Jenis\s*Kel[a-z]*/i);
+      if (/PEREMP|WANITA|PRMP/i.test(val)) {
+        jenisKelamin = 'Perempuan';
+      } else if (/LAK|PRIA/i.test(val)) {
+        jenisKelamin = 'Laki-laki';
+      }
+    } else if (!alamat && /\bAlamat\b/i.test(line)) {
+      let val = extractValueAfterLabel(line, /^.*?\bAlamat\b/i);
+      if (nextLine && !isAnyFieldLabel(nextLine) && !/RT\s*\/?\s*RW/i.test(nextLine) && nextLine.length <= 45) {
+        val = val ? `${val} ${cleanFieldValue(nextLine)}` : cleanFieldValue(nextLine);
+      }
+      alamat = cleanNameValue(val);
+    } else if (!rtRw && /\bR[T7]\s*\/?\s*RW\b/i.test(line)) {
+      const val = extractValueAfterLabel(line, /^.*?\bR[T7]\s*\/?\s*RW\b/i);
+      const m = val.match(/([0-9OoIl|]{1,3})\s*[\/\-\s.,]+\s*([0-9OoIl|]{1,3})/);
+      if (m) {
+        const rt = fixOcrDigits(m[1]).padStart(3, '0');
+        const rw = fixOcrDigits(m[2]).padStart(3, '0');
+        if (rt && rw) rtRw = `RT ${rt}/RW ${rw}`;
+      } else {
+        const digits = fixOcrDigits(val);
+        if (digits.length === 6) {
+          rtRw = `RT ${digits.slice(0, 3)}/RW ${digits.slice(3, 6)}`;
+        }
+      }
+    } else if (!kelDesa && /(Kel\s*\/?\s*Desa|Kelurahan|Desa)\b/i.test(line) && !/PROV/i.test(line)) {
+      let val = extractValueAfterLabel(line, /^.*?(Kel\s*\/?\s*Desa|Kelurahan|Desa)\b/i);
+      if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
+        val = nextLine;
+      }
+      kelDesa = cleanNameValue(val);
+    } else if (!kecamatan && /\bKecamatan\b/i.test(line)) {
+      let val = extractValueAfterLabel(line, /^.*?\bKecamatan\b/i);
+      if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
+        val = nextLine;
+      }
+      kecamatan = cleanNameValue(val);
+    } else if (!pekerjaan && /\bPekerjaan\b/i.test(line)) {
+      let val = extractValueAfterLabel(line, /^.*?\bPekerjaan\b/i);
+      if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
+        val = nextLine;
+      }
+      val = val.replace(/\b(WNI|SEUMUR\s*HIDUP).*$/i, '').trim();
+      pekerjaan = cleanNameValue(val);
+    }
+  }
+
+  // Fallback gender detection anywhere in text
+  if (!jenisKelamin) {
+    if (/\bPEREMPUAN\b/i.test(rawText)) jenisKelamin = 'Perempuan';
+    else if (/\bLAKI\s*-?\s*LAKI\b/i.test(rawText)) jenisKelamin = 'Laki-laki';
+  }
+
+  // 4. Cross-verify DOB & Gender using Dukcapil 16-digit NIK rule!
+  const nikInfo = decodeIndonesianNik(nik);
+  if (nikInfo.valid) {
+    if (!jenisKelamin) {
+      jenisKelamin = nikInfo.gender;
+    } else if (nikInfo.gender) {
+      // NIK gender is authoritative when 16-digit NIK passes day/month validation
+      jenisKelamin = nikInfo.gender;
+    }
+  }
+
+  // Clean & combine TTL (Tempat, DD-MM-YYYY)
+  let ttlFinal = '';
+  if (ttlRaw) {
+    // Separate birth place (letters) from date part
+    const dateMatch = ttlRaw.match(/([0-9OoIl]{1,2})\s*[-/. ]\s*([0-9OoIl]{1,2})\s*[-/. ]\s*([0-9OoIl]{4})/);
+    const placePart = cleanNameValue(
+      dateMatch ? ttlRaw.slice(0, dateMatch.index || 0).replace(/,\s*$/, '') : ttlRaw.replace(/[0-9\-/]+/g, '')
+    );
+
+    let datePart = '';
+    if (nikInfo.valid && nikInfo.dobFormatted) {
+      datePart = nikInfo.dobFormatted;
+    } else if (dateMatch) {
+      const dd = fixOcrDigits(dateMatch[1]).padStart(2, '0');
+      const mm = fixOcrDigits(dateMatch[2]).padStart(2, '0');
+      const yyyy = fixOcrDigits(dateMatch[3]);
+      if (dd && mm && yyyy.length === 4) {
+        datePart = `${dd}-${mm}-${yyyy}`;
+      }
+    }
+
+    if (placePart && datePart) {
+      ttlFinal = `${placePart}, ${datePart}`;
+    } else if (placePart) {
+      ttlFinal = placePart;
+    } else if (datePart) {
+      ttlFinal = datePart;
+    }
+  } else if (nikInfo.valid && nikInfo.dobFormatted) {
+    ttlFinal = nikInfo.dobFormatted;
+  }
+
+  // Compose Alamat Baris 1..4 matching FormInput.tsx layout
+  const baris1Parts = [alamat, rtRw].filter(Boolean);
+  const baris1 = baris1Parts.join(', ');
+  const baris4Parts = [kabKota, provinsi].filter(Boolean);
+  const baris4 = baris4Parts.join(', ');
+
+  return {
+    fields: {
+      NIK: nik,
+      NAMA: nama,
+      TTL: ttlFinal,
+      JENIS_KELAMIN: jenisKelamin,
+      PEKERJAAN: pekerjaan,
+      ALAMAT_KTP_BARIS_1: baris1,
+      ALAMAT_KTP_BARIS_2: kelDesa,
+      ALAMAT_KTP_BARIS_3: kecamatan,
+      ALAMAT_KTP_BARIS_4: baris4
+    },
+    nikVerified: nikInfo.valid
+  };
+}
+
+/**
+ * Run OCR on a prepared KTP image URL (local ObjectURL / DataURL or Drive-streamed Blob URL).
+ */
+export async function runKtpOcr(
+  imageUrl: string,
+  options?: {
+    rotationDeg?: number;
+    engine?: KtpOcrEngine;
+    onProgress?: (p: KtpOcrProgress) => void;
+  }
+): Promise<KtpOcrResult> {
+  const startedAt = performance.now();
+  const rotationDeg = options?.rotationDeg ?? 0;
+  const engine: KtpOcrEngine = options?.engine ?? 'tesseract';
+  const onProgress = options?.onProgress;
+
+  if (engine !== 'tesseract') {
+    throw new Error('Engine OCR Gemini belum diaktifkan. Gunakan Tesseract terlebih dahulu.');
+  }
+
+  onProgress?.({ status: 'Menyiapkan & mempertajam gambar KTP...', progress: 8 });
+  const processedCanvas = await preprocessKtpImageForOcr(imageUrl, rotationDeg);
+
+  onProgress?.({ status: 'Memuat mesin OCR lokal (Tesseract)...', progress: 18 });
+  const Tesseract = await import('tesseract.js');
+
+  const worker = await Tesseract.createWorker('ind', 1, {
+    logger: (msg: any) => {
+      if (!onProgress || !msg) return;
+      const pct = typeof msg.progress === 'number' ? msg.progress : 0;
+      if (msg.status === 'loading tesseract core') {
+        onProgress({ status: 'Memuat inti Tesseract...', progress: Math.round(20 + pct * 12) });
+      } else if (msg.status === 'loading language traineddata') {
+        onProgress({ status: 'Mengunduh kamus Bahasa Indonesia (1× cache)...', progress: Math.round(32 + pct * 25) });
+      } else if (msg.status === 'initializing api') {
+        onProgress({ status: 'Menginisialisasi OCR...', progress: Math.round(57 + pct * 8) });
+      } else if (msg.status === 'recognizing text') {
+        onProgress({ status: 'Membaca teks pada foto KTP...', progress: Math.round(65 + pct * 32) });
+      }
+    }
+  });
+
+  try {
+    await worker.setParameters({
+      tessedit_pageseg_mode: Tesseract.PSM.AUTO
+    });
+    const { data } = await worker.recognize(processedCanvas);
+    onProgress?.({ status: 'Memetakan hasil ke kolom formulir...', progress: 98 });
+
+    const rawText = data?.text || '';
+    const confidence = typeof data?.confidence === 'number' ? Math.round(data.confidence) : 0;
+    const { fields, nikVerified } = parseIndonesianKtpText(rawText);
+
+    const detectedFieldCount = Object.values(fields).filter(v => String(v || '').trim().length > 0).length;
+    onProgress?.({ status: 'Selesai!', progress: 100 });
+
+    return {
+      engine: 'tesseract',
+      fields,
+      rawText,
+      confidence,
+      durationMs: Math.round(performance.now() - startedAt),
+      detectedFieldCount,
+      nikVerified
+    };
+  } finally {
+    try {
+      await worker.terminate();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Search, Plus, Trash2, Check, ArrowRight, ArrowLeft, Save, 
   MapPin, Landmark, Home, Sprout, ShieldAlert, Edit3, X, FileText, Key, RefreshCw, ExternalLink,
@@ -24,7 +24,30 @@ import DocUpload from './DocUpload';
 import DeleteParcelModal from './DeleteParcelModal';
 import ParcelInputPreviewMap from './ParcelInputPreviewMap';
 import { type SignatureType } from './SignatureModal';
-import { getOrCreateParcelFolderHierarchy, uploadBase64ImageToDrive, archiveReplacedParcelFiles } from '../lib/googleApi';
+import {
+  findOrCreateFolder,
+  getOrCreateParcelFolderHierarchy,
+  uploadBase64ImageToDrive,
+  uploadFileToDrive,
+  archiveReplacedParcelFiles,
+  compressPhotoFileForUpload
+} from '../lib/googleApi';
+import {
+  KtpTopUploadBar,
+  KtpOcrChoiceModal,
+  KtpSidePreviewPanel,
+  type KtpUploadState,
+  type PendingKtpChoice
+} from './KtpOcrAssist';
+import {
+  fetchDriveKtpPreview,
+  prepareLocalKtpPreview,
+  runKtpOcr,
+  type DriveFilePreviewResult,
+  type KtpOcrProgress,
+  type KtpOcrResult,
+  type KtpParsedFields
+} from '../lib/ktpOcr';
 import { analyzeRecordPlantRepetition, consolidateRepeatedPlantsInRecord, parseInjectedPlantsText } from '../lib/parcelManagement';
 
 const PREDEFINED_PENUTUP_LAHAN = [
@@ -259,6 +282,370 @@ export default function FormInput({
 
   // Signature uploading state
   const [isUploadingSig, setIsUploadingSig] = useState(false);
+
+  // ============================================================================
+  // KTP UPLOAD + LOCAL OCR (TESSERACT) + GOOGLE DRIVE STREAMING SIDE PREVIEW
+  // ============================================================================
+  const latestFormDataRef = useRef<LandRecord>(formData);
+  latestFormDataRef.current = formData;
+
+  const [pendingKtpChoice, setPendingKtpChoice] = useState<PendingKtpChoice | null>(null);
+  const [pendingKtpOverwrite, setPendingKtpOverwrite] = useState(false);
+  const [localKtpFile, setLocalKtpFile] = useState<File | null>(null);
+  const [localKtpPreview, setLocalKtpPreview] = useState<DriveFilePreviewResult | null>(null);
+  const [driveKtpPreview, setDriveKtpPreview] = useState<DriveFilePreviewResult | null>(null);
+  const [driveKtpLoadedUrl, setDriveKtpLoadedUrl] = useState<string>('');
+  const [isLoadingDriveKtp, setIsLoadingDriveKtp] = useState(false);
+  const [driveKtpError, setDriveKtpError] = useState<string | null>(null);
+  const [driveStreamReloadTick, setDriveStreamReloadTick] = useState(0);
+
+  const [isKtpSidePanelOpen, setIsKtpSidePanelOpen] = useState(false);
+  const [ktpRotationDeg, setKtpRotationDeg] = useState(0);
+  const [isKtpOcrRunning, setIsKtpOcrRunning] = useState(false);
+  const [ktpOcrProgress, setKtpOcrProgress] = useState<KtpOcrProgress | null>(null);
+  const [ktpOcrResult, setKtpOcrResult] = useState<KtpOcrResult | null>(null);
+  const [ktpOcrError, setKtpOcrError] = useState<string | null>(null);
+  const [ktpOcrFilledFields, setKtpOcrFilledFields] = useState<string[]>([]);
+  const [ktpOcrHighlightedKeys, setKtpOcrHighlightedKeys] = useState<Record<string, boolean>>({});
+  const [ktpUploadState, setKtpUploadState] = useState<KtpUploadState>({ state: 'idle' });
+
+  const activeParcelKey = selectedEditRecord?.ID_UNIK || selectedEditRecord?.CODE || '__NEW__';
+
+  // Clean up preview ObjectURLs when switching parcels
+  useEffect(() => {
+    setPendingKtpChoice(null);
+    setLocalKtpFile(null);
+    setLocalKtpPreview(prev => {
+      if (prev?.shouldRevoke && prev.imageUrl) {
+        try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+      }
+      return null;
+    });
+    setDriveKtpPreview(prev => {
+      if (prev?.shouldRevoke && prev.imageUrl) {
+        try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+      }
+      return null;
+    });
+    setDriveKtpLoadedUrl('');
+    setDriveKtpError(null);
+    setKtpRotationDeg(0);
+    setIsKtpOcrRunning(false);
+    setKtpOcrProgress(null);
+    setKtpOcrResult(null);
+    setKtpOcrError(null);
+    setKtpOcrFilledFields([]);
+    setKtpOcrHighlightedKeys({});
+    setKtpUploadState({ state: 'idle' });
+    setIsKtpSidePanelOpen(false);
+  }, [activeParcelKey]);
+
+  // Revoke any remaining ObjectURLs on unmount
+  useEffect(() => {
+    return () => {
+      if (localKtpPreview?.shouldRevoke && localKtpPreview.imageUrl) {
+        try { URL.revokeObjectURL(localKtpPreview.imageUrl); } catch {}
+      }
+      if (driveKtpPreview?.shouldRevoke && driveKtpPreview.imageUrl) {
+        try { URL.revokeObjectURL(driveKtpPreview.imageUrl); } catch {}
+      }
+    };
+  }, [localKtpPreview, driveKtpPreview]);
+
+  // Stream existing LINK_KTP directly from Google Drive when side preview panel is open (0% Firebase quota!)
+  useEffect(() => {
+    if (!isKtpSidePanelOpen) return;
+    if (localKtpPreview?.imageUrl) return; // local file preview already active
+    const driveUrl = (formData.LINK_KTP || '').trim();
+    if (!driveUrl) return;
+    if (driveKtpLoadedUrl === driveUrl && driveKtpPreview?.imageUrl && !driveKtpError) return;
+    if (!accessToken || accessToken === 'GUEST_BYPASS' || accessToken === 'null') {
+      setDriveKtpError('Masuk dengan akun Google untuk menampilkan preview KTP langsung dari Drive.');
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsLoadingDriveKtp(true);
+    setDriveKtpError(null);
+
+    fetchDriveKtpPreview(driveUrl, accessToken, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) {
+          if (res.shouldRevoke) {
+            try { URL.revokeObjectURL(res.imageUrl); } catch {}
+          }
+          return;
+        }
+        setDriveKtpPreview(prev => {
+          if (prev?.shouldRevoke && prev.imageUrl) {
+            try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+          }
+          return res;
+        });
+        setDriveKtpLoadedUrl(driveUrl);
+      })
+      .catch((err: any) => {
+        if (controller.signal.aborted) return;
+        setDriveKtpError(err?.message || 'Gagal memuat file KTP dari Google Drive.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingDriveKtp(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [isKtpSidePanelOpen, localKtpPreview?.imageUrl, formData.LINK_KTP, accessToken, driveStreamReloadTick]);
+
+  const handleKtpFileSelected = async (file: File) => {
+    try {
+      const prepared = await prepareLocalKtpPreview(file);
+      setKtpRotationDeg(0);
+      setPendingKtpOverwrite(false);
+      setPendingKtpChoice({
+        file,
+        previewUrl: prepared.imageUrl,
+        isPdf: prepared.isPdf
+      });
+    } catch (err: any) {
+      setKtpUploadState({
+        state: 'error',
+        message: err?.message || 'Gagal membuka pratinjau file KTP.'
+      });
+    }
+  };
+
+  const uploadKtpFileToDrive = async (file: File) => {
+    const live = latestFormDataRef.current;
+    const hasIdentity = Boolean(live.DESA?.trim() && live.SPAN?.trim() && live.NOBID?.trim());
+    const hasValidToken = Boolean(accessToken && accessToken !== 'GUEST_BYPASS' && accessToken !== 'null');
+
+    if (!hasIdentity || !hasValidToken) {
+      setKtpUploadState({ state: 'pending_parcel' });
+      return;
+    }
+
+    setKtpUploadState({ state: 'uploading', message: 'Mengunggah KTP ke Google Drive...' });
+
+    try {
+      let targetRecord: LandRecord = {
+        ...(selectedEditRecord || {}),
+        ...live,
+        plants: compactPlantsArray(live.plants),
+        buildings: compactBuildingsArray(live.buildings),
+        ID_UNIK:
+          selectedEditRecord?.ID_UNIK ||
+          live.ID_UNIK ||
+          `ID-${(live.CODE || `${live.DESA}_${live.SPAN}_${live.NOBID}`).replace(/[\s-]/g, '_')}`
+      };
+
+      let fileToUpload = file;
+      if (fileToUpload.type.startsWith('image/')) {
+        fileToUpload = await compressPhotoFileForUpload(fileToUpload);
+      }
+
+      const mainFolderId =
+        uploadsFolderId || (await findOrCreateFolder(accessToken!, 'SIP_Berkas_Pertanahan_Desa'));
+
+      const hierarchy = await getOrCreateParcelFolderHierarchy(
+        accessToken!,
+        mainFolderId,
+        targetRecord,
+        '2. Berkas'
+      );
+
+      const uploadRes = await uploadFileToDrive(
+        accessToken!,
+        fileToUpload,
+        'KTP',
+        targetRecord,
+        hierarchy.targetFolderId
+      );
+
+      const previousUrl = targetRecord.LINK_KTP;
+      const archiveRes = await archiveReplacedParcelFiles({
+        accessToken: accessToken!,
+        parcelFolderId: hierarchy.parcelFolderId,
+        targetFolderId: hierarchy.targetFolderId,
+        newFileId: uploadRes.fileId,
+        docTypeTag: 'KTP',
+        previousFileUrl: previousUrl
+      });
+
+      // Atomically attach LINK_KTP & DRIVE_FOLDER_ID without overwriting live/OCR form edits
+      setFormData(prev => ({
+        ...prev,
+        LINK_KTP: uploadRes.webViewLink,
+        DRIVE_FOLDER_ID: hierarchy.parcelFolderId
+      }));
+
+      // If editing an existing saved parcel, also persist LINK_KTP immediately so link is never lost
+      if (selectedEditRecord && onUpdateRecord) {
+        const latestNow = latestFormDataRef.current;
+        const mergedToPersist: LandRecord = {
+          ...selectedEditRecord,
+          ...latestNow,
+          LINK_KTP: uploadRes.webViewLink,
+          DRIVE_FOLDER_ID: hierarchy.parcelFolderId,
+          plants: compactPlantsArray(latestNow.plants),
+          buildings: compactBuildingsArray(latestNow.buildings)
+        };
+        const prog = computeQcAwalProgress(mergedToPersist);
+        const withProgress: LandRecord = {
+          ...mergedToPersist,
+          PROGRES_BERKAS_PERSEN: prog.percentLabel,
+          STATUS_KELENGKAPAN_BERKAS: prog.statusKelengkapan
+        };
+        await onUpdateRecord(withProgress);
+        setSelectedEditRecord(prev =>
+          prev
+            ? {
+                ...prev,
+                LINK_KTP: uploadRes.webViewLink,
+                DRIVE_FOLDER_ID: hierarchy.parcelFolderId,
+                PROGRES_BERKAS_PERSEN: prog.percentLabel,
+                STATUS_KELENGKAPAN_BERKAS: prog.statusKelengkapan
+              }
+            : prev
+        );
+      }
+
+      setKtpUploadState({
+        state: 'done',
+        archivedCount: archiveRes.archivedCount,
+        message:
+          archiveRes.archivedCount > 0
+            ? `KTP tersimpan di Drive (${archiveRes.archivedCount} file lama diarsipkan ke 5. Arsip).`
+            : 'File KTP berhasil tersimpan di Google Drive.'
+      });
+    } catch (err: any) {
+      setKtpUploadState({
+        state: 'error',
+        message: err?.message || 'Gagal mengunggah KTP ke Google Drive.'
+      });
+    }
+  };
+
+  const executeKtpOcr = async (imageUrl: string, rotDeg: number, overwrite: boolean) => {
+    if (!imageUrl || isKtpOcrRunning) return;
+    setIsKtpOcrRunning(true);
+    setKtpOcrError(null);
+    setKtpOcrProgress({ status: 'Menyiapkan gambar KTP...', progress: 5 });
+
+    try {
+      const result = await runKtpOcr(imageUrl, {
+        rotationDeg: rotDeg,
+        engine: 'tesseract',
+        onProgress: (p) => setKtpOcrProgress(p)
+      });
+
+      const FIELD_LABELS: Array<{ key: keyof KtpParsedFields; label: string }> = [
+        { key: 'NAMA', label: 'Nama' },
+        { key: 'NIK', label: 'NIK' },
+        { key: 'JENIS_KELAMIN', label: 'Jenis Kelamin' },
+        { key: 'TTL', label: 'TTL' },
+        { key: 'PEKERJAAN', label: 'Pekerjaan' },
+        { key: 'ALAMAT_KTP_BARIS_1', label: 'Alamat Baris 1' },
+        { key: 'ALAMAT_KTP_BARIS_2', label: 'Alamat Baris 2' },
+        { key: 'ALAMAT_KTP_BARIS_3', label: 'Alamat Baris 3' },
+        { key: 'ALAMAT_KTP_BARIS_4', label: 'Alamat Baris 4' }
+      ];
+
+      const filledLabels: string[] = [];
+      const highlighted: Record<string, boolean> = {};
+
+      setFormData(prev => {
+        const next: LandRecord = { ...prev };
+        for (const { key, label } of FIELD_LABELS) {
+          const parsedVal = String(result.fields[key] || '').trim();
+          if (!parsedVal) continue;
+          const existingVal = String((prev as any)[key] || '').trim();
+          if (overwrite || !existingVal) {
+            (next as any)[key] = parsedVal;
+            filledLabels.push(label);
+            highlighted[key] = true;
+          }
+        }
+        return next;
+      });
+
+      setKtpOcrResult(result);
+      setKtpOcrFilledFields(filledLabels);
+      setKtpOcrHighlightedKeys(highlighted);
+    } catch (err: any) {
+      setKtpOcrError(err?.message || 'Gagal menjalankan OCR KTP. Silakan coba putar foto atau isi manual.');
+    } finally {
+      setIsKtpOcrRunning(false);
+    }
+  };
+
+  const commitPendingKtpLocalPreview = (pending: PendingKtpChoice) => {
+    setLocalKtpFile(pending.file);
+    setLocalKtpPreview(prev => {
+      if (prev?.shouldRevoke && prev.imageUrl && prev.imageUrl !== pending.previewUrl) {
+        try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+      }
+      return {
+        imageUrl: pending.previewUrl,
+        isPdf: pending.isPdf,
+        mimeType: pending.file.type || (pending.isPdf ? 'application/pdf' : 'image/jpeg'),
+        shouldRevoke: !pending.isPdf
+      };
+    });
+    setPendingKtpChoice(null);
+  };
+
+  const handleChooseKtpOcr = () => {
+    if (!pendingKtpChoice) return;
+    const chosen = pendingKtpChoice;
+    const rot = ktpRotationDeg;
+    const overwrite = pendingKtpOverwrite;
+    commitPendingKtpLocalPreview(chosen);
+    setIsKtpSidePanelOpen(true);
+    // Run local OCR & Google Drive upload in parallel!
+    void executeKtpOcr(chosen.previewUrl, rot, overwrite);
+    void uploadKtpFileToDrive(chosen.file);
+  };
+
+  const handleChooseKtpUploadOnly = () => {
+    if (!pendingKtpChoice) return;
+    const chosen = pendingKtpChoice;
+    commitPendingKtpLocalPreview(chosen);
+    setKtpOcrResult(null);
+    setKtpOcrError(null);
+    setKtpOcrFilledFields([]);
+    setKtpOcrHighlightedKeys({});
+    void uploadKtpFileToDrive(chosen.file);
+  };
+
+  const handleCancelKtpChoice = () => {
+    if (pendingKtpChoice && !pendingKtpChoice.isPdf) {
+      try { URL.revokeObjectURL(pendingKtpChoice.previewUrl); } catch {}
+    }
+    setPendingKtpChoice(null);
+  };
+
+  const activeKtpPreviewUrl = localKtpPreview?.imageUrl || driveKtpPreview?.imageUrl || null;
+  const activeKtpIsPdf = localKtpPreview ? localKtpPreview.isPdf : Boolean(driveKtpPreview?.isPdf);
+  const activeKtpSourceLabel = localKtpFile
+    ? `File Lokal: ${localKtpFile.name}`
+    : formData.LINK_KTP
+    ? 'Streaming Langsung dari Google Drive'
+    : 'Belum ada file KTP';
+
+  const renderOcrBadge = (field: keyof KtpParsedFields) =>
+    ktpOcrHighlightedKeys[field] ? (
+      <span className="ml-1.5 inline-flex items-center px-1.5 py-[1px] rounded bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40 text-[9px] font-extrabold uppercase tracking-wider">
+        OCR
+      </span>
+    ) : null;
+
+  const getOcrInputRing = (field: keyof KtpParsedFields) =>
+    ktpOcrHighlightedKeys[field]
+      ? 'border-emerald-400 bg-emerald-50/50 dark:bg-emerald-500/10 ring-1 ring-emerald-400/40'
+      : '';
 
   // FIELD-Only QC Notification Inbox & Workflow Locking state
   const normalizedAssignedDesas = useMemo(
@@ -540,6 +927,14 @@ export default function FormInput({
     if (isFieldLocked && field !== 'PROGRES_UPLOAD_TRABAS') return;
     if (field === 'PROGRES_UPLOAD_TRABAS' && !canEditUploadTrabas) return;
     setFormData(prev => ({ ...prev, [field]: value }));
+    // Clear OCR highlight badge once user verifies/edits this field manually
+    if (ktpOcrHighlightedKeys[field]) {
+      setKtpOcrHighlightedKeys(prev => {
+        const copy = { ...prev };
+        delete copy[field];
+        return copy;
+      });
+    }
     // Clear error on change
     if (errors[field]) {
       setErrors(prev => {
@@ -1821,6 +2216,34 @@ export default function FormInput({
           {/* Form Content - TAB 1: LAHAN & PEMILIK */}
           {activeTab === 'lahan_pemilik' && (
             <div className="space-y-6 animate-fadeIn">
+              {/* TOP-OF-TAB-1 OPTIONAL KTP UPLOAD & OCR QUICK-START BAR */}
+              <KtpTopUploadBar
+                existingLinkKtp={formData.LINK_KTP}
+                hasParcelIdentity={Boolean(formData.DESA?.trim() && formData.SPAN?.trim() && formData.NOBID?.trim())}
+                isLocked={isFieldLocked}
+                hasAccessToken={Boolean(accessToken && accessToken !== 'GUEST_BYPASS' && accessToken !== 'null')}
+                isSidePanelOpen={isKtpSidePanelOpen}
+                isOcrRunning={isKtpOcrRunning}
+                ocrProgress={ktpOcrProgress}
+                ocrResult={ktpOcrResult}
+                uploadState={ktpUploadState}
+                hasPendingLocalFile={Boolean(localKtpFile)}
+                onFileSelected={handleKtpFileSelected}
+                onToggleSidePanel={() => setIsKtpSidePanelOpen(prev => !prev)}
+                onUploadPendingToDrive={() => {
+                  if (localKtpFile) void uploadKtpFileToDrive(localKtpFile);
+                }}
+              />
+
+              {/* RESPONSIVE 2-COLUMN WORKSPACE WHEN KTP PREVIEW PANEL IS OPEN ON THE RIGHT */}
+              <div
+                className={
+                  isKtpSidePanelOpen
+                    ? 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_390px] xl:grid-cols-[minmax(0,1fr)_430px] gap-6 items-start'
+                    : ''
+                }
+              >
+                <div className="space-y-6 min-w-0">
               <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
                 <div>
                   <div className="flex items-center justify-between mb-1">
@@ -2032,13 +2455,17 @@ export default function FormInput({
 
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-5">
                   <div className="md:col-span-2">
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">NAMA PEMILIK *</label>
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      NAMA PEMILIK *{renderOcrBadge('NAMA')}
+                    </label>
                     <input
                       type="text"
                       value={formData.NAMA}
                       onChange={(e) => handleChange('NAMA', e.target.value)}
                       className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
-                        errors.NAMA ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20' : 'border-slate-200 focus:border-amber-500'
+                        errors.NAMA
+                          ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20'
+                          : getOcrInputRing('NAMA') || 'border-slate-200 focus:border-amber-500'
                       }`}
                       placeholder="Contoh: AHMAD SUBAGJO"
                     />
@@ -2046,14 +2473,18 @@ export default function FormInput({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">NIK (16 Digit - Opsional)</label>
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      NIK (16 Digit - Opsional){renderOcrBadge('NIK')}
+                    </label>
                     <input
                       type="text"
                       value={formData.NIK}
                       onChange={(e) => handleChange('NIK', e.target.value)}
                       maxLength={16}
                       className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
-                        errors.NIK ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20' : 'border-slate-200 focus:border-amber-500'
+                        errors.NIK
+                          ? 'border-rose-300 focus:border-rose-500 bg-rose-50/20'
+                          : getOcrInputRing('NIK') || 'border-slate-200 focus:border-amber-500'
                       }`}
                       placeholder="Contoh: 3501xxxxxxxxxxxx"
                     />
@@ -2061,11 +2492,15 @@ export default function FormInput({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">JENIS KELAMIN</label>
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      JENIS KELAMIN{renderOcrBadge('JENIS_KELAMIN')}
+                    </label>
                     <select
                       value={formData.JENIS_KELAMIN || ''}
                       onChange={(e) => handleChange('JENIS_KELAMIN', e.target.value)}
-                      className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 bg-white text-slate-800 font-medium"
+                      className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 bg-white text-slate-800 font-medium ${
+                        getOcrInputRing('JENIS_KELAMIN') || 'border-slate-200'
+                      }`}
                     >
                       <option value="" className="text-slate-400 bg-white">-- Pilih Jenis Kelamin --</option>
                       <option value="Laki-laki" className="text-slate-800 bg-white">Laki-laki</option>
@@ -2076,23 +2511,31 @@ export default function FormInput({
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">TEMPAT TANGGAL LAHIR (TTL)</label>
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      TEMPAT TANGGAL LAHIR (TTL){renderOcrBadge('TTL')}
+                    </label>
                     <input
                       type="text"
                       value={formData.TTL}
                       onChange={(e) => handleChange('TTL', e.target.value)}
-                      className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                        getOcrInputRing('TTL') || 'border-slate-200'
+                      }`}
                       placeholder="Contoh: Sleman, 12-05-1980"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">PEKERJAAN</label>
+                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
+                      PEKERJAAN{renderOcrBadge('PEKERJAAN')}
+                    </label>
                     <input
                       type="text"
                       value={formData.PEKERJAAN}
                       onChange={(e) => handleChange('PEKERJAAN', e.target.value)}
-                      className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                        getOcrInputRing('PEKERJAAN') || 'border-slate-200'
+                      }`}
                       placeholder="Contoh: PETANI"
                     />
                   </div>
@@ -2103,42 +2546,58 @@ export default function FormInput({
                   <label className="block text-xs font-bold text-slate-600 uppercase">ALAMAT KTP</label>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <span className="text-[10px] text-slate-400 font-bold block mb-1">Baris 1 (RT/RW, Dusun)</span>
+                      <span className="text-[10px] text-slate-400 font-bold block mb-1">
+                        Baris 1 (RT/RW, Dusun){renderOcrBadge('ALAMAT_KTP_BARIS_1')}
+                      </span>
                       <input
                         type="text"
                         value={formData.ALAMAT_KTP_BARIS_1}
                         onChange={(e) => handleChange('ALAMAT_KTP_BARIS_1', e.target.value)}
-                        className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                        className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                          getOcrInputRing('ALAMAT_KTP_BARIS_1') || 'border-slate-200'
+                        }`}
                         placeholder="RT 03 RW 01, Dusun Krajan"
                       />
                     </div>
                     <div>
-                      <span className="text-[10px] text-slate-400 font-bold block mb-1">Baris 2 (Desa/Kelurahan)</span>
+                      <span className="text-[10px] text-slate-400 font-bold block mb-1">
+                        Baris 2 (Desa/Kelurahan){renderOcrBadge('ALAMAT_KTP_BARIS_2')}
+                      </span>
                       <input
                         type="text"
                         value={formData.ALAMAT_KTP_BARIS_2}
                         onChange={(e) => handleChange('ALAMAT_KTP_BARIS_2', e.target.value)}
-                        className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                        className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                          getOcrInputRing('ALAMAT_KTP_BARIS_2') || 'border-slate-200'
+                        }`}
                         placeholder="Desa Kuta"
                       />
                     </div>
                     <div>
-                      <span className="text-[10px] text-slate-400 font-bold block mb-1">Baris 3 (Kecamatan)</span>
+                      <span className="text-[10px] text-slate-400 font-bold block mb-1">
+                        Baris 3 (Kecamatan){renderOcrBadge('ALAMAT_KTP_BARIS_3')}
+                      </span>
                       <input
                         type="text"
                         value={formData.ALAMAT_KTP_BARIS_3}
                         onChange={(e) => handleChange('ALAMAT_KTP_BARIS_3', e.target.value)}
-                        className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                        className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                          getOcrInputRing('ALAMAT_KTP_BARIS_3') || 'border-slate-200'
+                        }`}
                         placeholder="Kecamatan Baturaden"
                       />
                     </div>
                     <div>
-                      <span className="text-[10px] text-slate-400 font-bold block mb-1">Baris 4 (Kabupaten & Provinsi)</span>
+                      <span className="text-[10px] text-slate-400 font-bold block mb-1">
+                        Baris 4 (Kabupaten & Provinsi){renderOcrBadge('ALAMAT_KTP_BARIS_4')}
+                      </span>
                       <input
                         type="text"
                         value={formData.ALAMAT_KTP_BARIS_4}
                         onChange={(e) => handleChange('ALAMAT_KTP_BARIS_4', e.target.value)}
-                        className="w-full px-4 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                        className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
+                          getOcrInputRing('ALAMAT_KTP_BARIS_4') || 'border-slate-200'
+                        }`}
                         placeholder="Banyumas, Jawa Tengah"
                       />
                     </div>
@@ -2193,6 +2652,35 @@ export default function FormInput({
                     />
                   </div>
                 </div>
+              </div>
+                </div>
+
+                {/* STICKY RIGHT-SIDE KTP PREVIEW & OCR VERIFICATION PANEL */}
+                {isKtpSidePanelOpen && (
+                  <KtpSidePreviewPanel
+                    imageUrl={activeKtpPreviewUrl}
+                    sourceLabel={activeKtpSourceLabel}
+                    isPdf={activeKtpIsPdf}
+                    isLoadingDrive={isLoadingDriveKtp}
+                    driveError={driveKtpError}
+                    driveLink={formData.LINK_KTP}
+                    rotationDeg={ktpRotationDeg}
+                    isOcrRunning={isKtpOcrRunning}
+                    ocrProgress={ktpOcrProgress}
+                    ocrResult={ktpOcrResult}
+                    ocrError={ktpOcrError}
+                    ocrFilledFields={ktpOcrFilledFields}
+                    isLocked={isFieldLocked}
+                    onRotate={(delta) => setKtpRotationDeg(prev => (prev + delta + 360) % 360)}
+                    onRunOcrAgain={(overwrite) => {
+                      if (activeKtpPreviewUrl) {
+                        void executeKtpOcr(activeKtpPreviewUrl, ktpRotationDeg, overwrite);
+                      }
+                    }}
+                    onRetryDriveStream={() => setDriveStreamReloadTick(t => t + 1)}
+                    onClose={() => setIsKtpSidePanelOpen(false)}
+                  />
+                )}
               </div>
 
               {/* UNGGAH BERKAS & FOTO TERINTEGRASI LANGSUNG DI TAB 1 (tanpa perlu simpan dulu & tanpa pindah tab) */}
@@ -3499,6 +3987,18 @@ export default function FormInput({
             </div>
           )}
         </form>
+
+      {/* MODAL KONFIRMASI PILIHAN OCR KTP vs HANYA UPLOAD */}
+      <KtpOcrChoiceModal
+        pending={pendingKtpChoice}
+        rotationDeg={ktpRotationDeg}
+        overwriteExisting={pendingKtpOverwrite}
+        onRotate={(delta) => setKtpRotationDeg(prev => (prev + delta + 360) % 360)}
+        onToggleOverwrite={setPendingKtpOverwrite}
+        onChooseOcr={handleChooseKtpOcr}
+        onChooseUploadOnly={handleChooseKtpUploadOnly}
+        onCancel={handleCancelKtpChoice}
+      />
 
       {/* MODAL HAPUS BIDANG (KHUSUS ADMIN) */}
       {isDeleteModalOpen && selectedEditRecord && (
