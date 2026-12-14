@@ -754,6 +754,12 @@ export default function App() {
 
   // Track timestamp of our own local Firestore cache writes to prevent self-echo race conditions in onSnapshot
   const lastLocalCacheWriteRef = useRef<number>(0);
+  const firestoreCacheWritingRef = useRef<boolean>(false);
+  const pendingFirestoreCacheWriteRef = useRef<{
+    projectId: string;
+    list: LandRecord[];
+    hasPendingSheetMutation: boolean;
+  } | null>(null);
 
   // Realtime Cloud Synchronization for Land Records (records_cache) across devices
   useEffect(() => {
@@ -1584,73 +1590,110 @@ export default function App() {
     }
   };
 
-  // Save records cache to Firestore so guests and operators can access and sync real data safely
+  // Save records cache to Firestore so guests and operators can access and sync real data safely.
+  // Coalesces rapid back-to-back writes so concurrent saves/uploads never race out-of-order or stall UI.
   const saveRecordsToFirestoreCache = async (
     projectId: string,
     list: LandRecord[],
     hasPendingSheetMutation: boolean = false
   ) => {
     if (!projectId) return;
+
+    // If a write is already in-flight, coalesce into the latest pending write (preserving true if any pending mutation)
+    if (firestoreCacheWritingRef.current) {
+      const prevPending = pendingFirestoreCacheWriteRef.current;
+      pendingFirestoreCacheWriteRef.current = {
+        projectId,
+        list,
+        hasPendingSheetMutation:
+          prevPending && prevPending.projectId === projectId
+            ? prevPending.hasPendingSheetMutation || hasPendingSheetMutation
+            : hasPendingSheetMutation
+      };
+      return;
+    }
+
+    firestoreCacheWritingRef.current = true;
+    let currentJob: { projectId: string; list: LandRecord[]; hasPendingSheetMutation: boolean } | null = {
+      projectId,
+      list,
+      hasPendingSheetMutation
+    };
+
     try {
-      lastLocalCacheWriteRef.current = Date.now();
-      const recordsToSave = list.map((r, idx) => ({
-        ...sanitizeRecordForCloudCache(r),
-        rowNumber: r.rowNumber && r.rowNumber > 1 ? r.rowNumber : idx + 2,
-        ID_UNIK: r.ID_UNIK || `ID-${(r.CODE || 'REC').replace(/[\s-]/g, '_')}`
-      }));
+      while (currentJob) {
+        const job = currentJob;
+        currentJob = null;
+        try {
+          lastLocalCacheWriteRef.current = Date.now();
+          const recordsToSave = job.list.map((r, idx) => ({
+            ...sanitizeRecordForCloudCache(r),
+            rowNumber: r.rowNumber && r.rowNumber > 1 ? r.rowNumber : idx + 2,
+            ID_UNIK: r.ID_UNIK || `ID-${(r.CODE || 'REC').replace(/[\s-]/g, '_')}`
+          }));
 
-      // Calculate payload size
-      const jsonLen = JSON.stringify(recordsToSave).length;
-      const MAX_SINGLE_DOC_SIZE = 500000; // 500KB safe threshold (Firestore limit is 1,048,576 bytes)
+          // Calculate payload size
+          const jsonLen = JSON.stringify(recordsToSave).length;
+          const MAX_SINGLE_DOC_SIZE = 500000; // 500KB safe threshold (Firestore limit is 1,048,576 bytes)
 
-      if (jsonLen <= MAX_SINGLE_DOC_SIZE) {
-        // Fits comfortably in a single document
-        await setDoc(doc(db, 'records_cache', projectId), {
-          records: recordsToSave,
-          chunked: false,
-          totalRecords: recordsToSave.length,
-          hasPendingSheetMutation,
-          lastUpdated: Date.now(),
-          updatedBy: operatorName || user?.email || 'operator'
-        });
-      } else {
-        // Dataset is large: chunk into top-level records_cache/{projectId}__chunk_{i} documents
-        // (permitted by match /records_cache/{projectId} rules) AND write chunks BEFORE parent doc!
-        const targetChunkBytes = 350000; // ~350KB per chunk
-        const estimatedChunkCount = Math.max(2, Math.ceil(jsonLen / targetChunkBytes));
-        const chunkSize = Math.max(10, Math.ceil(recordsToSave.length / estimatedChunkCount));
+          if (jsonLen <= MAX_SINGLE_DOC_SIZE) {
+            // Fits comfortably in a single document
+            await setDoc(doc(db, 'records_cache', job.projectId), {
+              records: recordsToSave,
+              chunked: false,
+              totalRecords: recordsToSave.length,
+              hasPendingSheetMutation: job.hasPendingSheetMutation,
+              lastUpdated: Date.now(),
+              updatedBy: operatorName || user?.email || 'operator'
+            });
+          } else {
+            // Dataset is large: chunk into top-level records_cache/{projectId}__chunk_{i} documents
+            // (permitted by match /records_cache/{projectId} rules) AND write chunks BEFORE parent doc!
+            const targetChunkBytes = 350000; // ~350KB per chunk
+            const estimatedChunkCount = Math.max(2, Math.ceil(jsonLen / targetChunkBytes));
+            const chunkSize = Math.max(10, Math.ceil(recordsToSave.length / estimatedChunkCount));
 
-        const chunks: LandRecord[][] = [];
-        for (let i = 0; i < recordsToSave.length; i += chunkSize) {
-          chunks.push(recordsToSave.slice(i, i + chunkSize));
+            const chunks: LandRecord[][] = [];
+            for (let i = 0; i < recordsToSave.length; i += chunkSize) {
+              chunks.push(recordsToSave.slice(i, i + chunkSize));
+            }
+
+            // 1. Write all chunk documents FIRST so onSnapshot on the parent document never reads stale chunks
+            await Promise.all(
+              chunks.map((chunkRecords, i) =>
+                setDoc(doc(db, 'records_cache', `${job.projectId}__chunk_${i}`), {
+                  projectId: job.projectId,
+                  chunkIndex: i,
+                  records: chunkRecords,
+                  lastUpdated: Date.now()
+                })
+              )
+            );
+
+            // 2. Save metadata doc in root collection last
+            await setDoc(doc(db, 'records_cache', job.projectId), {
+              records: chunks[0] || [],
+              chunked: true,
+              totalChunks: chunks.length,
+              totalRecords: recordsToSave.length,
+              hasPendingSheetMutation: job.hasPendingSheetMutation,
+              lastUpdated: Date.now(),
+              updatedBy: operatorName || user?.email || 'operator'
+            });
+          }
+          lastLocalCacheWriteRef.current = Date.now();
+          console.log("Records cache updated in Firestore successfully for project:", job.projectId);
+        } catch (err) {
+          console.error("Gagal menyimpan cache ke Firestore:", err);
         }
 
-        // 1. Write all chunk documents FIRST so onSnapshot on the parent document never reads stale chunks
-        await Promise.all(
-          chunks.map((chunkRecords, i) =>
-            setDoc(doc(db, 'records_cache', `${projectId}__chunk_${i}`), {
-              projectId,
-              chunkIndex: i,
-              records: chunkRecords,
-              lastUpdated: Date.now()
-            })
-          )
-        );
-
-        // 2. Save metadata doc in root collection last
-        await setDoc(doc(db, 'records_cache', projectId), {
-          records: chunks[0] || [],
-          chunked: true,
-          totalChunks: chunks.length,
-          totalRecords: recordsToSave.length,
-          hasPendingSheetMutation,
-          lastUpdated: Date.now(),
-          updatedBy: operatorName || user?.email || 'operator'
-        });
+        if (pendingFirestoreCacheWriteRef.current) {
+          currentJob = pendingFirestoreCacheWriteRef.current;
+          pendingFirestoreCacheWriteRef.current = null;
+        }
       }
-      console.log("Records cache updated in Firestore successfully for project:", projectId);
-    } catch (err) {
-      console.error("Gagal menyimpan cache ke Firestore:", err);
+    } finally {
+      firestoreCacheWritingRef.current = false;
     }
   };
 
@@ -2527,7 +2570,7 @@ export default function App() {
         cleanList.push({
           ...r,
           ...compactedTarget,
-          rowNumber: r.rowNumber || compactedTarget.rowNumber,
+          rowNumber: compactedTarget.rowNumber || r.rowNumber,
           plants: compactedTarget.plants,
           buildings: compactedTarget.buildings
         });
@@ -2671,22 +2714,24 @@ export default function App() {
     } catch (e) {
       console.warn("Gagal menyimpan ke cache lokal:", e);
     }
-    await saveRecordsToFirestoreCache(activeProjectId, sortedRecords, isOfflineOrGuest);
 
-    // 2. Synchronize to Google Spreadsheet if connected
+    // 2. Synchronize to Google Spreadsheet if connected (FAST PATH: 1-row write + instant local merge + async Firestore sync)
     if (!isOfflineOrGuest && targetSpreadsheetId) {
       try {
         await executeWithAuthRetry(async (activeAuthToken) => {
           const saved = await saveRecordToSpreadsheet(activeAuthToken, targetSpreadsheetId, record, isEdit, records, originalRecord);
-          const expectedMinCount = isEdit ? records.length : records.length + 1;
-          const updatedRecords = await fetchSpreadsheetRecords(activeAuthToken, targetSpreadsheetId, { expectedMinCount });
-          const verifiedRecords = verifyAndMergeRecords(updatedRecords, saved);
+          const verifiedRecords = verifyAndMergeRecords(sortedRecords, {
+            ...saved,
+            _lastModified: Date.now(),
+            _needsSheetSync: false
+          });
           const sortedVerified = [...verifiedRecords].sort(compareLandRecords);
           setRecords(sortedVerified);
           try {
             localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(sortedVerified));
           } catch (e) {}
-          await saveRecordsToFirestoreCache(activeProjectId, sortedVerified, false);
+          // Sync Firestore cache in background without blocking the Save button spinner (Sheets already confirmed 200 OK!)
+          void saveRecordsToFirestoreCache(activeProjectId, sortedVerified, false);
         });
         setSyncFeedback({
           type: 'success',
@@ -2714,6 +2759,7 @@ export default function App() {
         });
       }
     } else {
+      await saveRecordsToFirestoreCache(activeProjectId, sortedRecords, isOfflineOrGuest);
       setSyncFeedback({
         type: 'success',
         message: `✅ Berhasil disimpan (${record.CODE}). Data tersimpan aman di Database Cloud Firestore & Cache Lokal.`,
@@ -2920,21 +2966,23 @@ export default function App() {
     try {
       localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(sortedRefreshed));
     } catch (e) {}
-    await saveRecordsToFirestoreCache(activeProjectId, sortedRefreshed, isOfflineOrGuest);
 
-    // 2. Synchronize to Google Spreadsheet if connected
+    // 2. Synchronize to Google Spreadsheet if connected (FAST PATH: 1-row write + instant local merge + async Firestore sync)
     if (!isOfflineOrGuest && targetSpreadsheetId) {
       try {
         await executeWithAuthRetry(async (activeAuthToken) => {
           const saved = await saveRecordToSpreadsheet(activeAuthToken, targetSpreadsheetId, updatedRecord, true, records, originalRecord);
-          const refreshed = await fetchSpreadsheetRecords(activeAuthToken, targetSpreadsheetId, { expectedMinCount: records.length });
-          const verified = verifyAndMergeRecords(refreshed, saved);
+          const verified = verifyAndMergeRecords(sortedRefreshed, {
+            ...saved,
+            _lastModified: Date.now(),
+            _needsSheetSync: false
+          });
           const finalSorted = [...verified].sort(compareLandRecords);
           setRecords(finalSorted);
           try {
             localStorage.setItem(`project_ventura_records_cache_${activeProjectId}`, JSON.stringify(finalSorted));
           } catch (e) {}
-          await saveRecordsToFirestoreCache(activeProjectId, finalSorted, false);
+          void saveRecordsToFirestoreCache(activeProjectId, finalSorted, false);
         });
         setSyncFeedback({
           type: 'success',
@@ -2962,6 +3010,7 @@ export default function App() {
         });
       }
     } else {
+      await saveRecordsToFirestoreCache(activeProjectId, sortedRefreshed, isOfflineOrGuest);
       setSyncFeedback({
         type: 'success',
         message: `✅ Perubahan berhasil disimpan (${updatedRecord.CODE}).`,

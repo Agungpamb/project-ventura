@@ -433,6 +433,7 @@ export async function fetchSpreadsheetRecords(
 }
 
 const sheetHeadersVerifiedCols = new Map<string, number>();
+const sheetHeadersInFlight = new Map<string, Promise<number>>();
 
 function columnIndexToLetter(colIndex1Based: number): string {
   let n = colIndex1Based;
@@ -461,102 +462,114 @@ export async function ensureSheetColumnsAndHeaders(
 
   if (!forceRecheck) {
     const cachedCols = sheetHeadersVerifiedCols.get(spreadsheetId);
-    if (cachedCols && cachedCols >= expectedHeaders.length) {
+    if (cachedCols && cachedCols > 0) {
       return cachedCols;
     }
+    const existingInFlight = sheetHeadersInFlight.get(spreadsheetId);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
   }
 
-  let verifiedCols = 0;
-  try {
-    // 1. Check first sheet grid columnCount and expand if smaller than expectedHeaders.length
-    const metaRes = await fetchWithTimeout(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets(properties(sheetId,title,gridProperties))`,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-      12000
-    );
-    if (metaRes.ok) {
-      const metaData = await metaRes.json();
-      const firstSheet = metaData?.sheets?.[0]?.properties;
-      const currentCols = Number(firstSheet?.gridProperties?.columnCount || 0);
-      verifiedCols = currentCols;
+  const task = (async (): Promise<number> => {
+    let verifiedCols = 0;
+    try {
+      // 1. Check first sheet grid columnCount and expand if smaller than expectedHeaders.length
+      const metaRes = await fetchWithTimeout(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets(properties(sheetId,title,gridProperties))`,
+        { headers: { Authorization: `Bearer ${accessToken}` } },
+        12000
+      );
+      if (metaRes.ok) {
+        const metaData = await metaRes.json();
+        const firstSheet = metaData?.sheets?.[0]?.properties;
+        const currentCols = Number(firstSheet?.gridProperties?.columnCount || 0);
+        verifiedCols = currentCols;
 
-      if (firstSheet && typeof firstSheet.sheetId === 'number' && currentCols < expectedHeaders.length) {
-        const targetCols = expectedHeaders.length + 10;
-        const expandRes = await fetchWithTimeout(
-          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              requests: [
-                {
-                  updateSheetProperties: {
-                    properties: {
-                      sheetId: firstSheet.sheetId,
-                      gridProperties: {
-                        columnCount: targetCols
-                      }
-                    },
-                    fields: 'gridProperties.columnCount'
+        if (firstSheet && typeof firstSheet.sheetId === 'number' && currentCols < expectedHeaders.length) {
+          const targetCols = expectedHeaders.length + 10;
+          const expandRes = await fetchWithTimeout(
+            `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                requests: [
+                  {
+                    updateSheetProperties: {
+                      properties: {
+                        sheetId: firstSheet.sheetId,
+                        gridProperties: {
+                          columnCount: targetCols
+                        }
+                      },
+                      fields: 'gridProperties.columnCount'
+                    }
                   }
-                }
-              ]
-            })
-          },
-          12000
-        );
-        if (expandRes.ok) {
-          verifiedCols = targetCols;
-        } else {
-          console.warn(`ensureSheetColumnsAndHeaders: batchUpdate gagal (${expandRes.status}), grid tetap ${currentCols} kolom.`);
+                ]
+              })
+            },
+            12000
+          );
+          if (expandRes.ok) {
+            verifiedCols = targetCols;
+          } else {
+            console.warn(`ensureSheetColumnsAndHeaders: batchUpdate gagal (${expandRes.status}), grid tetap ${currentCols} kolom.`);
+          }
         }
       }
-    }
 
-    // 2. Append missing far-right header cells in row 1 (never overwriting existing column headers)
-    if (verifiedCols === 0 || verifiedCols >= expectedHeaders.length) {
-      const row1Res = await fetchWithTimeout(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/1:1`,
-        { headers: { Authorization: `Bearer ${accessToken}` } },
-        10000
-      );
-      if (row1Res.ok) {
-        const row1Data = await row1Res.json();
-        const existingHeaders: string[] = row1Data?.values?.[0] || [];
-        if (existingHeaders.length > 0 && existingHeaders.length < expectedHeaders.length) {
-          const maxWriteIdx = verifiedCols > 0 ? Math.min(expectedHeaders.length, verifiedCols) : expectedHeaders.length;
-          const startIdx = existingHeaders.length;
-          if (startIdx < maxWriteIdx) {
-            const missingHeaders = expectedHeaders.slice(startIdx, maxWriteIdx);
-            const startColLetter = columnIndexToLetter(startIdx + 1);
-            const hdrRes = await fetchWithTimeout(
-              `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${startColLetter}1?valueInputOption=USER_ENTERED`,
-              {
-                method: 'PUT',
-                headers: {
-                  Authorization: `Bearer ${accessToken}`,
-                  'Content-Type': 'application/json'
+      // 2. Append missing far-right header cells in row 1 (never overwriting existing column headers)
+      if (verifiedCols === 0 || verifiedCols >= expectedHeaders.length) {
+        const row1Res = await fetchWithTimeout(
+          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/1:1`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+          10000
+        );
+        if (row1Res.ok) {
+          const row1Data = await row1Res.json();
+          const existingHeaders: string[] = row1Data?.values?.[0] || [];
+          if (existingHeaders.length > 0 && existingHeaders.length < expectedHeaders.length) {
+            const maxWriteIdx = verifiedCols > 0 ? Math.min(expectedHeaders.length, verifiedCols) : expectedHeaders.length;
+            const startIdx = existingHeaders.length;
+            if (startIdx < maxWriteIdx) {
+              const missingHeaders = expectedHeaders.slice(startIdx, maxWriteIdx);
+              const startColLetter = columnIndexToLetter(startIdx + 1);
+              await fetchWithTimeout(
+                `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${startColLetter}1?valueInputOption=USER_ENTERED`,
+                {
+                  method: 'PUT',
+                  headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify({ values: [missingHeaders] })
                 },
-                body: JSON.stringify({ values: [missingHeaders] })
-              },
-              12000
-            );
-            if (hdrRes.ok && verifiedCols >= expectedHeaders.length) {
-              sheetHeadersVerifiedCols.set(spreadsheetId, verifiedCols);
+                12000
+              );
             }
           }
-        } else if (verifiedCols >= expectedHeaders.length) {
-          sheetHeadersVerifiedCols.set(spreadsheetId, verifiedCols);
         }
       }
+
+      // Cache verified column count for this session (even if < expectedHeaders.length when sheet expand isn't allowed)
+      // so subsequent saves don't repeat 2-3 metadata/header HTTP round-trips on every single save!
+      if (verifiedCols > 0) {
+        sheetHeadersVerifiedCols.set(spreadsheetId, verifiedCols);
+      }
+    } catch (err) {
+      console.warn('ensureSheetColumnsAndHeaders warning (non-fatal):', err);
+    } finally {
+      sheetHeadersInFlight.delete(spreadsheetId);
     }
-  } catch (err) {
-    console.warn('ensureSheetColumnsAndHeaders warning (non-fatal):', err);
-  }
-  return verifiedCols;
+    return verifiedCols;
+  })();
+
+  sheetHeadersInFlight.set(spreadsheetId, task);
+  return task;
 }
 
 /**
@@ -634,50 +647,68 @@ export async function saveRecordToSpreadsheet(
     }
 
     // 4. Live Idempotency & Row-Identity Verification directly in Google Sheets Database
-    // Always verify against live columns A:D (CODE, DESA, SPAN, NOBID) and IP (ID_UNIK, col 249) when editing
-    // so a stale or sorted rowNumber NEVER overwrites the parcel above or below it!
+    // Run header verification IN PARALLEL with the lightweight single-row Row Guard check!
+    // Fast path: check ONLY candidate row (A{row}:D{row} & IP{row}:IP{row}) first (~150ms vs 2s full-column scan);
+    // only fall back to scanning full A:D & IP:IP if candidate row didn't match!
+    const headersPromise = ensureSheetColumnsAndHeaders(accessToken, spreadsheetId);
+
+    const rowValuesMatch = (rCode: string, rDesa: string, rSpan: string, rNobid: string, rIdUnik: string): boolean => {
+      if (origId && rIdUnik && rIdUnik === origId) return true;
+      if (origCode && rCode && rCode === origCode) return true;
+      if (origDesa && origSpan && origNobid && rDesa === origDesa && rSpan === origSpan && rNobid === origNobid) return true;
+      if (currId && rIdUnik && rIdUnik === currId) return true;
+      if (currCode && rCode && rCode === currCode) return true;
+      if (currDesa && currSpan && currNobid && rDesa === currDesa && rSpan === currSpan && rNobid === currNobid) return true;
+      return false;
+    };
+
     if (isEdit) {
       try {
-        const checkResponse = await fetchWithTimeout(
-          `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=A:D&ranges=IP:IP`,
-          {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json'
+        let fastVerified = false;
+        if (targetRowIndex && targetRowIndex > 1) {
+          const singleRes = await fetchWithTimeout(
+            `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=A${targetRowIndex}:D${targetRowIndex}&ranges=IP${targetRowIndex}:IP${targetRowIndex}`,
+            {
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json'
+              }
+            },
+            8000
+          );
+          if (singleRes.ok) {
+            const singleData = await singleRes.json();
+            const rowAbcd: string[] = singleData.valueRanges?.[0]?.values?.[0] || [];
+            const rowIdVal: string = (singleData.valueRanges?.[1]?.values?.[0]?.[0] || '').trim();
+            const rCode = (rowAbcd[0] || '').trim().toUpperCase();
+            const rDesa = (rowAbcd[1] || '').trim().toUpperCase();
+            const rSpan = (rowAbcd[2] || '').trim().toUpperCase();
+            const rNobid = (rowAbcd[3] || '').trim().toUpperCase();
+            if (rowValuesMatch(rCode, rDesa, rSpan, rNobid, rowIdVal)) {
+              fastVerified = true;
             }
-          },
-          10000
-        );
+          }
+        }
 
-        if (checkResponse.ok) {
-          const checkData = await checkResponse.json();
-          const abcdRows: string[][] = checkData.valueRanges?.[0]?.values || [];
-          const idUnikRows: string[][] = checkData.valueRanges?.[1]?.values || [];
-          const maxRows = Math.max(abcdRows.length, idUnikRows.length);
+        if (!fastVerified) {
+          const checkResponse = await fetchWithTimeout(
+            `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=A:D&ranges=IP:IP`,
+            {
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/json'
+              }
+            },
+            10000
+          );
 
-          const isRowMatch = (rIdx: number): boolean => {
-            if (rIdx <= 0 || rIdx >= maxRows) return false;
-            const rCode = (abcdRows[rIdx]?.[0] || '').trim().toUpperCase();
-            const rDesa = (abcdRows[rIdx]?.[1] || '').trim().toUpperCase();
-            const rSpan = (abcdRows[rIdx]?.[2] || '').trim().toUpperCase();
-            const rNobid = (abcdRows[rIdx]?.[3] || '').trim().toUpperCase();
-            const rIdUnik = (idUnikRows[rIdx]?.[0] || '').trim();
+          if (checkResponse.ok) {
+            const checkData = await checkResponse.json();
+            const abcdRows: string[][] = checkData.valueRanges?.[0]?.values || [];
+            const idUnikRows: string[][] = checkData.valueRanges?.[1]?.values || [];
+            const maxRows = Math.max(abcdRows.length, idUnikRows.length);
 
-            if (origId && rIdUnik && rIdUnik === origId) return true;
-            if (origCode && rCode && rCode === origCode) return true;
-            if (origDesa && origSpan && origNobid && rDesa === origDesa && rSpan === origSpan && rNobid === origNobid) return true;
-            if (currId && rIdUnik && rIdUnik === currId) return true;
-            if (currCode && rCode && rCode === currCode) return true;
-            if (currDesa && currSpan && currNobid && rDesa === currDesa && rSpan === currSpan && rNobid === currNobid) return true;
-            return false;
-          };
-
-          // First verify if candidate targetRowIndex actually matches this record in the live sheet
-          const candidateArrayIdx = targetRowIndex && targetRowIndex > 1 ? targetRowIndex - 1 : -1;
-          if (candidateArrayIdx > 0 && isRowMatch(candidateArrayIdx)) {
-            // Verified! Candidate row in Google Sheets is indeed our target parcel.
-          } else {
-            // Candidate row did NOT match (or was undefined) — scan live sheet to locate the exact row!
+            const candidateArrayIdx = targetRowIndex && targetRowIndex > 1 ? targetRowIndex - 1 : -1;
             let foundSheetRow: number | undefined = undefined;
 
             // Priority pass 1: Match originalRecord identity (ID_UNIK, CODE, or DESA+SPAN+NOBID)
@@ -744,8 +775,8 @@ export async function saveRecordToSpreadsheet(
       record.rowNumber = targetRowIndex;
     }
 
-    // Ensure Google Sheet grid has room for far-right QC Awal + 4th photo columns (indices 305..320)
-    const verifiedGridCols = await ensureSheetColumnsAndHeaders(accessToken, spreadsheetId);
+    // Wait for parallel header check (instant 0ms when cached after first save!)
+    const verifiedGridCols = await headersPromise;
 
     const fullRowValues = recordToRow(record);
     // If sheet grid couldn't be expanded by this user, trim rowValues to verifiedGridCols so core columns (A..305 incl. all Drive links!) STILL save!
