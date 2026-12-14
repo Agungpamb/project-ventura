@@ -68,6 +68,264 @@ const normalizeDesa = (val: any): string => {
     .replace(/[^a-z0-9]/g, '');
 };
 
+const isValidDesaName = (val: any): boolean => {
+  const norm = normalizeDesa(val);
+  return Boolean(norm && norm !== 'null' && norm !== 'undefined' && norm !== 'kosong' && norm !== 'none' && norm !== 'na');
+};
+
+type LngLatRing = [number, number][];
+
+interface Seg2D {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  ringIdx: number;
+}
+
+const extractOuterRingsFromGeometry = (geom: any): LngLatRing[] => {
+  if (!geom?.coordinates) return [];
+  const toRing = (coords: any[]): LngLatRing =>
+    coords
+      .filter((pt: any) => Array.isArray(pt) && pt.length >= 2 && Number.isFinite(Number(pt[0])) && Number.isFinite(Number(pt[1])))
+      .map((pt: any) => [Number(pt[0]), Number(pt[1])] as [number, number]);
+
+  if (geom.type === 'Polygon' && Array.isArray(geom.coordinates[0])) {
+    const r = toRing(geom.coordinates[0]);
+    return r.length >= 3 ? [r] : [];
+  }
+  if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+    const rings: LngLatRing[] = [];
+    for (const poly of geom.coordinates) {
+      if (Array.isArray(poly?.[0])) {
+        const r = toRing(poly[0]);
+        if (r.length >= 3) rings.push(r);
+      }
+    }
+    return rings;
+  }
+  return [];
+};
+
+const computeRingBBox = (ring: LngLatRing) => {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x, y] of ring) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return { minX, maxX, minY, maxY };
+};
+
+// Dissolve adjacent neighboring-village parcel polygons into clean hollow outer Koridor ROW boundary lines
+// (strips interior shared borders between neighboring parcels and borders shared with the active village)
+const buildDissolvedCorridorLines = (
+  otherRings: LngLatRing[],
+  activeRings: LngLatRing[]
+): [number, number][][] => {
+  if (otherRings.length === 0) return [];
+
+  const EPS = 3e-6; // ~0.33 m snapping tolerance for GIS parcel edges (60x smaller than ROW width)
+
+  const extractSegments = (rings: LngLatRing[]): Seg2D[] => {
+    const segs: Seg2D[] = [];
+    rings.forEach((ring, ringIdx) => {
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i];
+        const b = ring[(i + 1) % ring.length];
+        if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-9) continue;
+        segs.push({
+          ax: a[0],
+          ay: a[1],
+          bx: b[0],
+          by: b[1],
+          minX: Math.min(a[0], b[0]),
+          maxX: Math.max(a[0], b[0]),
+          minY: Math.min(a[1], b[1]),
+          maxY: Math.max(a[1], b[1]),
+          ringIdx
+        });
+      }
+    });
+    return segs;
+  };
+
+  const allVertices: [number, number][] = [];
+  for (const ring of otherRings) {
+    for (const pt of ring) allVertices.push(pt);
+  }
+  for (const ring of activeRings) {
+    for (const pt of ring) allVertices.push(pt);
+  }
+
+  const splitAtVertices = (segs: Seg2D[]): Seg2D[] => {
+    const out: Seg2D[] = [];
+    for (const s of segs) {
+      const dx = s.bx - s.ax;
+      const dy = s.by - s.ay;
+      const lenSq = dx * dx + dy * dy;
+      const len = Math.sqrt(lenSq);
+      if (len < 1e-9) continue;
+
+      const cuts: { t: number; x: number; y: number }[] = [];
+      for (let k = 0; k < allVertices.length; k++) {
+        const vx = allVertices[k][0];
+        const vy = allVertices[k][1];
+        if (vx < s.minX - EPS || vx > s.maxX + EPS || vy < s.minY - EPS || vy > s.maxY + EPS) continue;
+        const t = ((vx - s.ax) * dx + (vy - s.ay) * dy) / lenSq;
+        if (t <= 0 || t >= 1) continue;
+        const distA = t * len;
+        const distB = (1 - t) * len;
+        if (distA <= EPS || distB <= EPS) continue;
+        const px = s.ax + t * dx;
+        const py = s.ay + t * dy;
+        if (Math.hypot(vx - px, vy - py) <= EPS) {
+          cuts.push({ t, x: vx, y: vy });
+        }
+      }
+
+      if (cuts.length === 0) {
+        out.push(s);
+        continue;
+      }
+
+      cuts.sort((c1, c2) => c1.t - c2.t);
+      const pts: [number, number][] = [[s.ax, s.ay]];
+      for (const c of cuts) {
+        const last = pts[pts.length - 1];
+        if (Math.hypot(c.x - last[0], c.y - last[1]) > EPS) {
+          pts.push([c.x, c.y]);
+        }
+      }
+      const last = pts[pts.length - 1];
+      if (Math.hypot(s.bx - last[0], s.by - last[1]) > EPS) {
+        pts.push([s.bx, s.by]);
+      } else {
+        pts[pts.length - 1] = [s.bx, s.by];
+      }
+
+      for (let p = 0; p < pts.length - 1; p++) {
+        const [ax, ay] = pts[p];
+        const [bx, by] = pts[p + 1];
+        if (Math.hypot(bx - ax, by - ay) < 1e-9) continue;
+        out.push({
+          ax,
+          ay,
+          bx,
+          by,
+          minX: Math.min(ax, bx),
+          maxX: Math.max(ax, bx),
+          minY: Math.min(ay, by),
+          maxY: Math.max(ay, by),
+          ringIdx: s.ringIdx
+        });
+      }
+    }
+    return out;
+  };
+
+  const segmentsMatch = (s1: Seg2D, s2: Seg2D): boolean => {
+    if (
+      Math.abs(s1.minX - s2.minX) > EPS ||
+      Math.abs(s1.maxX - s2.maxX) > EPS ||
+      Math.abs(s1.minY - s2.minY) > EPS ||
+      Math.abs(s1.maxY - s2.maxY) > EPS
+    ) {
+      return false;
+    }
+    const sameDir =
+      Math.hypot(s1.ax - s2.ax, s1.ay - s2.ay) <= EPS &&
+      Math.hypot(s1.bx - s2.bx, s1.by - s2.by) <= EPS;
+    if (sameDir) return true;
+    return (
+      Math.hypot(s1.ax - s2.bx, s1.ay - s2.by) <= EPS &&
+      Math.hypot(s1.bx - s2.ax, s1.by - s2.ay) <= EPS
+    );
+  };
+
+  const pointNearSegment = (px: number, py: number, ax: number, ay: number, bx: number, by: number): boolean => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-18) return Math.hypot(px - ax, py - ay) <= EPS;
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy)) <= EPS;
+  };
+
+  const allRingsWithBBox = [
+    ...otherRings.map(r => ({ ring: r, bbox: computeRingBBox(r) })),
+    ...activeRings.map(r => ({ ring: r, bbox: computeRingBBox(r) }))
+  ];
+
+  const isStrictlyInsideAnyRing = (px: number, py: number): boolean => {
+    for (const { ring, bbox } of allRingsWithBBox) {
+      if (px < bbox.minX - EPS || px > bbox.maxX + EPS || py < bbox.minY - EPS || py > bbox.maxY + EPS) continue;
+      let onBoundary = false;
+      for (let i = 0; i < ring.length; i++) {
+        const a = ring[i];
+        const b = ring[(i + 1) % ring.length];
+        if (pointNearSegment(px, py, a[0], a[1], b[0], b[1])) {
+          onBoundary = true;
+          break;
+        }
+      }
+      if (onBoundary) continue;
+
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const xi = ring[i][0], yi = ring[i][1];
+        const xj = ring[j][0], yj = ring[j][1];
+        const intersect = (yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+        if (intersect) inside = !inside;
+      }
+      if (inside) return true;
+    }
+    return false;
+  };
+
+  const otherAtomic = splitAtVertices(extractSegments(otherRings));
+  const activeAtomic = splitAtVertices(extractSegments(activeRings));
+
+  const kept: [number, number][][] = [];
+  for (let i = 0; i < otherAtomic.length; i++) {
+    const s = otherAtomic[i];
+    let isSharedInterior = false;
+    for (let j = 0; j < otherAtomic.length; j++) {
+      if (i === j) continue;
+      if (segmentsMatch(s, otherAtomic[j])) {
+        isSharedInterior = true;
+        break;
+      }
+    }
+    if (isSharedInterior) continue;
+
+    let touchesActive = false;
+    for (let k = 0; k < activeAtomic.length; k++) {
+      if (segmentsMatch(s, activeAtomic[k])) {
+        touchesActive = true;
+        break;
+      }
+    }
+    if (touchesActive) continue;
+
+    const mx = (s.ax + s.bx) / 2;
+    const my = (s.ay + s.by) / 2;
+    if (isStrictlyInsideAnyRing(mx, my)) continue;
+
+    kept.push([
+      [s.ax, s.ay],
+      [s.bx, s.by]
+    ]);
+  }
+
+  return kept;
+};
+
 const normalizeSpan = (val: any): string => {
   if (!val) return '';
   let s = String(val).toLowerCase().trim();
@@ -1290,10 +1548,8 @@ export default function PetaBidangTanah({
 
     const spanBidangBounds: L.LatLngBounds[] = [];
     const spanOtherBounds: L.LatLngBounds[] = [];
-
-    const hasLineTapakTower = loadedGeoJSONs.some(
-      l => l.type === 'jalur' && /tower|tapak|tiang/i.test(l.name || '')
-    );
+    const activeBidangRings: LngLatRing[] = [];
+    const otherDesaBidangRings: LngLatRing[] = [];
 
     let parcelColorSeq = 0;
 
@@ -1320,7 +1576,8 @@ export default function PetaBidangTanah({
           ? props[layer.fieldMapping.nobid] 
           : findPropCaseInsensitive(props, ['nobiddc', 'nobiddis', 'nobid', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'nib']);
 
-        const isSameDesa = !normSelDesa || normalizeDesa(featDesa) === normSelDesa;
+        const normFeatDesa = normalizeDesa(featDesa);
+        const isSameDesa = !normSelDesa || normFeatDesa === normSelDesa;
         const isSameSpan = normSelSpan && normalizeSpan(featSpan) === normSelSpan;
         const isFeatureTower = isTowerLayer || Boolean(
           findPropCaseInsensitive(props, [
@@ -1332,8 +1589,36 @@ export default function PetaBidangTanah({
           (props.layer && String(props.layer).toLowerCase().includes('tapak'))
         );
 
+        // Collect neighboring-village parcel polygons (non-null DESA !== selectedDesa) to render empty Koridor ROW lines
+        const isOtherDesaBidang =
+          Boolean(normSelDesa) &&
+          isValidDesaName(featDesa) &&
+          normFeatDesa !== normSelDesa &&
+          !isJalurLayer &&
+          !isFeatureTower &&
+          !isBatasDesaLayer &&
+          !isBuildingLayer &&
+          (feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon');
+
+        if (isOtherDesaBidang) {
+          const rings = extractOuterRingsFromGeometry(feature.geometry);
+          rings.forEach(r => otherDesaBidangRings.push(r));
+          return;
+        }
+
         // Render all features in selectedDesa (plus continuous jalur/towers/batas desa across the span frame)
         if (isSameDesa || isJalurLayer || isFeatureTower || isBatasDesaLayer || isBuildingLayer) {
+          if (
+            isSameDesa &&
+            !isJalurLayer &&
+            !isFeatureTower &&
+            !isBatasDesaLayer &&
+            !isBuildingLayer &&
+            (feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon')
+          ) {
+            const rings = extractOuterRingsFromGeometry(feature.geometry);
+            rings.forEach(r => activeBidangRings.push(r));
+          }
           const isHighlighted = isSameSpan || isJalurLayer || isFeatureTower;
 
           // Feature classification matching reference PDF Legend
@@ -1487,26 +1772,13 @@ export default function PetaBidangTanah({
 
           const towerLabel = featPropsTower(feature.properties, layer);
 
-          // Reference PDF Tapak Tower marker HTML: light yellow label box (#FEF9C3) + red X square when CAD line absent
-          const buildTowerMarkerHtml = () => hasLineTapakTower
-            ? `
+          // Tapak Tower Point marker: only render the clean yellow label box (#FEF9C3) without synthetic red box
+          // (user's GeoJSON already provides the Tapak Tower square/cross geometry)
+          const buildTowerMarkerHtml = () => `
               <div class="relative flex items-center justify-center pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
                 <span class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 whitespace-nowrap leading-tight shadow-xs">
                   ${towerLabel}
                 </span>
-              </div>
-            `
-            : `
-              <div class="relative flex items-center justify-center pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                <div class="w-8 h-8 border-[1.5px] border-red-600 relative flex items-center justify-center">
-                  <svg viewBox="0 0 32 32" class="absolute inset-0 w-full h-full pointer-events-none">
-                    <line x1="0" y1="0" x2="32" y2="32" stroke="#dc2626" stroke-width="1.3" />
-                    <line x1="32" y1="0" x2="0" y2="32" stroke="#dc2626" stroke-width="1.3" />
-                  </svg>
-                  <span class="relative z-10 bg-[#FEF9C3] text-slate-950 font-bold text-[9px] px-1 py-[0.5px] border border-slate-700/80 whitespace-nowrap leading-none">
-                    ${towerLabel}
-                  </span>
-                </div>
               </div>
             `;
 
@@ -1518,8 +1790,8 @@ export default function PetaBidangTanah({
                 const icon = L.divIcon({
                   className: 'custom-tower-marker-top',
                   html: buildTowerMarkerHtml(),
-                  iconSize: hasLineTapakTower ? [44, 18] : [36, 36],
-                  iconAnchor: hasLineTapakTower ? [22, 9] : [18, 18]
+                  iconSize: [48, 18],
+                  iconAnchor: [24, 9]
                 });
                 return L.marker(latlng, { icon });
               }
@@ -1585,8 +1857,8 @@ export default function PetaBidangTanah({
                 const icon = L.divIcon({
                   className: 'custom-tower-marker-bottom',
                   html: buildTowerMarkerHtml(),
-                  iconSize: hasLineTapakTower ? [44, 18] : [36, 36],
-                  iconAnchor: hasLineTapakTower ? [22, 9] : [18, 18]
+                  iconSize: [48, 18],
+                  iconAnchor: [24, 9]
                 });
                 return L.marker(latlng, { icon });
               }
@@ -1655,6 +1927,81 @@ export default function PetaBidangTanah({
         }
       });
     });
+
+    // Render empty Koridor ROW outer lines for neighboring (non-active) villages that exist in GeoJSON
+    // (Leaves space null/blank when neighboring village has no geometry or null DESA)
+    if (otherDesaBidangRings.length > 0) {
+      let refMinLng = Infinity, refMaxLng = -Infinity, refMinLat = Infinity, refMaxLat = -Infinity;
+      const expandRef = (lat: number, lng: number) => {
+        if (lng < refMinLng) refMinLng = lng;
+        if (lng > refMaxLng) refMaxLng = lng;
+        if (lat < refMinLat) refMinLat = lat;
+        if (lat > refMaxLat) refMaxLat = lat;
+      };
+      (spanBidangBounds.length > 0 ? spanBidangBounds : spanOtherBounds).forEach(b => {
+        if (b.isValid()) {
+          expandRef(b.getSouth(), b.getWest());
+          expandRef(b.getNorth(), b.getEast());
+        }
+      });
+      towerPoints.forEach(tw => {
+        if (Number.isFinite(tw.lat) && Number.isFinite(tw.lng)) {
+          expandRef(tw.lat, tw.lng);
+        }
+      });
+
+      const hasRefBox = Number.isFinite(refMinLng) && Number.isFinite(refMaxLng);
+      const PAD_DEG = 0.04; // ~4.4 km radius around active span
+      const ringNearRef = (ring: LngLatRing) => {
+        if (!hasRefBox) return true;
+        const bb = computeRingBBox(ring);
+        return !(
+          bb.maxX < refMinLng - PAD_DEG ||
+          bb.minX > refMaxLng + PAD_DEG ||
+          bb.maxY < refMinLat - PAD_DEG ||
+          bb.minY > refMaxLat + PAD_DEG
+        );
+      };
+
+      const nearbyOtherRings = otherDesaBidangRings.filter(ringNearRef);
+      const nearbyActiveRings = activeBidangRings.filter(ringNearRef);
+      const corridorLines = buildDissolvedCorridorLines(nearbyOtherRings, nearbyActiveRings);
+
+      if (corridorLines.length > 0) {
+        const corridorGeoJson: any = {
+          type: 'Feature',
+          properties: { kind: 'koridor_row_other_desa' },
+          geometry: {
+            type: 'MultiLineString',
+            coordinates: corridorLines
+          }
+        };
+
+        const topCorridorLayer = L.geoJSON(corridorGeoJson, {
+          interactive: false,
+          style: () => ({
+            color: '#111827',
+            weight: 1.1,
+            opacity: 0.95
+          })
+        }).addTo(topLayerGroup);
+        if (typeof (topCorridorLayer as any).bringToBack === 'function') {
+          (topCorridorLayer as any).bringToBack();
+        }
+
+        const bottomCorridorLayer = L.geoJSON(corridorGeoJson, {
+          interactive: false,
+          style: () => ({
+            color: '#e2e8f0',
+            weight: 1.25,
+            opacity: 0.9
+          })
+        }).addTo(bottomLayerGroup);
+        if (typeof (bottomCorridorLayer as any).bringToBack === 'function') {
+          (bottomCorridorLayer as any).bringToBack();
+        }
+      }
+    }
 
     // Inject SVG diagonal hatch & wavy water pattern definitions into Top Map's SVG container
     ensureTopMapSvgHatchDefs(topMap);
@@ -1797,11 +2144,13 @@ export default function PetaBidangTanah({
       const parentNoBid = r.NOBID || String(i + 1);
       const rawLuas = parseFloat(String(r.LUAS || '0').replace(',', '.'));
       const luasRounded = Number.isFinite(rawLuas) && rawLuas > 0 ? String(Math.round(rawLuas)) : '';
+      const rawPenutup = (r.PENUTUP_LAHAN || '').trim();
+      const penutupDisplay = rawPenutup && rawPenutup !== '-' ? rawPenutup.toUpperCase() : '';
       allRows.push({
         key: r.ID_UNIK || `parent-${i}`,
         noBidang: parentNoBid,
         pihak: (r.NAMA || '').trim().toUpperCase(),
-        obyek: '',
+        obyek: penutupDisplay,
         luasInt: luasRounded,
         record: r,
         isBuilding: false
@@ -2743,7 +3092,7 @@ export default function PetaBidangTanah({
                 <table
                   key={blockIdx}
                   className="border-collapse text-[8.5px] text-black shrink-0"
-                  style={{ width: '16.8%', minWidth: '188px' }}
+                  style={{ width: '21.5%', minWidth: '245px' }}
                 >
                   <thead>
                     <tr className="border-b border-black font-bold text-center leading-tight bg-white">
@@ -2753,7 +3102,7 @@ export default function PetaBidangTanah({
                       <th className="py-1 px-1.5 border-r border-black">
                         PIHAK YANG BERHAK
                       </th>
-                      <th className="py-1 px-1 border-r border-black w-[38px]">
+                      <th className="py-1 px-1 border-r border-black w-[80px]">
                         OBYEK
                       </th>
                       <th className="py-1 px-1 border-r border-black w-[48px] whitespace-nowrap">
@@ -2776,7 +3125,7 @@ export default function PetaBidangTanah({
                           <td className="py-[2px] px-1.5 border-r border-black text-left uppercase font-normal truncate max-w-[115px]">
                             {row.pihak}
                           </td>
-                          <td className="py-[2px] px-1 border-r border-black text-left uppercase font-normal truncate max-w-[46px]">
+                          <td className="py-[2px] px-1 border-r border-black text-left uppercase font-normal truncate max-w-[92px]">
                             {row.obyek}
                           </td>
                           <td className="py-[2px] px-1 border-r border-black text-right font-normal tabular-nums">
