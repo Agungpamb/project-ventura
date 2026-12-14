@@ -33,6 +33,12 @@ interface DocUploadProps {
   inventoryPdfConfig?: InventoryFormPdfConfig;
   loadedGeoJSONs?: any[];
   preselectedRecordId?: string | null;
+  /** Embedded inside FormInput Tab 1 (hides search sidebar & Form Invent PDF tab, binds directly to live form record) */
+  embedded?: boolean;
+  /** Live LandRecord from FormInput so upload immediately works & carries latest edits without saving twice */
+  embeddedRecord?: LandRecord | null;
+  /** Optional hook called right before batch upload (e.g. auto-save a newly created unsaved parcel first) */
+  onBeforeUpload?: () => Promise<LandRecord | null>;
 }
 
 type DocType = 
@@ -101,7 +107,10 @@ export default function DocUpload({
   activeProjectName,
   inventoryPdfConfig,
   loadedGeoJSONs,
-  preselectedRecordId = null
+  preselectedRecordId = null,
+  embedded = false,
+  embeddedRecord = null,
+  onBeforeUpload
 }: DocUploadProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(preselectedRecordId || null);
@@ -257,10 +266,32 @@ export default function DocUpload({
     return map;
   }, [allSlots]);
 
-  // Selected Record details
+  // Selected Record details — in embedded mode bind directly to live form record (merged with live Drive folder / rowNumber)
   const selectedRecord = useMemo(() => {
-    return records.find(r => r.ID_UNIK === selectedRecordId) || null;
-  }, [records, selectedRecordId]);
+    if (embedded && embeddedRecord) {
+      const liveMatch = records.find(
+        r =>
+          (embeddedRecord.ID_UNIK && r.ID_UNIK === embeddedRecord.ID_UNIK) ||
+          (embeddedRecord.CODE && r.CODE && r.CODE.trim().toUpperCase() === embeddedRecord.CODE.trim().toUpperCase())
+      );
+      if (liveMatch) {
+        return {
+          ...liveMatch,
+          ...embeddedRecord,
+          rowNumber: liveMatch.rowNumber || embeddedRecord.rowNumber,
+          ID_UNIK: liveMatch.ID_UNIK || embeddedRecord.ID_UNIK,
+          DRIVE_FOLDER_ID: embeddedRecord.DRIVE_FOLDER_ID || liveMatch.DRIVE_FOLDER_ID
+        };
+      }
+      return embeddedRecord;
+    }
+    if (!selectedRecordId) return null;
+    return (
+      records.find(r => r.ID_UNIK === selectedRecordId) ||
+      records.find(r => r.CODE && r.CODE.trim().toUpperCase() === selectedRecordId.trim().toUpperCase()) ||
+      null
+    );
+  }, [embedded, embeddedRecord, records, selectedRecordId]);
 
   // Filtered list of records to select from
   const filteredRecords = useMemo(() => {
@@ -291,14 +322,15 @@ export default function DocUpload({
     setBatchProgress({ total: 0, completed: 0, failed: 0, archivedTotal: 0 });
   };
 
-  // Clear staging when switching selected parcel via preselectedRecordId prop
-  const prevRecordIdRef = useRef<string | null>(selectedRecordId);
+  // Clear staging when switching selected parcel (by ID_UNIK or CODE)
+  const activeParcelIdentity = selectedRecord?.ID_UNIK || selectedRecord?.CODE || selectedRecordId || null;
+  const prevRecordIdRef = useRef<string | null>(activeParcelIdentity);
   useEffect(() => {
-    if (prevRecordIdRef.current !== selectedRecordId) {
-      prevRecordIdRef.current = selectedRecordId;
+    if (prevRecordIdRef.current !== activeParcelIdentity) {
+      prevRecordIdRef.current = activeParcelIdentity;
       clearAllStagedFiles();
     }
-  }, [selectedRecordId]);
+  }, [activeParcelIdentity]);
 
   const stagedEntries = useMemo(() => {
     return (Object.entries(stagedFiles) as Array<[DocType, StagedSlotFile | undefined]>)
@@ -515,10 +547,29 @@ export default function DocUpload({
 
     if (jobs.length === 0 || isBatchUploading) return;
 
-    const targetRecord = selectedRecord;
+    let targetRecord = selectedRecord;
     setIsBatchUploading(true);
     setStatusMessage(null);
     setBatchProgress({ total: jobs.length, completed: 0, failed: 0, archivedTotal: 0 });
+
+    // Optional pre-upload hook (e.g. auto-save newly typed parcel before uploading so user never has to save twice!)
+    if (onBeforeUpload) {
+      try {
+        const ensured = await onBeforeUpload();
+        if (!ensured) {
+          setIsBatchUploading(false);
+          return;
+        }
+        targetRecord = ensured;
+      } catch (preErr: any) {
+        setIsBatchUploading(false);
+        setStatusMessage({
+          type: 'error',
+          text: preErr?.message || 'Gagal menyiapkan data bidang sebelum upload. Pastikan Desa, Span, No. Bidang, dan Nama sudah terisi.'
+        });
+        return;
+      }
+    }
 
     // Mark all jobs as queued initially
     setSlotStatuses((prev) => {
@@ -1082,10 +1133,18 @@ export default function DocUpload({
     );
   };
 
+  const visibleCategoryTabs = useMemo(
+    () =>
+      embedded
+        ? PARCEL_SUBFOLDERS.filter((c) => c !== '4. Form Invent')
+        : PARCEL_SUBFOLDERS,
+    [embedded]
+  );
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" id="sip_doc_upload">
-      {/* Left panel: List of land records to select */}
-      {!preselectedRecordId && (
+    <div className={embedded ? 'w-full' : 'grid grid-cols-1 lg:grid-cols-12 gap-6'} id="sip_doc_upload">
+      {/* Left panel: List of land records to select (hidden when preselected or embedded inside FormInput) */}
+      {!preselectedRecordId && !embedded && (
         <div className="lg:col-span-4 glass-card p-5 rounded-2xl shadow-xl flex flex-col h-[640px]">
           <div>
             <h2 className="text-md font-bold text-slate-900 dark:text-white tracking-tight flex items-center gap-1.5">
@@ -1260,8 +1319,12 @@ export default function DocUpload({
         </div>
       )}
 
-      {/* Right panel: Active upload view with 4 Category Folders */}
-      <div className={`${preselectedRecordId ? 'lg:col-span-12' : 'lg:col-span-8'} glass-card p-6 rounded-2xl shadow-xl flex flex-col justify-between min-h-[640px]`}>
+      {/* Right panel: Active upload view with Category Folders */}
+      <div className={`${
+        embedded
+          ? 'w-full bg-slate-50/70 dark:bg-slate-900/40 border border-slate-200 dark:border-white/10 p-5 rounded-2xl space-y-5'
+          : `${preselectedRecordId ? 'lg:col-span-12' : 'lg:col-span-8'} glass-card p-6 rounded-2xl shadow-xl flex flex-col justify-between min-h-[640px]`
+      }`}>
         {selectedRecord ? (
           <div className="space-y-5 flex-1 flex flex-col justify-between">
             <div className="space-y-4">
@@ -1460,9 +1523,11 @@ export default function DocUpload({
                 )}
               </div>
 
-              {/* 4 Category Navigation Tabs */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 border-b border-slate-200 dark:border-white/10 pb-3">
-                {PARCEL_SUBFOLDERS.map((category) => {
+              {/* Category Navigation Tabs (3 Upload Folders in embedded mode, 4 in standalone mode) */}
+              <div className={`grid gap-2 border-b border-slate-200 dark:border-white/10 pb-3 ${
+                embedded ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-2 sm:grid-cols-4'
+              }`}>
+                {visibleCategoryTabs.map((category) => {
                   const isActive = activeCategoryTab === category;
                   const catStaged = stagedCountByCategory[category] || 0;
                   const shortLabel = category === '1. Dokumentasi Lapangan dan Foto Warga' ? '1. Foto Lapangan'
@@ -1606,8 +1671,8 @@ export default function DocUpload({
                 </div>
               )}
 
-              {/* Category 4: Form Invent */}
-              {activeCategoryTab === '4. Form Invent' && (
+              {/* Category 4: Form Invent — hidden in embedded mode (Form Invent done via Daftar Nominatif) */}
+              {!embedded && activeCategoryTab === '4. Form Invent' && (
                 <div className="space-y-5 animate-fadeIn">
                   <div className="p-5 rounded-2xl border border-amber-300 dark:border-amber-500/30 bg-gradient-to-br from-amber-50 via-white to-amber-50/40 dark:from-amber-500/10 dark:via-slate-900/60 dark:to-slate-900/80 space-y-4">
                     <div className="flex items-start gap-3">

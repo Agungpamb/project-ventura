@@ -249,7 +249,7 @@ export default function FormInput({
       handleChange(field, val);
     }
   };
-  const [activeTab, setActiveTab] = useState<'lahan_pemilik' | 'alas_bangunan' | 'tanaman' | 'administrasi' | 'cetak_unggah'>('lahan_pemilik');
+  const [activeTab, setActiveTab] = useState<'lahan_pemilik' | 'alas_bangunan' | 'tanaman' | 'administrasi'>('lahan_pemilik');
   
   // Validation errors
   const [errors, setErrors] = useState<{ [key: string]: string }>({});
@@ -934,12 +934,13 @@ export default function FormInput({
         }
       }
       
-      // Keep the saved record loaded so they can print/upload immediately
+      // Keep the saved record loaded with deterministic ID_UNIK matching Google Sheets so user NEVER has to re-search!
       const savedRecord: LandRecord = JSON.parse(JSON.stringify(compactedFormData));
       if (!savedRecord.ID_UNIK) {
         const origId = selectedEditRecord?.ID_UNIK;
-        const found = records.find(r => r.CODE === compactedFormData.CODE);
-        savedRecord.ID_UNIK = origId || found?.ID_UNIK || `LOCAL_${Date.now()}`;
+        const found = records.find(r => r.CODE && compactedFormData.CODE && r.CODE.toUpperCase() === compactedFormData.CODE.toUpperCase());
+        const codeIdentifier = (compactedFormData.CODE || 'REC').replace(/[\s-]/g, '_');
+        savedRecord.ID_UNIK = origId || found?.ID_UNIK || `ID-${codeIdentifier}`;
       }
       if (selectedEditRecord?.rowNumber && !savedRecord.rowNumber) {
         savedRecord.rowNumber = selectedEditRecord.rowNumber;
@@ -961,9 +962,6 @@ export default function FormInput({
       setFormData(JSON.parse(JSON.stringify(savedRecord)));
       const occupiedPlants = savedRecord.plants.filter(isPlantSlotOccupied).length;
       setActivePlantsCount(Math.max(1, occupiedPlants));
-      if (activeTab === 'administrasi' && !(role === 'FIELD' && savedRecord.AJUKAN_QC === 'IYA')) {
-        setActiveTab('cetak_unggah');
-      }
     } catch (err: any) {
       const errStr = err.message || String(err);
       const isAuthIssue = err.isAuthError || 
@@ -979,10 +977,10 @@ export default function FormInput({
         text: errStr || 'Gagal menyimpan data ke Google Sheets.',
         isAuthError: isAuthIssue
       });
+      document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
     } finally {
       setIsSubmitting(false);
       setIsRefreshingAuth(false);
-      document.getElementById('sip_form_card')?.scrollIntoView({ behavior: 'smooth' });
     }
   };
 
@@ -991,7 +989,7 @@ export default function FormInput({
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
         e.preventDefault(); // Stop native browser "Save webpage" dialog
-        if (activeTab !== 'cetak_unggah' && !isSubmitting && !isFieldLocked) {
+        if (!isSubmitting && !isFieldLocked) {
           handleSubmit();
         }
       }
@@ -1665,9 +1663,9 @@ export default function FormInput({
                         
                         const savedRecord = JSON.parse(JSON.stringify(compactedRetry));
                         if (!savedRecord.ID_UNIK) {
-                          const found = records.find(r => r.CODE === compactedRetry.CODE);
-                          if (found) savedRecord.ID_UNIK = found.ID_UNIK;
-                          else savedRecord.ID_UNIK = `TEMP_${Date.now()}`;
+                          const found = records.find(r => r.CODE && compactedRetry.CODE && r.CODE.toUpperCase() === compactedRetry.CODE.toUpperCase());
+                          const codeIdentifier = (compactedRetry.CODE || 'REC').replace(/[\s-]/g, '_');
+                          savedRecord.ID_UNIK = selectedEditRecord?.ID_UNIK || found?.ID_UNIK || `ID-${codeIdentifier}`;
                         }
 
                         setSubmitMessage({
@@ -1678,9 +1676,6 @@ export default function FormInput({
                         });
                         setSelectedEditRecord(savedRecord);
                         setFormData(JSON.parse(JSON.stringify(savedRecord)));
-                        if (activeTab === 'administrasi') {
-                          setActiveTab('cetak_unggah');
-                        }
                       } catch (e: any) {
                         const isBlocked = e?.code === 'auth/popup-blocked' || String(e?.message || '').includes('popup-blocked');
                         const isCancelled = e?.code === 'auth/cancelled-popup-request' || e?.code === 'auth/popup-closed-by-user';
@@ -1726,19 +1721,17 @@ export default function FormInput({
 
         <div className="p-6 space-y-6">
           {/* Automatically Generated CODE View */}
-          {activeTab !== 'cetak_unggah' && (
-            <div className="bg-slate-100 dark:bg-white/5 p-4 rounded-xl border border-slate-200 dark:border-white/5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-              <div>
-                <span className="text-xs font-semibold text-slate-700 dark:text-slate-400 uppercase tracking-wider">Kode Pengenal (CODE)</span>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Dihasilkan otomatis dari gabungan DESA, SPAN, dan NOBID.</p>
-              </div>
-              <span className="text-base font-bold font-mono text-slate-900 bg-white dark:text-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-4 py-2 rounded-xl shadow-xs">
-                {formData.CODE || 'BELUM LENGKAP (DESA/SPAN/NOBID)'}
-              </span>
+          <div className="bg-slate-100 dark:bg-white/5 p-4 rounded-xl border border-slate-200 dark:border-white/5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+            <div>
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-400 uppercase tracking-wider">Kode Pengenal (CODE)</span>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Dihasilkan otomatis dari gabungan DESA, SPAN, dan NOBID.</p>
             </div>
-          )}
+            <span className="text-base font-bold font-mono text-slate-900 bg-white dark:text-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-4 py-2 rounded-xl shadow-xs">
+              {formData.CODE || 'BELUM LENGKAP (DESA/SPAN/NOBID)'}
+            </span>
+          </div>
 
-          {/* Form Navigation Tabs & Quick Action */}
+          {/* Form Navigation Tabs & Quick Action (4 Tabs: Upload Berkas terintegrasi langsung di Tab 1) */}
           <div className="flex flex-wrap items-center justify-between border-b border-slate-200 dark:border-white/10 gap-2 pb-1">
             <div className="flex overflow-x-auto scrollbar-none gap-1">
               <button
@@ -1751,7 +1744,7 @@ export default function FormInput({
                 }`}
               >
                 <MapPin className="w-4 h-4" />
-                Lahan & Pemilik
+                Lahan, Pemilik &amp; Berkas
               </button>
               <button
                 type="button"
@@ -1763,7 +1756,7 @@ export default function FormInput({
                 }`}
               >
                 <Home className="w-4 h-4" />
-                Alas Hak & Bangunan
+                Alas Hak &amp; Bangunan
               </button>
               <button
                 type="button"
@@ -1787,58 +1780,43 @@ export default function FormInput({
                 }`}
               >
                 <Landmark className="w-4 h-4" />
-                Administrasi & Status
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('cetak_unggah')}
-                className={`pb-3 px-4 text-xs font-bold border-b-2 tracking-wide uppercase transition-all flex items-center gap-2 shrink-0 cursor-pointer ${
-                  activeTab === 'cetak_unggah' 
-                    ? 'border-amber-500 text-amber-800 dark:border-amber-400 dark:text-amber-300 font-extrabold' 
-                    : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                }`}
-              >
-                <FileText className="w-4 h-4" />
-                Cetak & Unggah Berkas
+                Administrasi &amp; Status
               </button>
             </div>
 
-            {activeTab !== 'cetak_unggah' && (
-              <div className="flex items-center gap-2 pb-2">
-                {isFieldLocked ? (
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800/80 border border-white/10 rounded-xl text-[11px] font-bold text-amber-300">
-                    <Lock className="w-3.5 h-3.5" />
-                    Mode Baca Saja (Terkunci QC)
+            <div className="flex items-center gap-2 pb-2">
+              {isFieldLocked ? (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800/80 border border-white/10 rounded-xl text-[11px] font-bold text-amber-300">
+                  <Lock className="w-3.5 h-3.5" />
+                  Mode Baca Saja (Terkunci QC)
+                </span>
+              ) : (
+                <>
+                  <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 bg-white/5 border border-white/10 rounded-lg text-[11px] font-medium text-slate-300">
+                    <span className="text-amber-400">⚡ Pintasan:</span>
+                    <kbd className="px-1.5 py-0.5 bg-slate-950 border border-white/20 rounded text-[10px] font-mono text-amber-300 font-extrabold">Ctrl+S</kbd>
                   </span>
-                ) : (
-                  <>
-                    <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 bg-white/5 border border-white/10 rounded-lg text-[11px] font-medium text-slate-300">
-                      <span className="text-amber-400">⚡ Pintasan:</span>
-                      <kbd className="px-1.5 py-0.5 bg-slate-950 border border-white/20 rounded text-[10px] font-mono text-amber-300 font-extrabold">Ctrl+S</kbd>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleSubmit()}
-                      disabled={isSubmitting}
-                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md transition-all cursor-pointer active:scale-95 disabled:opacity-50"
-                      title="Simpan data formulir sekarang tanpa perlu ke tab terakhir (Shortcut: Ctrl+S)"
-                    >
-                      {isSubmitting ? (
-                        <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                      ) : (
-                        <Save className="w-3.5 h-3.5" />
-                      )}
-                      <span>Simpan Cepat</span>
-                      <kbd className="hidden md:inline-block px-1 py-0.5 bg-emerald-800/80 rounded text-[9px] font-mono">Ctrl+S</kbd>
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => handleSubmit()}
+                    disabled={isSubmitting}
+                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white-keep rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md transition-all cursor-pointer active:scale-95 disabled:opacity-50"
+                    title="Simpan data formulir sekarang tanpa perlu pindah tab (Shortcut: Ctrl+S)"
+                  >
+                    {isSubmitting ? (
+                      <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    <span>Simpan Cepat</span>
+                    <kbd className="hidden md:inline-block px-1 py-0.5 bg-emerald-800/80 rounded text-[9px] font-mono">Ctrl+S</kbd>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
-          {activeTab !== 'cetak_unggah' ? (
-            <form onSubmit={handleSubmit} className="space-y-6">
+          <form onSubmit={handleSubmit} className="space-y-6">
 
           {/* Form Content - TAB 1: LAHAN & PEMILIK */}
           {activeTab === 'lahan_pemilik' && (
@@ -2215,6 +2193,181 @@ export default function FormInput({
                     />
                   </div>
                 </div>
+              </div>
+
+              {/* UNGGAH BERKAS & FOTO TERINTEGRASI LANGSUNG DI TAB 1 (tanpa perlu simpan dulu & tanpa pindah tab) */}
+              <div className="space-y-3 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-white/10 pb-2">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-800 dark:text-white tracking-tight flex items-center gap-2">
+                      <FolderCheck className="w-4 h-4 text-emerald-500" />
+                      <span>Unggah Berkas, Foto Lapangan &amp; Tanda Tangan (Google Drive)</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Langsung drag &amp; drop atau pilih berkas untuk bidang ini — perubahan data di atas ikut tersimpan otomatis bersamaan saat Anda klik Upload (untuk cetak Form Invent PDF, gunakan menu <strong>Daftar Nominatif</strong>).
+                    </p>
+                  </div>
+                </div>
+
+                {selectedEditRecord || (formData.DESA?.trim() && formData.SPAN?.trim() && formData.NOBID?.trim()) ? (
+                  isFieldLocked ? (
+                    <div className="p-5 bg-slate-900/60 border border-amber-500/35 rounded-2xl space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-3">
+                        <div className="flex items-start gap-3">
+                          <Lock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                          <div>
+                            <h4 className="text-xs font-extrabold text-white">
+                              Unggah &amp; Ubah Berkas Dikunci ({isApproved ? 'Bidang Sudah Lolos QC / APPROVED' : 'Sedang Dalam Antrean QC'})
+                            </h4>
+                            <p className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                              {isApproved
+                                ? 'Bidang ini telah disetujui Tim QC sehingga berkas di Google Drive dikunci agar tidak berubah. Jika perlu revisi berkas, minta Tim QC membatalkan status Approve terlebih dahulu.'
+                                : 'Bidang ini sedang diperiksa Tim QC. Klik "Tarik Pengajuan" apabila Anda masih perlu mengunggah atau mengganti berkas.'}
+                            </p>
+                          </div>
+                        </div>
+                        {isSubmittedPending && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={handleRetractQcSubmission}
+                            className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Tarik Pengajuan</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {[
+                          { label: 'KTP', link: (selectedEditRecord || formData).LINK_KTP },
+                          { label: 'KK', link: (selectedEditRecord || formData).LINK_KK },
+                          { label: 'Alas Hak', link: (selectedEditRecord || formData).LINK_ALAS_HAK },
+                          { label: 'Selfi / Wajah Pemilik', link: (selectedEditRecord || formData).LINK_WAJAH_PEMILIK },
+                          { label: 'Photo Inventarisasi 1', link: (selectedEditRecord || formData).LINK_DOKUMENTASI_BIDANG },
+                          { label: 'Photo Inventarisasi 2', link: (selectedEditRecord || formData).LINK_DOKUMENTASI_BIDANG_2 },
+                          { label: 'Photo Inventarisasi 3', link: (selectedEditRecord || formData).LINK_DOKUMENTASI_BIDANG_3 },
+                          ...((selectedEditRecord || formData).LINK_DOKUMENTASI_BIDANG_4 || resolveInventoryPhotoLayout(inventoryPdfConfig, activeProjectName).mode === 'FOUR_GRID_2X2'
+                            ? [{ label: 'Photo Inventarisasi 4', link: (selectedEditRecord || formData).LINK_DOKUMENTASI_BIDANG_4 }]
+                            : []),
+                          { label: 'Dokumen Pendukung / Lainnya', link: (selectedEditRecord || formData).LINK_PERALIHAN_HAK || (selectedEditRecord || formData).LINK_JUAL_BELI || (selectedEditRecord || formData).LINK_KETERANGAN_WARIS || (selectedEditRecord || formData).LINK_DOKUMEN_LAIN }
+                        ].map((item, idx) => (
+                          <div key={idx} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-xs">
+                            <span className="font-semibold text-slate-300 truncate pr-2">{item.label}</span>
+                            {item.link ? (
+                              <a
+                                href={item.link}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                referrerPolicy="no-referrer"
+                                className="text-amber-300 hover:text-amber-200 font-bold flex items-center gap-1 shrink-0"
+                              >
+                                Lihat <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span className="text-[10px] text-slate-500">Kosong</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : accessToken ? (
+                    <DocUpload
+                      embedded
+                      embeddedRecord={{
+                        ...(selectedEditRecord || {}),
+                        ...formData,
+                        plants: compactPlantsArray(formData.plants),
+                        buildings: compactBuildingsArray(formData.buildings),
+                        ID_UNIK:
+                          selectedEditRecord?.ID_UNIK ||
+                          formData.ID_UNIK ||
+                          `ID-${(formData.CODE || 'REC').replace(/[\s-]/g, '_')}`
+                      }}
+                      records={records}
+                      accessToken={accessToken}
+                      onBeforeUpload={async () => {
+                        const liveDraft: LandRecord = {
+                          ...(selectedEditRecord || {}),
+                          ...formData,
+                          plants: compactPlantsArray(formData.plants),
+                          buildings: compactBuildingsArray(formData.buildings),
+                          ID_UNIK:
+                            selectedEditRecord?.ID_UNIK ||
+                            formData.ID_UNIK ||
+                            `ID-${(formData.CODE || 'REC').replace(/[\s-]/g, '_')}`
+                        };
+                        if (!liveDraft.DESA?.trim() || !liveDraft.SPAN?.trim() || !liveDraft.NOBID?.trim()) {
+                          throw new Error('Mohon lengkapi Desa, Span, dan No. Bidang terlebih dahulu sebelum mengunggah berkas.');
+                        }
+                        if (!selectedEditRecord) {
+                          // If brand-new unsaved parcel, silently auto-save first so user never has to save twice!
+                          const computedProgress = computeQcAwalProgress(liveDraft);
+                          const toSave: LandRecord = {
+                            ...liveDraft,
+                            PROGRES_BERKAS_PERSEN: computedProgress.percentLabel,
+                            STATUS_KELENGKAPAN_BERKAS: computedProgress.statusKelengkapan
+                          };
+                          await onSave(toSave, false, null);
+                          setSelectedEditRecord(JSON.parse(JSON.stringify(toSave)));
+                          setFormData(JSON.parse(JSON.stringify(toSave)));
+                          return toSave;
+                        }
+                        return liveDraft;
+                      }}
+                      onUpdateRecord={async (updatedRec) => {
+                        // Sync both uploaded Drive links AND any latest form edits into FormInput state atomically!
+                        const computedProgress = computeQcAwalProgress(updatedRec);
+                        const mergedFinal: LandRecord = {
+                          ...updatedRec,
+                          PROGRES_BERKAS_PERSEN: computedProgress.percentLabel,
+                          STATUS_KELENGKAPAN_BERKAS: computedProgress.statusKelengkapan
+                        };
+                        setFormData(prev => {
+                          const mediaPatch: Partial<LandRecord> = {};
+                          for (const k of MEDIA_SYNC_KEYS) {
+                            (mediaPatch as any)[k] = (mergedFinal as any)[k] || '';
+                          }
+                          return {
+                            ...prev,
+                            ...mediaPatch,
+                            PROGRES_BERKAS_PERSEN: mergedFinal.PROGRES_BERKAS_PERSEN,
+                            STATUS_KELENGKAPAN_BERKAS: mergedFinal.STATUS_KELENGKAPAN_BERKAS
+                          };
+                        });
+                        setSelectedEditRecord(JSON.parse(JSON.stringify(mergedFinal)));
+                        if (onUpdateRecord) {
+                          await onUpdateRecord(mergedFinal);
+                        }
+                      }}
+                      uploadsFolderId={uploadsFolderId}
+                      activeProjectId={activeProjectId}
+                      activeProjectName={activeProjectName}
+                      inventoryPdfConfig={inventoryPdfConfig}
+                      loadedGeoJSONs={loadedGeoJSONs}
+                      preselectedRecordId={selectedEditRecord?.ID_UNIK || formData.ID_UNIK || formData.CODE || null}
+                    />
+                  ) : (
+                    <div className="p-6 bg-slate-100 dark:bg-slate-900/50 border border-slate-200 dark:border-white/10 rounded-2xl text-center space-y-2">
+                      <ShieldAlert className="w-7 h-7 text-amber-500 mx-auto" />
+                      <h4 className="text-xs font-bold text-slate-900 dark:text-white">Koneksi Google Drive Belum Aktif</h4>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+                        Hubungkan Google Drive Anda menggunakan tombol <strong>Hubungkan Drive</strong> di bagian atas layar untuk langsung mengunggah foto &amp; berkas di sini.
+                      </p>
+                    </div>
+                  )
+                ) : (
+                  <div className="p-5 bg-slate-100/80 dark:bg-slate-900/40 rounded-2xl border border-dashed border-slate-300 dark:border-white/15 text-center space-y-1.5">
+                    <FolderCheck className="w-6 h-6 text-amber-500 mx-auto" />
+                    <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Pilih Bidang di Atas untuk Langsung Mengunggah Berkas
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                      Pilih bidang lewat dropdown Desa/Span/No. Bidang atau klik poligon di peta di atas — panel upload berkas &amp; foto otomatis siap pakai di sini tanpa perlu klik simpan dulu.
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Navigation button */}
@@ -3346,125 +3499,6 @@ export default function FormInput({
             </div>
           )}
         </form>
-      ) : (
-        <div className="space-y-6 animate-fadeIn">
-          {selectedEditRecord ? (
-            isFieldLocked ? (
-              <div className="p-6 bg-slate-900/60 border border-amber-500/35 rounded-2xl space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
-                  <div className="flex items-start gap-3">
-                    <Lock className="w-6 h-6 text-amber-400 shrink-0 mt-0.5" />
-                    <div>
-                      <h3 className="text-sm font-extrabold text-white">
-                        Unggah &amp; Ubah Berkas Dikunci ({isApproved ? 'Bidang Sudah Lolos QC / APPROVED' : 'Sedang Dalam Antrean QC'})
-                      </h3>
-                      <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                        {isApproved
-                          ? 'Bidang ini telah disetujui Tim QC sehingga berkas di Google Drive dikunci agar tidak berubah. Jika perlu revisi berkas, minta Tim QC membatalkan status Approve terlebih dahulu.'
-                          : 'Bidang ini sedang diperiksa Tim QC. Klik "Tarik Pengajuan (Edit Lagi)" pada banner di atas apabila Anda masih perlu mengunggah atau mengganti berkas.'}
-                      </p>
-                    </div>
-                  </div>
-                  {isSubmittedPending && (
-                    <button
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={handleRetractQcSubmission}
-                      className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Tarik Pengajuan</span>
-                    </button>
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  <p className="text-xs font-bold text-slate-300 uppercase flex items-center gap-1.5">
-                    <FolderCheck className="w-4 h-4 text-emerald-400" />
-                    Tautan Berkas Terunggah (Mode Baca Saja)
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {[
-                      { label: 'KTP', link: selectedEditRecord.LINK_KTP },
-                      { label: 'KK', link: selectedEditRecord.LINK_KK },
-                      { label: 'Alas Hak', link: selectedEditRecord.LINK_ALAS_HAK },
-                      { label: 'Selfi / Wajah Pemilik', link: selectedEditRecord.LINK_WAJAH_PEMILIK },
-                      { label: 'Photo Inventarisasi 1', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG },
-                      { label: 'Photo Inventarisasi 2', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_2 },
-                      { label: 'Photo Inventarisasi 3', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_3 },
-                      ...(selectedEditRecord.LINK_DOKUMENTASI_BIDANG_4 || resolveInventoryPhotoLayout(inventoryPdfConfig, activeProjectName).mode === 'FOUR_GRID_2X2'
-                        ? [{ label: 'Photo Inventarisasi 4', link: selectedEditRecord.LINK_DOKUMENTASI_BIDANG_4 }]
-                        : []),
-                      { label: 'Dokumen Pendukung / Lainnya', link: selectedEditRecord.LINK_PERALIHAN_HAK || selectedEditRecord.LINK_JUAL_BELI || selectedEditRecord.LINK_KETERANGAN_WARIS || selectedEditRecord.LINK_DOKUMEN_LAIN }
-                    ].map((item, idx) => (
-                      <div key={idx} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-xs">
-                        <span className="font-semibold text-slate-300 truncate pr-2">{item.label}</span>
-                        {item.link ? (
-                          <a
-                            href={item.link}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            referrerPolicy="no-referrer"
-                            className="text-amber-300 hover:text-amber-200 font-bold flex items-center gap-1 shrink-0"
-                          >
-                            Lihat <ExternalLink className="w-3 h-3" />
-                          </a>
-                        ) : (
-                          <span className="text-[10px] text-slate-500">Kosong</span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            ) : accessToken ? (
-              <DocUpload
-                records={records}
-                accessToken={accessToken}
-                onUpdateRecord={async (updatedRec) => {
-                  // Immediately sync uploaded/deleted file links into FormInput's local state so saving Tab 1-4 NEVER wipes uploaded links!
-                  const isSameRecord =
-                    (selectedEditRecord.ID_UNIK && updatedRec.ID_UNIK === selectedEditRecord.ID_UNIK) ||
-                    (selectedEditRecord.CODE && updatedRec.CODE && updatedRec.CODE.toUpperCase() === selectedEditRecord.CODE.toUpperCase());
-                  if (isSameRecord) {
-                    const mediaPatch: Partial<LandRecord> = {};
-                    for (const k of MEDIA_SYNC_KEYS) {
-                      (mediaPatch as any)[k] = (updatedRec as any)[k] || '';
-                    }
-                    setFormData(prev => ({ ...prev, ...mediaPatch }));
-                    setSelectedEditRecord(prev => (prev ? { ...prev, ...mediaPatch } : prev));
-                  }
-                  if (onUpdateRecord) {
-                    await onUpdateRecord(updatedRec);
-                  }
-                }}
-                uploadsFolderId={uploadsFolderId}
-                activeProjectId={activeProjectId}
-                activeProjectName={activeProjectName}
-                inventoryPdfConfig={inventoryPdfConfig}
-                loadedGeoJSONs={loadedGeoJSONs}
-                preselectedRecordId={selectedEditRecord.ID_UNIK}
-              />
-            ) : (
-              <div className="p-8 bg-slate-900/50 border border-white/5 rounded-2xl text-center space-y-4">
-                <ShieldAlert className="w-8 h-8 text-amber-400 mx-auto" />
-                <h3 className="text-sm font-bold text-white">Koneksi Google Drive Belum Aktif</h3>
-                <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                  Hubungkan Google Drive Anda menggunakan tombol <strong>Hubungkan Drive</strong> di bagian atas layar untuk mengaktifkan cetak dokumen resmi dan unggah lampiran berkas langsung ke Google Drive.
-                </p>
-              </div>
-            )
-          ) : (
-            <div className="p-10 bg-slate-900/40 rounded-2xl border border-white/5 text-center space-y-4">
-              <ShieldAlert className="w-8 h-8 text-amber-400 mx-auto" />
-              <h3 className="text-sm font-bold text-white">Data Lahan Belum Dipilih / Dimuat</h3>
-              <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                Silakan cari dan muat data lahan terlebih dahulu menggunakan panel pencarian di bagian atas, atau simpan data lahan baru untuk mencetak Formulir Inventarisasi resmi (PDF) atau mengunggah lampiran berkas ke Google Drive.
-              </p>
-            </div>
-          )}
-        </div>
-      )}
 
       {/* MODAL HAPUS BIDANG (KHUSUS ADMIN) */}
       {isDeleteModalOpen && selectedEditRecord && (
