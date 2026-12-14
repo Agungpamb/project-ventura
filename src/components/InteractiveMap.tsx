@@ -27,6 +27,7 @@ import {
   subscribeAerialCogConfig,
   type AerialCogConfig
 } from '../lib/aerialCogStorage';
+import { calculateGeometryArea } from '../lib/geoUtils';
 
 interface InteractiveMapProps {
   onDeleteRecord?: (record: LandRecord, adjustNextParcels: boolean) => Promise<void>;
@@ -386,6 +387,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
   const [activeSubTab, setActiveSubTab] = useState<'peta' | 'geojson'>('peta');
   const fittedLayersRef = useRef<string[]>([]);
   const [selectedCoordinates, setSelectedCoordinates] = useState<{ lat: number; lng: number } | null>(null);
+  const [selectedGeomArea, setSelectedGeomArea] = useState<number | null>(null);
 
   // Link URL to open Google Maps with precise pin
   const googleMapsUrl = useMemo(() => {
@@ -1077,6 +1079,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   L.DomEvent.stopPropagation(e);
                 }
                 setSelectedFeatureProps(properties);
+                setSelectedGeomArea(null);
                 const anyFLayer = fLayer as any;
                 if (typeof anyFLayer.getLatLng === 'function') {
                   const latlng = anyFLayer.getLatLng();
@@ -1094,6 +1097,8 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
               const desa = getDesaOfBidang(properties, layer) || 'N/A';
               const span = getSpanOfBidang(properties, layer) || 'N/A';
               const rot = getRotasiOfBidang(properties, layer);
+              const geomAreaSqm = calculateGeometryArea(feature);
+              const roundedGeomArea = geomAreaSqm > 0 ? Math.round(geomAreaSqm) : null;
 
               tooltipText = `
                 <div class="p-1 text-slate-100 font-sans">
@@ -1101,6 +1106,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   <p class="text-[10px]"><span class="text-slate-400">Pemilik:</span> ${owner}</p>
                   <p class="text-[10px]"><span class="text-slate-400">Desa:</span> ${desa}</p>
                   <p class="text-[10px]"><span class="text-slate-400">Span:</span> ${span}</p>
+                  ${roundedGeomArea !== null ? `<p class="text-[10px]"><span class="text-slate-400">Luas:</span> ${roundedGeomArea.toLocaleString('id-ID', { maximumFractionDigits: 0 })} m&sup2;</p>` : ''}
                   ${rot !== 0 ? `<p class="text-[10px]"><span class="text-amber-300 font-semibold">Rotasi:</span> ${rot}°</p>` : ''}
                 </div>
               `;
@@ -1112,6 +1118,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   L.DomEvent.stopPropagation(e);
                 }
                 setSelectedFeatureProps(properties);
+                setSelectedGeomArea(roundedGeomArea);
 
                 // Determine coordinates of the clicked feature (centroid / point)
                 let coords: { lat: number; lng: number } | null = null;
@@ -1218,6 +1225,8 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
       mapRef.current.stop();
     } catch {}
 
+    let matchedGeomAreaSum = 0;
+
     Object.keys(geojsonLayersRef.current).forEach(key => {
       const geojsonLayer = geojsonLayersRef.current[key];
       const layerObj = loadedGeoJSONs.find(l => l.id === key);
@@ -1231,6 +1240,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
           const featProps = subLayer.feature.properties || {};
           if (checkRecordMatch(featProps, selectedRecord, layerObj)) {
             isHighlighted = true;
+            matchedGeomAreaSum += calculateGeometryArea(subLayer.feature);
 
             if (!centered && mapRef.current && (mapRef.current as any)._mapPane) {
               try {
@@ -1269,6 +1279,10 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
         }
       });
     });
+
+    if (selectedRecord) {
+      setSelectedGeomArea(matchedGeomAreaSum > 0 ? Math.round(matchedGeomAreaSum) : null);
+    }
 
     // Fallback: search-based coordinate fetching from Nominatim if no GeoJSON match is loaded
     if (!centered && mapRef.current && (mapRef.current as any)._mapPane && selectedRecord) {
@@ -1669,6 +1683,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                         setSelectedRecord(null); 
                         setSelectedFeatureProps(null); 
                         setSelectedCoordinates(null);
+                        setSelectedGeomArea(null);
                       }}
                       className="text-slate-400 hover:text-white p-0.5 rounded-md hover:bg-white/10 transition-colors cursor-pointer"
                       title="Tutup Pilihan"
@@ -1684,6 +1699,11 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                     <p className="text-[10px] text-slate-400 truncate">
                       Desa {selectedRecord?.DESA || selectedFeatureProps?.DESA || '-'} &bull; Span {selectedRecord?.SPAN || selectedFeatureProps?.SPAN || '-'}
                     </p>
+                    {selectedGeomArea !== null && (
+                      <p className="text-[10px] text-amber-300 font-semibold">
+                        Luas Polygon: {selectedGeomArea.toLocaleString('id-ID', { maximumFractionDigits: 0 })} m²
+                      </p>
+                    )}
                     {selectedCoordinates && (
                       <p className="text-[10px] font-mono text-emerald-400 font-semibold pt-0.5 flex items-center gap-1">
                         <span>📍</span>
