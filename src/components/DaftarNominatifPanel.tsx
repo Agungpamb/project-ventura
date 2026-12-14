@@ -1838,8 +1838,10 @@ export default function DaftarNominatifPanel({
                       const buktiLines = getBangkinangBuktiLines(r);
                       const activePlants = getActivePlants(r);
                       const activeBuildings = getActiveBuildings(r);
-                      const dataSubRows = Math.max(1, activePlants.length, activeBuildings.length);
-                      const totalParcelRows = dataSubRows + 1; // +1 bottom "Jumlah" row under Rincian Tanaman
+                      const activeRows = Math.max(activePlants.length, activeBuildings.length);
+                      const dataSubRows = Math.max(1, activeRows);
+                      const hasExtraSpacerRow = activeRows > 0 && activeRows < 8;
+                      const totalParcelRows = dataSubRows + (hasExtraSpacerRow ? 1 : 0) + 1; // +optional auto spacer +1 thin "Jumlah" row
 
                       let totalPlantsParcel = 0;
                       activePlants.forEach(p => {
@@ -1865,6 +1867,7 @@ export default function DaftarNominatifPanel({
                         parcelRows.push(
                           <tr
                             key={`bk-nom-${idx}-sub-${sIdx}`}
+                            style={hasExtraSpacerRow ? { height: '18px' } : undefined}
                             className={`text-[11px] hover:bg-white/5 [html.light_&]:hover:bg-slate-50 transition-colors ${
                               isRowSelected ? 'bg-emerald-950/20 [html.light_&]:bg-emerald-50/70' : ''
                             }`}
@@ -2009,47 +2012,47 @@ export default function DaftarNominatifPanel({
                             )}
 
                             {/* Jenis Bangunan */}
-                            <td className="py-1.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-slate-200 [html.light_&]:!text-slate-950 align-top uppercase">
-                              {currentBuilding ? getBangkinangBuildingLabel(currentBuilding) : ''}
+                            <td className="py-0.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-slate-200 [html.light_&]:!text-slate-950 align-top uppercase leading-tight">
+                              {currentBuilding ? getBangkinangBuildingLabel(currentBuilding) : '\u00A0'}
                             </td>
 
                             {/* Luas Bangunan (m2) */}
-                            <td className="py-1.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono text-sky-300 [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono text-sky-300 [html.light_&]:!text-slate-950 align-top leading-tight">
                               {currentBuilding?.luas || ''}
                             </td>
 
                             {/* Rincian Tanaman: Jenis Tanaman */}
-                            <td className="py-1.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 uppercase font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 uppercase font-semibold text-white [html.light_&]:!text-slate-950 align-top leading-tight">
                               {currentPlant?.jenis ? currentPlant.jenis.toUpperCase() : ''}
                             </td>
 
                             {/* Produktif */}
-                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top leading-tight">
                               {pCounts && pCounts.produktif > 0 ? pCounts.produktif : ''}
                             </td>
 
                             {/* Tidak Produktif */}
-                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top leading-tight">
                               {pCounts && pCounts.tidakProduktif > 0 ? pCounts.tidakProduktif : ''}
                             </td>
 
                             {/* Besar */}
-                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top leading-tight">
                               {pCounts && pCounts.besar > 0 ? pCounts.besar : ''}
                             </td>
 
                             {/* Sedang */}
-                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top leading-tight">
                               {pCounts && pCounts.sedang > 0 ? pCounts.sedang : ''}
                             </td>
 
                             {/* Kecil */}
-                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top leading-tight">
                               {pCounts && pCounts.kecil > 0 ? pCounts.kecil : ''}
                             </td>
 
                             {/* Jumlah (baris tanaman) */}
-                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-emerald-300 [html.light_&]:!text-slate-950 align-top">
+                            <td className="py-0.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-emerald-300 [html.light_&]:!text-slate-950 align-top leading-tight">
                               {pCounts && pCounts.jumlah > 0 ? pCounts.jumlah : ''}
                             </td>
 
@@ -2137,23 +2140,55 @@ export default function DaftarNominatifPanel({
                         );
                       }
 
-                      // Bottom summary row ("Jumlah") inside Rincian Tanaman
+                      // Auto-height spacer row to absorb leftover vertical space from rowSpan Identity cell
+                      // so the "Jumlah" row below ALWAYS stays uniformly compact (font height + 2px).
+                      if (hasExtraSpacerRow) {
+                        parcelRows.push(
+                          <tr
+                            key={`bk-nom-${idx}-spacer`}
+                            className={isRowSelected ? 'bg-emerald-950/20 [html.light_&]:bg-emerald-50/70' : ''}
+                          >
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-[1px] select-none">&nbsp;</td>
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                            <td className="p-0 border-r border-slate-500/40 [html.light_&]:!border-slate-900" />
+                          </tr>
+                        );
+                      }
+
+                      // Bottom summary row ("Jumlah") inside Rincian Tanaman — locked uniform compact height (~font + 2px)
                       parcelRows.push(
                         <tr
                           key={`bk-nom-${idx}-jumlah`}
-                          className={`text-[10.5px] ${
+                          style={{ height: '14px' }}
+                          className={`text-[10.5px] leading-[12px] ${
                             isRowSelected ? 'bg-emerald-950/20 [html.light_&]:bg-emerald-50/70' : ''
                           }`}
                         >
-                          <td className="border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900" />
-                          <td className="border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900" />
+                          <td
+                            style={{ height: '14px' }}
+                            className="p-0 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900"
+                          />
+                          <td
+                            style={{ height: '14px' }}
+                            className="p-0 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900"
+                          />
                           <td
                             colSpan={6}
-                            className="py-1 px-2 border-t border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 text-center font-bold text-slate-200 [html.light_&]:!text-slate-950 bg-slate-900/40 [html.light_&]:!bg-slate-50"
+                            style={{ height: '14px' }}
+                            className="py-[1px] px-2 border-t border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 text-center font-bold leading-[12px] text-slate-200 [html.light_&]:!text-slate-950 bg-slate-900/40 [html.light_&]:!bg-slate-50"
                           >
                             Jumlah
                           </td>
-                          <td className="py-1 px-1.5 border-t border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 text-center font-mono font-bold text-emerald-300 [html.light_&]:!text-slate-950 bg-slate-900/40 [html.light_&]:!bg-slate-50">
+                          <td
+                            style={{ height: '14px' }}
+                            className="py-[1px] px-1.5 border-t border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 text-center font-mono font-bold leading-[12px] text-emerald-300 [html.light_&]:!text-slate-950 bg-slate-900/40 [html.light_&]:!bg-slate-50"
+                          >
                             {totalPlantsParcel}
                           </td>
                         </tr>
