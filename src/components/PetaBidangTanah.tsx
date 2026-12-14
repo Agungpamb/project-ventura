@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
 import L from 'leaflet';
 import { toPng } from 'html-to-image';
+import { jsPDF } from 'jspdf';
 import { 
   Map as MapIcon, Layers, Compass, RotateCw, Printer, Search, 
   ChevronDown, Info, Shield, CheckCircle2, FileText, ArrowUp, Download, Image as ImageIcon, Loader2,
@@ -71,7 +72,7 @@ const normalizeSpan = (val: any): string => {
   if (!val) return '';
   let s = String(val).toLowerCase().trim();
   s = s.replace(/^span\s*/i, '');
-  const m = s.match(/(?:t(?:ower|wr)?\.?\s*)?(\d+)([a-z]?)\s*(?:[-–—/]|s\/d|sampai|to)\s*(?:t(?:ower|wr)?\.?\s*)?(\d+)([a-z]?)/i);
+  const m = s.match(/(?:(?:t(?:ower|wr|pk|apak)?|[a-z]{1,4})[\.\-_\s]*)?(\d+)([a-z]?)\s*(?:[-–—/]|s\/d|sampai|to)\s*(?:(?:t(?:ower|wr|pk|apak)?|[a-z]{1,4})[\.\-_\s]*)?(\d+)([a-z]?)/i);
   if (m) {
     const t1Num = m[1].replace(/^0+/, '') || '0';
     const t1Suffix = m[2] || '';
@@ -83,6 +84,97 @@ const normalizeSpan = (val: any): string => {
     return `t${t1Num}${t1Suffix}t${t2Num}${t2Suffix}`;
   }
   return s.replace(/\b0+(\d+)/g, '$1').replace(/[^a-z0-9]/g, '');
+};
+
+// Exact reference PDF symbology palettes (550mm x 234mm ArcGIS sheet)
+const PARCEL_TOP_HATCH_PALETTE = [
+  { id: 'pbt-hatch-parcel-0', hatch: '#B7E07B', stroke: '#4A90D9' }, // pale lime/olive hatch + blue border (like Bidang 1)
+  { id: 'pbt-hatch-parcel-1', hatch: '#93C5FD', stroke: '#3B82F6' }, // pale sky-blue hatch + blue border (like Bidang 2)
+  { id: 'pbt-hatch-parcel-2', hatch: '#D8B4FE', stroke: '#6366F1' }, // pale lavender hatch + violet-blue border (like Bidang 3)
+  { id: 'pbt-hatch-parcel-3', hatch: '#FCD34D', stroke: '#4A90D9' }, // pale yellow-peach hatch
+  { id: 'pbt-hatch-parcel-4', hatch: '#6EE7B7', stroke: '#0284C7' }, // pale mint hatch
+  { id: 'pbt-hatch-parcel-5', hatch: '#F9A8D4', stroke: '#7C3AED' }  // pale rose hatch
+] as const;
+
+const PARCEL_BOTTOM_STROKE_PALETTE = [
+  '#86EFAC', // light green (like Bidang 1 on drone orthophoto)
+  '#D8B4FE', // lavender purple (like Bidang 2)
+  '#67E8F9', // bright cyan (like Bidang 3)
+  '#FDE047', // bright yellow
+  '#FDA4AF', // pastel coral-pink
+  '#93C5FD'  // sky blue
+] as const;
+
+/**
+ * Injects vector SVG <pattern> definitions into Leaflet's overlayPane <svg>
+ * so Top Vector Map polygons render with true diagonal hatching & wavy water fills
+ * identical to the reference ArcGIS 550mm x 234mm sheet.
+ */
+const ensureTopMapSvgHatchDefs = (map: L.Map | null) => {
+  if (!map) return;
+  const overlayPane = map.getPane('overlayPane');
+  const svg = overlayPane?.querySelector('svg');
+  if (!svg) return;
+  if (svg.querySelector('#pbt-hatch-defs')) return;
+
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const defs = document.createElementNS(svgNS, 'defs');
+  defs.setAttribute('id', 'pbt-hatch-defs');
+
+  const createDiagonalPattern = (id: string, strokeColor: string, spacing = 6, strokeWidth = 0.85, angle = 45) => {
+    const pat = document.createElementNS(svgNS, 'pattern');
+    pat.setAttribute('id', id);
+    pat.setAttribute('width', String(spacing));
+    pat.setAttribute('height', String(spacing));
+    pat.setAttribute('patternUnits', 'userSpaceOnUse');
+    pat.setAttribute('patternTransform', `rotate(${angle})`);
+
+    const bg = document.createElementNS(svgNS, 'rect');
+    bg.setAttribute('width', String(spacing));
+    bg.setAttribute('height', String(spacing));
+    bg.setAttribute('fill', '#ffffff');
+    bg.setAttribute('fill-opacity', '0.88');
+    pat.appendChild(bg);
+
+    const line = document.createElementNS(svgNS, 'line');
+    line.setAttribute('x1', '0');
+    line.setAttribute('y1', '0');
+    line.setAttribute('x2', '0');
+    line.setAttribute('y2', String(spacing));
+    line.setAttribute('stroke', strokeColor);
+    line.setAttribute('stroke-width', String(strokeWidth));
+    pat.appendChild(line);
+
+    return pat;
+  };
+
+  PARCEL_TOP_HATCH_PALETTE.forEach(p => {
+    defs.appendChild(createDiagonalPattern(p.id, p.hatch, 6, 0.9, 45));
+  });
+
+  // Areal Jalan: red diagonal hatch
+  defs.appendChild(createDiagonalPattern('pbt-hatch-jalan', '#ef4444', 5, 0.9, 45));
+
+  // Areal Badan Air: blue wavy horizontal pattern
+  const airPat = document.createElementNS(svgNS, 'pattern');
+  airPat.setAttribute('id', 'pbt-hatch-air');
+  airPat.setAttribute('width', '12');
+  airPat.setAttribute('height', '6');
+  airPat.setAttribute('patternUnits', 'userSpaceOnUse');
+  const airBg = document.createElementNS(svgNS, 'rect');
+  airBg.setAttribute('width', '12');
+  airBg.setAttribute('height', '6');
+  airBg.setAttribute('fill', '#f0f9ff');
+  airPat.appendChild(airBg);
+  const wave = document.createElementNS(svgNS, 'path');
+  wave.setAttribute('d', 'M0 3 Q3 0.8 6 3 T12 3');
+  wave.setAttribute('fill', 'none');
+  wave.setAttribute('stroke', '#38bdf8');
+  wave.setAttribute('stroke-width', '0.85');
+  airPat.appendChild(wave);
+  defs.appendChild(airPat);
+
+  svg.insertBefore(defs, svg.firstChild);
 };
 
 const findPropCaseInsensitive = (props: any, keys: string[]) => {
@@ -144,8 +236,10 @@ export default function PetaBidangTanah({
   );
   const [rotasiOffset, setRotasiOffset] = useState<number>(0); // Custom +/- rotation adjustment (UserRotationOffset)
   const [projectionCorrection, setProjectionCorrection] = useState<number>(0); // Optional projection correction offset
-  const [currentScaleText, setCurrentScaleText] = useState<string>('1 : 1.000');
+  const [scaleDenominator, setScaleDenominator] = useState<number>(700);
+  const [currentScaleText, setCurrentScaleText] = useState<string>('1:700');
   const [isExportingPNG, setIsExportingPNG] = useState<boolean>(false);
+  const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
 
   // Selected polygon / feature for navigation to Google Maps & details
   const [selectedFeature, setSelectedFeature] = useState<{
@@ -364,15 +458,18 @@ export default function PetaBidangTanah({
       };
     }
 
-    // Match T.40, T02, Tower 15A, or plain number 40
-    const m = str.match(/^(?:t(?:ower|wr|pk|apak)?[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+    // Match BP 53, BP.53, T.40, T02, Tower 15A, PB 12, or plain number 40
+    const m = str.match(/^(?:(t(?:ower|wr|pk|apak)?|[a-zA-Z]{1,4})[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
     if (m) {
-      const numVal = parseInt(m[1], 10);
+      const rawPrefix = (m[1] || '').trim().toUpperCase();
+      const numVal = parseInt(m[2], 10);
       const numStr = String(isNaN(numVal) ? 0 : numVal);
-      const suffix = (m[2] || '').toUpperCase();
+      const suffix = (m[3] || '').toUpperCase();
+      const isGenericT = !rawPrefix || /^T(?:OWER|WR|PK|APAK)?$/i.test(rawPrefix);
+      const displayName = isGenericT ? `T.${numStr}${suffix}` : `${rawPrefix} ${numStr}${suffix}`;
       return {
         canonicalId: `T.${numStr}${suffix}`,
-        displayName: `T.${numStr}${suffix}`,
+        displayName,
         sortNum: numVal,
         suffix
       };
@@ -533,8 +630,8 @@ export default function PetaBidangTanah({
             const utmCalc = wgs84ToUtm(coords.lat, coords.lng);
             const propX = Number(findPropCaseInsensitive(props, ['x', 'easting', 'utm_x']));
             const propY = Number(findPropCaseInsensitive(props, ['y', 'northing', 'utm_y']));
-            // Use property X/Y if they are valid UTM meters (e.g. Easting 100,000..900,000, Northing > 1,000,000)
-            const hasValidUtmProps = !isNaN(propX) && !isNaN(propY) && propX > 100000 && propX < 900000 && propY > 1000000;
+            // Use property X/Y if valid UTM meters (supports equatorial North e.g. Riau Y ~ 51,000 m as well as Southern Hemisphere Y > 1,000,000 m)
+            const hasValidUtmProps = !isNaN(propX) && !isNaN(propY) && propX > 100000 && propX < 900000 && propY > 1000;
 
             foundTowersMap.set(tok.canonicalId, {
               name: tok.displayName,
@@ -880,39 +977,36 @@ export default function PetaBidangTanah({
     const initialCenter: L.LatLngExpression = [-7.284, 110.355];
     const initialZoom = 17;
 
-    // 1. Initialize Top Map (Sket / Vector Light Basemap) with fractional zoom so rotated horizontal spans fit accurately
+    // 1. Initialize Top Map (Pure White Vector CAD Sket matching 550mm x 234mm reference sheet)
+    const topSvgRenderer = L.svg({ padding: 0.6 });
     const topMap = L.map(topMapContainerRef.current, {
       center: initialCenter,
       zoom: initialZoom,
-      zoomSnap: 0.25,
-      zoomDelta: 0.5,
+      zoomSnap: 0.1,
+      zoomDelta: 0.25,
       zoomControl: true,
       attributionControl: false,
-      scrollWheelZoom: false
+      scrollWheelZoom: false,
+      renderer: topSvgRenderer
     });
-
-    // Top Basemap: CartoDB Positron / Clean Light Tile Layer
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
-      maxZoom: 20,
-      subdomains: 'abcd'
-    }).addTo(topMap);
 
     topMapRef.current = topMap;
 
-    // 2. Initialize Bottom Map (Satellite Basemap)
+    // 2. Initialize Bottom Map (Drone COG / Satellite Basemap)
     const bottomMap = L.map(bottomMapContainerRef.current, {
       center: initialCenter,
       zoom: initialZoom,
-      zoomSnap: 0.25,
-      zoomDelta: 0.5,
+      zoomSnap: 0.1,
+      zoomDelta: 0.25,
       zoomControl: true,
       attributionControl: false,
       scrollWheelZoom: false
     });
 
-    // Bottom Basemap: Google Satellite / Esri World Imagery
-    L.tileLayer('https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', {
-      maxZoom: 20
+    // Bottom Basemap: Satellite imagery (Esri World Imagery supports CORS for crisp PNG/PDF export; COG Drone overrides on top when configured)
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 20,
+      crossOrigin: 'anonymous'
     }).addTo(bottomMap);
 
     bottomMapRef.current = bottomMap;
@@ -940,7 +1034,7 @@ export default function PetaBidangTanah({
     topMap.on('move', syncTopToBottom);
     bottomMap.on('move', syncBottomToTop);
 
-    // Dynamic Scale Calculation
+    // Dynamic Scale Calculation calibrated strictly to the 526mm inner map frame width on the 550mm x 234mm sheet
     const updateMapScale = () => {
       if (!topMapRef.current || !(topMapRef.current as any)._mapPane) return;
       try {
@@ -948,20 +1042,20 @@ export default function PetaBidangTanah({
         const center = topMapRef.current.getCenter();
         const latRad = (center.lat * Math.PI) / 180;
         const metersPerPixel = (156543.03392 * Math.cos(latRad)) / Math.pow(2, zoom);
-        const rawScale = metersPerPixel * 3779.52;
+        const visibleViewport = topMapContainerRef.current?.parentElement?.parentElement;
+        const visibleWidthPx = visibleViewport?.clientWidth || 1200;
+        const visibleGroundWidthMeters = metersPerPixel * visibleWidthPx;
+        // Inner map frame width on the 550mm sheet is 526mm = 0.526m
+        const rawScale = visibleGroundWidthMeters / 0.526;
 
-        let roundedScale = 1000;
-        if (rawScale < 350) roundedScale = 250;
-        else if (rawScale < 650) roundedScale = 500;
-        else if (rawScale < 850) roundedScale = 750;
-        else if (rawScale < 1250) roundedScale = 1000;
-        else if (rawScale < 1750) roundedScale = 1500;
-        else if (rawScale < 2500) roundedScale = 2000;
-        else if (rawScale < 3500) roundedScale = 3000;
-        else if (rawScale < 7500) roundedScale = 5000;
-        else roundedScale = Math.round(rawScale / 1000) * 1000;
+        let roundedScale = 700;
+        if (rawScale < 350) roundedScale = Math.max(100, Math.round(rawScale / 25) * 25);
+        else if (rawScale <= 1200) roundedScale = Math.round(rawScale / 50) * 50;
+        else roundedScale = Math.round(rawScale / 100) * 100;
 
-        setCurrentScaleText(`1 : ${roundedScale.toLocaleString('id-ID')}`);
+        setScaleDenominator(roundedScale);
+        setCurrentScaleText(`1:${roundedScale}`);
+        ensureTopMapSvgHatchDefs(topMapRef.current);
       } catch (e) {}
     };
 
@@ -1201,13 +1295,18 @@ export default function PetaBidangTanah({
       l => l.type === 'jalur' && /tower|tapak|tiang/i.test(l.name || '')
     );
 
+    let parcelColorSeq = 0;
+
     // Iterate through loaded GeoJSON layers
     loadedGeoJSONs.forEach(layer => {
       if (!layer.data?.features) return;
 
-      const isLineTapakTower = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layer.name || '');
-      const isTowerLayer = layer.type === 'tower' || (!isLineTapakTower && (/tower|tapak|tw/i.test(layer.name || '') || /tower|tapak|tw/i.test(layer.id || '')));
+      const layerNameLower = (layer.name || '').toLowerCase();
+      const isLineTapakTower = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layerNameLower);
+      const isTowerLayer = layer.type === 'tower' || (!isLineTapakTower && (/tower|tapak|tw/i.test(layerNameLower) || /tower|tapak|tw/i.test(layer.id || '')));
       const isJalurLayer = layer.type === 'jalur';
+      const isBatasDesaLayer = /batas[\s_-]?desa|admin[\s_-]?desa|boundary/i.test(layerNameLower);
+      const isBuildingLayer = /bangunan|building|rumah/i.test(layerNameLower);
 
       layer.data.features.forEach((feature: any) => {
         const props = feature.properties || {};
@@ -1233,91 +1332,149 @@ export default function PetaBidangTanah({
           (props.layer && String(props.layer).toLowerCase().includes('tapak'))
         );
 
-        // On this view: render all features in selectedDesa, highlight features in selectedSpan
-        if (isSameDesa || isJalurLayer || isFeatureTower) {
+        // Render all features in selectedDesa (plus continuous jalur/towers/batas desa across the span frame)
+        if (isSameDesa || isJalurLayer || isFeatureTower || isBatasDesaLayer || isBuildingLayer) {
           const isHighlighted = isSameSpan || isJalurLayer || isFeatureTower;
 
-          // Check if feature represents a road or water body
+          // Feature classification matching reference PDF Legend
           const propsStr = JSON.stringify(props).toLowerCase();
-          const isRoad = /\b(jalan|jln|road|gang|akses|street|sarana_jalan|sarana_jln)\b/i.test(propsStr);
-          const isWater = /\b(sungai|kali|saluran|air|river|stream|drainase|parit|rawa|danau|badan_air|badan_sungai)\b/i.test(propsStr);
+          const isRoad = !isFeatureTower && !isJalurLayer && /\b(jalan|jln|road|gang|akses|street|sarana_jalan|sarana_jln)\b/i.test(propsStr);
+          const isWater = !isFeatureTower && !isJalurLayer && /\b(sungai|kali|saluran|air|river|stream|drainase|parit|rawa|danau|badan_air|badan_sungai)\b/i.test(propsStr);
+          const isBatasDesa = isBatasDesaLayer || /\bbatas[\s_-]?desa\b/i.test(propsStr);
+          const isBuilding2 = (isBuildingLayer || /\bbangunan\b/i.test(propsStr)) && /\b(lantai[\s_-]?2|lt[\.\s_-]?2|2[\s_-]?lantai|tingkat)\b/i.test(propsStr);
+          const isBuilding1 = !isBuilding2 && (isBuildingLayer || /\b(bangunan[\s_-]?lantai[\s_-]?1|lt[\.\s_-]?1)\b/i.test(propsStr));
 
-          // GeoJSON Styling for Top Map (Sket Vektor)
+          // Clean number string (strip 'No. ', 'No ', 'Bidang ', etc.)
+          const cleanNum = featNobid ? String(featNobid).trim().replace(/^(no\.\s*|no\s+|bidang\s+|no:\s*)/i, '').trim() : '';
+          const parsedNum = parseInt(cleanNum, 10);
+          const paletteIdx = Number.isFinite(parsedNum) && parsedNum > 0
+            ? (parsedNum - 1) % PARCEL_TOP_HATCH_PALETTE.length
+            : (parcelColorSeq++) % PARCEL_TOP_HATCH_PALETTE.length;
+          const topHatchEntry = PARCEL_TOP_HATCH_PALETTE[paletteIdx];
+          const bottomStrokeColor = PARCEL_BOTTOM_STROKE_PALETTE[paletteIdx];
+
           let topStyle: L.PathOptions;
           let bottomStyle: L.PathOptions;
 
-          if (isRoad) {
+          if (isBatasDesa) {
+            topStyle = {
+              color: '#000000',
+              weight: 1.3,
+              dashArray: '10, 3, 2, 3, 2, 3',
+              fillOpacity: 0
+            };
+            bottomStyle = {
+              color: '#f8fafc',
+              weight: 1.5,
+              dashArray: '10, 3, 2, 3, 2, 3',
+              fillOpacity: 0
+            };
+          } else if (isBuilding2) {
+            topStyle = {
+              color: '#581c87',
+              weight: 1.1,
+              fillColor: '#9333ea',
+              fillOpacity: 0.92
+            };
+            bottomStyle = {
+              color: '#d8b4fe',
+              weight: 1.4,
+              fillColor: '#9333ea',
+              fillOpacity: 0.55
+            };
+          } else if (isBuilding1) {
+            topStyle = {
+              color: '#5c4814',
+              weight: 1.1,
+              fillColor: '#8f7226',
+              fillOpacity: 0.92
+            };
+            bottomStyle = {
+              color: '#fde68a',
+              weight: 1.4,
+              fillColor: '#8f7226',
+              fillOpacity: 0.55
+            };
+          } else if (isRoad) {
             topStyle = {
               color: '#dc2626',
-              weight: isHighlighted ? 2.5 : 1.5,
-              fillColor: '#ef4444',
-              fillOpacity: isHighlighted ? 0.6 : 0.3
+              weight: 1.1,
+              fillColor: 'url(#pbt-hatch-jalan)',
+              fillOpacity: 1
             };
             bottomStyle = {
               color: '#f87171',
-              weight: isHighlighted ? 2.5 : 1.5,
-              fillColor: '#dc2626',
-              fillOpacity: isHighlighted ? 0.7 : 0.35
+              weight: 1.8,
+              fillOpacity: 0
             };
           } else if (isWater) {
             topStyle = {
               color: '#0284c7',
-              weight: isHighlighted ? 2.5 : 1.5,
-              fillColor: '#38bdf8',
-              fillOpacity: isHighlighted ? 0.6 : 0.3
+              weight: 1.1,
+              fillColor: 'url(#pbt-hatch-air)',
+              fillOpacity: 1
             };
             bottomStyle = {
               color: '#38bdf8',
-              weight: isHighlighted ? 2.5 : 1.5,
-              fillColor: '#0284c7',
-              fillOpacity: isHighlighted ? 0.7 : 0.35
+              weight: 1.8,
+              fillOpacity: 0
             };
           } else if (isLineTapakTower) {
             // Crisp solid red lines for CAD Line Tapak Tower (kotak + silang X)
             topStyle = {
               color: '#dc2626',
-              weight: 2,
-              opacity: 0.95,
+              weight: 1.4,
+              opacity: 1,
               fillOpacity: 0
             };
             bottomStyle = {
               color: '#ef4444',
-              weight: 2.2,
-              opacity: 0.95,
+              weight: 1.6,
+              opacity: 1,
               fillOpacity: 0
             };
           } else if (isFeatureTower) {
             topStyle = {
               color: '#dc2626',
-              weight: 2,
-              fillColor: '#ef4444',
-              fillOpacity: 0.6
+              weight: 1.4,
+              fillColor: '#ffffff',
+              fillOpacity: 0
             };
             bottomStyle = {
-              color: '#f87171',
-              weight: 2,
-              fillColor: '#dc2626',
-              fillOpacity: 0.7
+              color: '#ef4444',
+              weight: 1.6,
+              fillOpacity: 0
+            };
+          } else if (isJalurLayer) {
+            // Koridor ROW: crisp thin black border/lines on Top Map, light crisp lines on Bottom Map
+            topStyle = {
+              color: '#111827',
+              weight: 1.1,
+              opacity: 0.95,
+              fillOpacity: 0
+            };
+            bottomStyle = {
+              color: '#e2e8f0',
+              weight: 1.1,
+              opacity: 0.85,
+              fillOpacity: 0
             };
           } else {
+            // Areal Bidang Tanah: Diagonal pastel SVG hatch on pure-white Top Map; HOLLOW bright pastel outline on Drone Bottom Map
             topStyle = {
-              color: isHighlighted ? '#2563eb' : '#94a3b8',
-              weight: isHighlighted ? 2.5 : 1,
-              fillColor: isHighlighted ? '#3b82f6' : '#e2e8f0',
-              fillOpacity: isHighlighted ? 0.35 : 0.15,
-              dashArray: isJalurLayer ? '6,6' : undefined
+              color: topHatchEntry.stroke,
+              weight: isHighlighted ? 1.15 : 0.85,
+              opacity: isHighlighted ? 0.95 : 0.65,
+              fillColor: `url(#${topHatchEntry.id})`,
+              fillOpacity: isHighlighted ? 1 : 0.55
             };
             bottomStyle = {
-              color: isHighlighted ? '#38bdf8' : '#cbd5e1',
-              weight: isHighlighted ? 2.5 : 1,
-              fillColor: isHighlighted ? '#38bdf8' : '#64748b',
-              fillOpacity: isHighlighted ? 0.45 : 0.2,
-              dashArray: isJalurLayer ? '6,6' : undefined
+              color: bottomStrokeColor,
+              weight: isHighlighted ? 1.85 : 1.1,
+              opacity: isHighlighted ? 0.98 : 0.65,
+              fillOpacity: 0
             };
           }
-
-          // Clean number string (strip 'No. ', 'No ', 'Bidang ', etc.)
-          let cleanNum = featNobid ? String(featNobid).trim().replace(/^(no\.\s*|no\s+|bidang\s+|no:\s*)/i, '').trim() : '';
 
           // Determine label for feature (number for plot, name for road/river)
           let displayLabel = cleanNum;
@@ -1330,6 +1487,29 @@ export default function PetaBidangTanah({
 
           const towerLabel = featPropsTower(feature.properties, layer);
 
+          // Reference PDF Tapak Tower marker HTML: light yellow label box (#FEF9C3) + red X square when CAD line absent
+          const buildTowerMarkerHtml = () => hasLineTapakTower
+            ? `
+              <div class="relative flex items-center justify-center pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                <span class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 whitespace-nowrap leading-tight shadow-xs">
+                  ${towerLabel}
+                </span>
+              </div>
+            `
+            : `
+              <div class="relative flex items-center justify-center pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                <div class="w-8 h-8 border-[1.5px] border-red-600 relative flex items-center justify-center">
+                  <svg viewBox="0 0 32 32" class="absolute inset-0 w-full h-full pointer-events-none">
+                    <line x1="0" y1="0" x2="32" y2="32" stroke="#dc2626" stroke-width="1.3" />
+                    <line x1="32" y1="0" x2="0" y2="32" stroke="#dc2626" stroke-width="1.3" />
+                  </svg>
+                  <span class="relative z-10 bg-[#FEF9C3] text-slate-950 font-bold text-[9px] px-1 py-[0.5px] border border-slate-700/80 whitespace-nowrap leading-none">
+                    ${towerLabel}
+                  </span>
+                </div>
+              </div>
+            `;
+
           // Render on Top Map
           const topGeoLayer = L.geoJSON(feature, {
             style: () => topStyle,
@@ -1337,41 +1517,24 @@ export default function PetaBidangTanah({
               if (isFeatureTower) {
                 const icon = L.divIcon({
                   className: 'custom-tower-marker-top',
-                  html: hasLineTapakTower
-                    ? `
-                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                        <span class="bg-red-600/95 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
-                          ${towerLabel}
-                        </span>
-                      </div>
-                    `
-                    : `
-                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                        <div class="w-5 h-5 border-2 border-red-600 bg-red-500/40 flex items-center justify-center shadow-md rounded-xs">
-                          <span class="text-red-700 font-extrabold text-[10px] leading-none">✕</span>
-                        </div>
-                        <span class="mt-0.5 bg-red-600 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
-                          ${towerLabel}
-                        </span>
-                      </div>
-                    `,
-                  iconSize: hasLineTapakTower ? [40, 18] : [32, 36],
-                  iconAnchor: hasLineTapakTower ? [20, 20] : [16, 18]
+                  html: buildTowerMarkerHtml(),
+                  iconSize: hasLineTapakTower ? [44, 18] : [36, 36],
+                  iconAnchor: hasLineTapakTower ? [22, 9] : [18, 18]
                 });
                 return L.marker(latlng, { icon });
               }
-              return L.circleMarker(latlng, { radius: 5, color: '#2563eb' });
+              return L.circleMarker(latlng, { radius: 3, color: '#2563eb' });
             },
             onEachFeature: (feat, l) => {
-              if (isLineTapakTower) {
-                // Label comes cleanly from the Point As Tower layer (no duplicate labels on every line segment)
+              if (isLineTapakTower || isJalurLayer || isBatasDesa) {
+                // No redundant label on corridor/tapak line segments
               } else if (isFeatureTower) {
                 if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
-                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; transition: transform 0.3s ease;" class="bg-red-600 text-white font-extrabold text-[9px] px-1.5 py-0.5 rounded shadow border border-white">${towerLabel}</div>`;
+                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
                   l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                 }
-              } else if (displayLabel && isSameSpan) {
-                const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; transition: transform 0.3s ease;">${displayLabel}</div>`;
+              } else if (displayLabel && !isBuilding1 && !isBuilding2) {
+                const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;">${displayLabel}</div>`;
                 l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-nobid-tooltip-top' });
               }
 
@@ -1421,41 +1584,24 @@ export default function PetaBidangTanah({
               if (isFeatureTower) {
                 const icon = L.divIcon({
                   className: 'custom-tower-marker-bottom',
-                  html: hasLineTapakTower
-                    ? `
-                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                        <span class="bg-red-600/95 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
-                          ${towerLabel}
-                        </span>
-                      </div>
-                    `
-                    : `
-                      <div class="relative flex flex-col items-center justify-center transition-transform duration-300 pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                        <div class="w-5 h-5 border-2 border-red-500 bg-red-500/50 flex items-center justify-center shadow-lg rounded-xs">
-                          <span class="text-white font-extrabold text-[10px] leading-none">✕</span>
-                        </div>
-                        <span class="mt-0.5 bg-red-600 text-white font-black text-[9px] px-1.5 py-0.5 rounded shadow whitespace-nowrap border border-white leading-none">
-                          ${towerLabel}
-                        </span>
-                      </div>
-                    `,
-                  iconSize: hasLineTapakTower ? [40, 18] : [32, 36],
-                  iconAnchor: hasLineTapakTower ? [20, 20] : [16, 18]
+                  html: buildTowerMarkerHtml(),
+                  iconSize: hasLineTapakTower ? [44, 18] : [36, 36],
+                  iconAnchor: hasLineTapakTower ? [22, 9] : [18, 18]
                 });
                 return L.marker(latlng, { icon });
               }
-              return L.circleMarker(latlng, { radius: 5, color: '#38bdf8' });
+              return L.circleMarker(latlng, { radius: 3, color: '#38bdf8' });
             },
             onEachFeature: (feat, l) => {
-              if (isLineTapakTower) {
+              if (isLineTapakTower || isJalurLayer || isBatasDesa) {
                 // Label comes cleanly from the Point As Tower layer
               } else if (isFeatureTower) {
                 if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
-                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; transition: transform 0.3s ease;" class="bg-red-600 text-white font-extrabold text-[9px] px-1.5 py-0.5 rounded shadow border border-white">${towerLabel}</div>`;
+                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
                   l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                 }
-              } else if (displayLabel && isSameSpan) {
-                const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; transition: transform 0.3s ease;">${displayLabel}</div>`;
+              } else if (displayLabel && !isBuilding1 && !isBuilding2) {
+                const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;">${displayLabel}</div>`;
                 l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-nobid-tooltip-bottom' });
               }
 
@@ -1509,6 +1655,9 @@ export default function PetaBidangTanah({
         }
       });
     });
+
+    // Inject SVG diagonal hatch & wavy water pattern definitions into Top Map's SVG container
+    ensureTopMapSvgHatchDefs(topMap);
 
     // Fit camera view tightly to the rotated span (including both span parcels and endpoint towers)
     // inside the actual visible viewport (clientWidth x 320px) rather than the 350%x500% oversized canvas
@@ -1575,19 +1724,20 @@ export default function PetaBidangTanah({
       const spanHeightMeters = Math.max(maxScreenY - minScreenY, 35);
 
       const visibleViewport = topMapContainerRef.current?.parentElement?.parentElement;
-      const visibleWidthPx = visibleViewport?.clientWidth || 900;
-      const visibleHeightPx = visibleViewport?.clientHeight || 320;
+      const visibleWidthPx = visibleViewport?.clientWidth || 1200;
+      const visibleHeightPx = visibleViewport?.clientHeight || 135;
 
       const reqMetersPerPx = Math.max(
-        spanWidthMeters / (visibleWidthPx * 0.80),
-        spanHeightMeters / (visibleHeightPx * 0.72)
+        spanWidthMeters / (visibleWidthPx * 0.85),
+        spanHeightMeters / (visibleHeightPx * 0.80)
       );
       const rawZoom = Math.log2((156543.03392 * cosLat) / reqMetersPerPx);
-      const idealZoom = Math.max(14.5, Math.min(19, Math.floor(rawZoom * 4) / 4));
+      const idealZoom = Math.max(14.5, Math.min(19.5, Math.floor(rawZoom * 10) / 10));
 
       if ((topMap as any)._mapPane) {
         topMap.invalidateSize();
         topMap.setView([centerLat, centerLng], idealZoom, { animate: false });
+        ensureTopMapSvgHatchDefs(topMap);
       }
       if ((bottomMap as any)._mapPane) {
         bottomMap.invalidateSize();
@@ -1610,6 +1760,79 @@ export default function PetaBidangTanah({
     if (bottomMapRef.current && (bottomMapRef.current as any)._mapPane) bottomMapRef.current.invalidateSize();
   }, [effectiveRotationAngle]);
 
+  // Scale bar specification mathematically calibrated to 550mm x 234mm sheet (middle box ~163mm wide)
+  const scaleBarSpec = useMemo(() => {
+    const denom = Math.max(100, scaleDenominator || 700);
+    // At 1:700, 104m on paper = 104 / 700 * 1000 = 148.57mm (~91% of 163mm middle box), matching PDF ticks: 0, 13, 26, 52, 78, 104
+    const targetMeters = 0.1486 * denom;
+    const step8 = Math.max(1, Math.round(targetMeters / 8));
+    const maxMeters = step8 * 8;
+    const barMmOnPaper = (maxMeters / denom) * 1000;
+    // Middle box width on 526mm inner frame is ~31% = 163mm; clamp neatly inside 72%..92% of box width
+    const widthPct = Math.max(68, Math.min(92, (barMmOnPaper / 163) * 100));
+    return {
+      t0: 0,
+      t1: step8,
+      t2: step8 * 2,
+      t3: step8 * 4,
+      t4: step8 * 6,
+      t5: maxMeters,
+      widthPct
+    };
+  }, [scaleDenominator]);
+
+  // Flatten parcel + building rows for the bottom-left compact table (auto-flows into multiple columns if > 11 rows)
+  const parcelTableBlocks = useMemo(() => {
+    const allRows: {
+      key: string;
+      noBidang: string;
+      pihak: string;
+      obyek: string;
+      luasInt: string;
+      record: LandRecord;
+      isBuilding: boolean;
+    }[] = [];
+
+    filteredRecords.forEach((r, i) => {
+      const parentNoBid = r.NOBID || String(i + 1);
+      const rawLuas = parseFloat(String(r.LUAS || '0').replace(',', '.'));
+      const luasRounded = Number.isFinite(rawLuas) && rawLuas > 0 ? String(Math.round(rawLuas)) : '';
+      allRows.push({
+        key: r.ID_UNIK || `parent-${i}`,
+        noBidang: parentNoBid,
+        pihak: (r.NAMA || '').trim().toUpperCase(),
+        obyek: '',
+        luasInt: luasRounded,
+        record: r,
+        isBuilding: false
+      });
+
+      const buildings = getRecordBuildings(r);
+      buildings.forEach((b, bIdx) => {
+        const letter = String.fromCharCode(97 + bIdx);
+        const rawBLuas = parseFloat(String(b.luas || '0').replace(',', '.'));
+        const bLuasRounded = Number.isFinite(rawBLuas) && rawBLuas > 0 ? String(Math.round(rawBLuas)) : '';
+        allRows.push({
+          key: `${r.ID_UNIK || i}-bld-${bIdx}`,
+          noBidang: `${parentNoBid}${letter}`,
+          pihak: '',
+          obyek: b.bentuk,
+          luasInt: bLuasRounded,
+          record: r,
+          isBuilding: true
+        });
+      });
+    });
+
+    const ROWS_PER_COL = 11;
+    if (allRows.length === 0) return [allRows];
+    const blocks: typeof allRows[] = [];
+    for (let i = 0; i < allRows.length; i += ROWS_PER_COL) {
+      blocks.push(allRows.slice(i, i + ROWS_PER_COL));
+    }
+    return blocks;
+  }, [filteredRecords]);
+
   // Quick rotation offset controls
   const handleQuickRotate = (delta: number) => {
     setRotasiOffset(prev => (prev + delta + 360) % 360);
@@ -1619,20 +1842,86 @@ export default function PetaBidangTanah({
     window.print();
   };
 
-  const handleExportPNG = async () => {
+  // Capture #printable-map-span-layout cleanly at exact 550mm x 234mm aspect ratio (hiding Leaflet zoom buttons)
+  const captureExactSheetDataUrl = async (targetWidthPx: number): Promise<string> => {
     const elem = document.getElementById('printable-map-span-layout');
-    if (!elem) return;
+    if (!elem) throw new Error('Elemen layout peta tidak ditemukan.');
+
+    // Re-ensure SVG hatch defs & crisp paint before capture
+    ensureTopMapSvgHatchDefs(topMapRef.current);
+    await new Promise(r => setTimeout(r, 260));
+
+    const rect = elem.getBoundingClientRect();
+    const scaleRatio = Math.max(2, targetWidthPx / Math.max(rect.width, 1));
+
+    const rawPng = await toPng(elem, {
+      pixelRatio: Math.min(scaleRatio, 3.2),
+      backgroundColor: '#ffffff',
+      cacheBust: true,
+      filter: (node: HTMLElement) => {
+        if (!node || !node.classList) return true;
+        if (node.classList.contains('leaflet-control-container')) return false;
+        if (node.classList.contains('no-export')) return false;
+        return true;
+      }
+    });
+
+    // Normalize output canvas to exact 550 : 234 aspect ratio (e.g. 3248 x 1382 px @ 150 DPI)
+    const exactW = targetWidthPx;
+    const exactH = Math.round((targetWidthPx * 234) / 550);
+    return await new Promise<string>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = exactW;
+        canvas.height = exactH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawPng);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, exactW, exactH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, exactW, exactH);
+        resolve(canvas.toDataURL('image/png', 1.0));
+      };
+      img.onerror = () => reject(new Error('Gagal memproses gambar hasil tangkapan peta.'));
+      img.src = rawPng;
+    });
+  };
+
+  // Export exact 550 mm x 234 mm PDF (MediaBox 1559.06 x 663.31 pt — identical to reference ArcGIS PDF!)
+  const handleExportPDF = async () => {
+    setIsExportingPDF(true);
+    try {
+      const sheetPng = await captureExactSheetDataUrl(3248);
+      const pdf = new jsPDF({
+        orientation: 'landscape',
+        unit: 'mm',
+        format: [550, 234],
+        compress: true
+      });
+      pdf.addImage(sheetPng, 'PNG', 0, 0, 550, 234, undefined, 'FAST');
+      const fileName = `PETA_BIDANG_${selectedDesa || 'DESA'}_${selectedSpan || 'SPAN'}_550x234mm.pdf`.replace(/\s+/g, '_');
+      pdf.save(fileName);
+    } catch (error) {
+      console.error('Failed to export 550x234mm PDF layout:', error);
+      alert('Gagal mengunduh PDF 550×234 mm. Silakan coba lagi.');
+    } finally {
+      setIsExportingPDF(false);
+    }
+  };
+
+  // Export exact 550 mm x 234 mm PNG (3248 x 1382 px @ 150 DPI)
+  const handleExportPNG = async () => {
     setIsExportingPNG(true);
     try {
-      await new Promise(r => setTimeout(r, 250));
-      const dataUrl = await toPng(elem, {
-        pixelRatio: 2,
-        backgroundColor: '#ffffff',
-        cacheBust: true,
-      });
+      const dataUrl = await captureExactSheetDataUrl(3248);
       const link = document.createElement('a');
       link.href = dataUrl;
-      link.download = `PETA_BIDANG_${selectedDesa || 'DESA'}_${selectedSpan || 'SPAN'}.png`.replace(/\s+/g, '_');
+      link.download = `PETA_BIDANG_${selectedDesa || 'DESA'}_${selectedSpan || 'SPAN'}_550x234mm.png`.replace(/\s+/g, '_');
       link.click();
     } catch (error) {
       console.error('Failed to export PNG layout:', error);
@@ -1644,27 +1933,29 @@ export default function PetaBidangTanah({
 
   return (
     <div className="space-y-6 animate-fadeIn pb-12">
-      {/* CSS Styles for Tooltips & Printable Layout */}
+      {/* CSS Styles for Tooltips & Exact 550mm x 234mm Printable Layout */}
       <style>{`
-        .map-nobid-tooltip-top {
-          background-color: rgba(255, 255, 255, 0.95) !important;
-          border: 1.5px solid #2563eb !important;
-          color: #1e3a8a !important;
-          font-weight: 800 !important;
-          font-size: 8.5px !important;
-          padding: 1.5px 5px !important;
-          border-radius: 9999px !important;
-          box-shadow: 0 1px 4px rgba(0,0,0,0.2) !important;
-        }
+        .map-nobid-tooltip-top,
         .map-nobid-tooltip-bottom {
-          background-color: rgba(15, 23, 42, 0.92) !important;
-          border: 1.5px solid #38bdf8 !important;
-          color: #f0f9ff !important;
-          font-weight: 800 !important;
-          font-size: 8.5px !important;
-          padding: 1.5px 5px !important;
+          background-color: #ffffff !important;
+          border: 1px solid #334155 !important;
+          color: #0f172a !important;
+          font-weight: 700 !important;
+          font-size: 8px !important;
+          line-height: 1 !important;
+          min-width: 15px !important;
+          height: 15px !important;
+          padding: 0 3px !important;
           border-radius: 9999px !important;
-          box-shadow: 0 1px 5px rgba(0,0,0,0.4) !important;
+          display: inline-flex !important;
+          align-items: center !important;
+          justify-content: center !important;
+          box-shadow: 0 0.5px 2px rgba(0,0,0,0.22) !important;
+        }
+        .map-nobid-tooltip-top::before,
+        .map-nobid-tooltip-bottom::before,
+        .map-tower-tooltip::before {
+          display: none !important;
         }
         .map-tower-tooltip {
           background: transparent !important;
@@ -1681,6 +1972,14 @@ export default function PetaBidangTanah({
           border: none !important;
           box-shadow: none !important;
         }
+        #pbt-top-map-root .leaflet-container,
+        #pbt-top-map-root {
+          background: #ffffff !important;
+        }
+        @page {
+          size: 550mm 234mm;
+          margin: 0;
+        }
         @media print {
           body * {
             visibility: hidden;
@@ -1689,10 +1988,20 @@ export default function PetaBidangTanah({
             visibility: visible;
           }
           #printable-map-span-layout {
-            position: absolute;
-            left: 0;
-            top: 0;
-            width: 100%;
+            position: fixed !important;
+            left: 0 !important;
+            top: 0 !important;
+            width: 550mm !important;
+            height: 234mm !important;
+            min-width: 550mm !important;
+            margin: 0 !important;
+            box-shadow: none !important;
+            border-radius: 0 !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          #printable-map-span-layout .leaflet-control-container {
+            display: none !important;
           }
           .no-print {
             display: none !important;
@@ -1743,9 +2052,28 @@ export default function PetaBidangTanah({
               )}
             </button>
             <button
-              onClick={handleExportPNG}
-              disabled={isExportingPNG}
+              onClick={handleExportPDF}
+              disabled={isExportingPDF || isExportingPNG}
               className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition flex items-center gap-2 shadow-lg cursor-pointer"
+              title="Unduh file PDF dengan ukuran presisi 550 mm × 234 mm persis seperti standar layout ArcGIS"
+            >
+              {isExportingPDF ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Menyusun PDF 550×234mm...
+                </>
+              ) : (
+                <>
+                  <FileText className="w-4 h-4" />
+                  Unduh PDF (550×234 mm)
+                </>
+              )}
+            </button>
+            <button
+              onClick={handleExportPNG}
+              disabled={isExportingPNG || isExportingPDF}
+              className="px-3.5 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition flex items-center gap-2 shadow cursor-pointer"
+              title="Unduh gambar PNG beresolusi tinggi dengan rasio presisi 550 mm × 234 mm"
             >
               {isExportingPNG ? (
                 <>
@@ -1755,16 +2083,17 @@ export default function PetaBidangTanah({
               ) : (
                 <>
                   <Download className="w-4 h-4" />
-                  Unduh Layout Peta (PNG)
+                  Unduh PNG
                 </>
               )}
             </button>
             <button
               onClick={handlePrint}
               className="px-3 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl transition flex items-center gap-2 shadow cursor-pointer border border-slate-700"
+              title="Cetak langsung via browser (ukuran halaman 550 mm × 234 mm)"
             >
               <Printer className="w-4 h-4" />
-              Cetak (PDF)
+              Cetak
             </button>
           </div>
         </div>
@@ -2086,369 +2415,392 @@ export default function PetaBidangTanah({
         )}
       </div>
 
-      {/* PRINTABLE DUAL MAP & TABULAR LAYOUT FRAME */}
-      <div 
-        id="printable-map-span-layout" 
-        className="bg-white border-2 border-slate-900 rounded-2xl shadow-2xl p-4 md:p-6 space-y-4 text-slate-900"
-      >
-        {/* Frame Title Header */}
-        <div className="flex items-center justify-between border-b-2 border-slate-900 pb-3">
-          <div>
-            <h2 className="text-lg font-black tracking-tight uppercase text-slate-900">
-              PETA LOKASI BIDANG TANAH & KORIDOR JALUR TRANSMISI
-            </h2>
-            <p className="text-xs font-semibold text-slate-600">
-              DESA: <span className="font-bold text-slate-900">{selectedDesa || '-'}</span> | SPAN: <span className="font-bold text-slate-900">{selectedSpan || '-'}</span> | KODE: <span className="font-mono text-amber-600 font-bold">{desaSpanCode}</span>
-            </p>
+      {/* Floating Quick Action Card (Screen-Only, outside the 550mm x 234mm export sheet) */}
+      {selectedFeature && (
+        <div className="no-print p-3.5 bg-slate-900 text-white rounded-xl border-2 border-emerald-500 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fadeIn">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="p-2 bg-emerald-500/20 text-emerald-400 rounded-lg shrink-0 mt-0.5">
+              <MapPin className="w-5 h-5 animate-pulse" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-black text-amber-400 font-mono bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30">
+                  {selectedFeature.isTower ? `Tower ${selectedFeature.towerLabel}` : (selectedFeature.displayLabel ? `Bidang ${selectedFeature.displayLabel}` : (selectedFeature.record?.NOBID ? `Bidang No. ${selectedFeature.record.NOBID}` : 'Bidang Terpilih'))}
+                </span>
+                <span className="text-xs font-extrabold text-white truncate">
+                  {selectedFeature.record?.NAMA || selectedFeature.props?.NAMA || selectedFeature.props?.PEMILIK || 'Informasi Geometri Bidang'}
+                </span>
+                {selectedFeature.record?.LUAS && (
+                  <span className="text-[10px] text-slate-300 bg-slate-800 px-1.5 py-0.5 rounded">
+                    Luas: {Math.round(parseFloat(String(selectedFeature.record.LUAS).replace(',', '.')) || 0)} m²
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
+                <span>Desa {selectedFeature.record?.DESA || selectedDesa || '-'} &bull; Span {selectedFeature.record?.SPAN || selectedSpan || '-'}</span>
+                {selectedFeature.coordinates && (
+                  <span className="font-mono text-emerald-400 font-semibold">
+                    📍 {selectedFeature.coordinates.lat.toFixed(6)}, {selectedFeature.coordinates.lng.toFixed(6)}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
-          <div className="text-right">
-            <span className="text-[10px] font-mono font-bold text-slate-500 block">PROYEK TRANSMISI</span>
-            <span className="text-xs font-black text-slate-800">
-              {resolvedProjectTitle.title || activeProjectName || 'SUTT / SUTET'}
-            </span>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {googleMapsUrl && (
+              <a
+                href={googleMapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs py-2 px-3.5 rounded-xl shadow-md shadow-emerald-600/30 transition-all cursor-pointer active:scale-95 text-center"
+                title="Buka titik bidang ini di Google Maps (Buka Tab Baru)"
+              >
+                <Navigation className="w-3.5 h-3.5 shrink-0" />
+                <span>Buka di Google Maps</span>
+                <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
+              </a>
+            )}
+            {selectedFeature.record && onNavigateToInput && role !== 'GUEST' && (
+              <button
+                onClick={() => onNavigateToInput(selectedFeature.record!)}
+                className="flex items-center gap-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs py-2 px-3 rounded-xl transition-all cursor-pointer"
+                title="Edit Data Bidang Ini"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>Edit</span>
+              </button>
+            )}
+            {selectedFeature.record && role === 'ADMIN' && (
+              <button
+                type="button"
+                onClick={() => setRecordToDelete(selectedFeature.record!)}
+                className="flex items-center gap-1 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs py-2 px-3 rounded-xl transition-all cursor-pointer"
+                title="Hapus bidang ini (Khusus Admin)"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Hapus</span>
+              </button>
+            )}
+            <button
+              onClick={() => setSelectedFeature(null)}
+              className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+              title="Tutup Info"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
+      )}
 
-        {/* Floating Quick Action Card: Menuju Lokasi via Google Maps (Tab Baru) */}
-        {selectedFeature && (
-          <div className="p-3.5 bg-slate-900 text-white rounded-xl border-2 border-emerald-500 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fadeIn">
-            <div className="flex items-start gap-3 min-w-0">
-              <div className="p-2 bg-emerald-500/20 text-emerald-400 rounded-lg shrink-0 mt-0.5">
-                <MapPin className="w-5 h-5 animate-pulse" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-black text-amber-400 font-mono bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30">
-                    {selectedFeature.isTower ? `Tower ${selectedFeature.towerLabel}` : (selectedFeature.displayLabel ? `Bidang ${selectedFeature.displayLabel}` : (selectedFeature.record?.NOBID ? `Bidang No. ${selectedFeature.record.NOBID}` : 'Bidang Terpilih'))}
-                  </span>
-                  <span className="text-xs font-extrabold text-white truncate">
-                    {selectedFeature.record?.NAMA || selectedFeature.props?.NAMA || selectedFeature.props?.PEMILIK || 'Informasi Geometri Bidang'}
-                  </span>
-                  {selectedFeature.record?.LUAS && (
-                    <span className="text-[10px] text-slate-300 bg-slate-800 px-1.5 py-0.5 rounded">
-                      Luas: {selectedFeature.record.LUAS} m²
-                    </span>
-                  )}
-                </div>
-                <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
-                  <span>Desa {selectedFeature.record?.DESA || selectedDesa || '-'} &bull; Span {selectedFeature.record?.SPAN || selectedSpan || '-'}</span>
-                  {selectedFeature.coordinates && (
-                    <span className="font-mono text-emerald-400 font-semibold">
-                      📍 {selectedFeature.coordinates.lat.toFixed(6)}, {selectedFeature.coordinates.lng.toFixed(6)}
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
+      {/* EXACT 550 mm × 234 mm PRINTABLE & EXPORTABLE ARCGIS LAYOUT SHEET */}
+      <div className="overflow-x-auto pb-2 scrollbar-thin">
+        <div
+          id="printable-map-span-layout"
+          className="bg-white text-black shadow-2xl mx-auto flex flex-col select-none"
+          style={{
+            width: '100%',
+            minWidth: '1180px',
+            aspectRatio: '550 / 234',
+            padding: '1.1% 2.18% 0.6% 2.18%',
+            fontFamily: 'Arial, Helvetica, sans-serif'
+          }}
+        >
+          {/* INNER NEATLINE OUTER FRAME (526 mm × 219 mm proportional box) */}
+          <div className="flex-1 min-h-0 border-[1.8px] border-black bg-white flex flex-col overflow-hidden">
 
-            <div className="flex items-center gap-2 shrink-0">
-              {googleMapsUrl && (
-                <a
-                  href={googleMapsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs py-2 px-3.5 rounded-xl shadow-md shadow-emerald-600/30 transition-all cursor-pointer active:scale-95 text-center"
-                  title="Buka titik bidang ini di Google Maps (Buka Tab Baru)"
-                >
-                  <Navigation className="w-3.5 h-3.5 shrink-0" />
-                  <span>Buka di Google Maps</span>
-                  <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
-                </a>
-              )}
-              {selectedFeature.record && onNavigateToInput && role !== 'GUEST' && (
-                <button
-                  onClick={() => onNavigateToInput(selectedFeature.record!)}
-                  className="flex items-center gap-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs py-2 px-3 rounded-xl transition-all cursor-pointer"
-                  title="Edit Data Bidang Ini"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span>Edit</span>
-                </button>
-              )}
-              <button
-                onClick={() => setSelectedFeature(null)}
-                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
-                title="Tutup Info"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* DUAL MAP PANES (STACKED VERTICALLY LIKE REFERENCE IMAGE) */}
-        <div className="space-y-4">
-          {/* MUKA PETA 1: SKET BIASA (SKETSA VEKTOR) */}
-          <div className="border-2 border-slate-800 rounded-xl overflow-hidden bg-slate-50">
-            <div className="bg-slate-100 px-3 py-1.5 border-b border-slate-800 flex items-center justify-between">
-              <span className="text-xs font-extrabold uppercase tracking-wide text-slate-800 flex items-center gap-1.5">
-                <FileText className="w-3.5 h-3.5 text-amber-400" />
-                MUKA PETA 1: SKETSA LAYOUT VEKTOR (DESA {selectedDesa})
-              </span>
-              <span className="text-[10px] font-mono text-slate-500">Sket Kontur & Batas Tanah</span>
-            </div>
-            {/* Map Container Top with Oversized Rotated View */}
-            <div className="relative w-full h-[320px] overflow-hidden flex items-center justify-center bg-slate-100">
-              <div 
-                className="w-[350%] h-[500%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
+            {/* BAND 1: MUKA PETA 1 — SKETSA VEKTOR PUTIH (23% height) */}
+            <div
+              id="pbt-top-map-root"
+              className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-white border-b-[1.4px] border-black"
+            >
+              <div
+                className="w-[360%] h-[750%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center bg-white"
                 style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
               >
-                <div ref={topMapContainerRef} className="w-full h-full z-0" />
-              </div>
-              {/* Overlay Label for Village Boundary */}
-              <div className="absolute top-2 left-3 bg-white/95 border border-slate-400 px-2.5 py-1 rounded shadow text-[10px] font-extrabold text-slate-800 pointer-events-none z-10">
-                DESA {selectedDesa}
+                <div ref={topMapContainerRef} className="w-full h-full z-0 bg-white" />
               </div>
             </div>
-          </div>
 
-          {/* MUKA PETA 2: CITRA SATELIT / DRONE */}
-          <div className="border-2 border-slate-800 rounded-xl overflow-hidden bg-slate-900">
-            <div className="bg-slate-800 text-white px-3 py-1.5 border-b border-slate-700 flex items-center justify-between">
-              <span className="text-xs font-extrabold uppercase tracking-wide text-slate-100 flex items-center gap-1.5">
-                <Compass className="w-3.5 h-3.5 text-sky-400" />
-                MUKA PETA 2: FOTO CITRA DRONE / SATELIT (SPAN {selectedSpan})
-              </span>
-              <span className="text-[10px] font-mono text-slate-300">Resolusi Tinggi</span>
-            </div>
-            {/* Map Container Bottom with Oversized Rotated View */}
-            <div className="relative w-full h-[320px] overflow-hidden flex items-center justify-center bg-slate-950">
-              <div 
-                className="w-[350%] h-[500%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
+            {/* WHITE GUTTER BETWEEN TOP VECTOR MAP & MIDDLE DRONE/SATELLITE MAP */}
+            <div className="h-[2.3%] shrink-0 bg-white" />
+
+            {/* BAND 2: MUKA PETA 2 — FOTO CITRA DRONE / SATELIT (23% height) */}
+            <div className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-slate-900 border-y-[1.4px] border-black">
+              <div
+                className="w-[360%] h-[750%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
                 style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
               >
                 <div ref={bottomMapContainerRef} className="w-full h-full z-0" />
               </div>
-              {/* Overlay Label for Village Boundary */}
-              <div className="absolute top-2 left-3 bg-slate-900/90 border border-slate-700 px-2.5 py-1 rounded shadow text-[10px] font-extrabold text-white pointer-events-none z-10">
-                DESA {selectedDesa}
-              </div>
             </div>
-          </div>
-        </div>
 
-        {/* INFORMATION BAR UNDER MAPS (LEGENDA, ARAH UTARA, SKALA, KOORDINAT TOWER) */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 text-slate-800 text-xs">
-          {/* LEGENDA PETA (4 cols) */}
-          <div className="md:col-span-4 border-2 border-slate-800 rounded-xl p-3 space-y-2">
-            <div className="font-extrabold text-[11px] uppercase tracking-wider border-b border-slate-300 pb-1 text-slate-900">
-              LEGENDA PETA :
-            </div>
-            <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 text-[10px]">
-              <div className="flex items-center gap-1.5">
-                <div className="w-4 h-4 border border-red-600 bg-red-500/30 flex items-center justify-center font-bold text-red-600 text-[9px] shrink-0">✕</div>
-                <span>Tapak Tower</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-4 h-3 bg-blue-500/30 border border-blue-600 shrink-0" />
-                <span>Areal Bidang Tanah</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-4 h-0 border-b-2 border-dashed border-orange-500 shrink-0" />
-                <span>Koridor ROW</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-4 h-3 bg-cyan-400/30 border border-cyan-500 shrink-0" />
-                <span>Areal Badan Air</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-4 h-0 border-b-2 border-dashdot border-slate-800 shrink-0" />
-                <span>Batas Desa</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-4 h-3 bg-red-400/30 border border-red-500 shrink-0" />
-                <span>Areal Jalan</span>
-              </div>
-              <div className="flex items-center gap-1.5 col-span-2">
-                <div className="w-4 h-4 rounded-full border border-blue-600 bg-blue-100 text-blue-900 font-extrabold flex items-center justify-center text-[8px] shrink-0">1</div>
-                <span>Nomor Bidang Tanah</span>
-              </div>
-            </div>
-          </div>
+            {/* WHITE GUTTER BETWEEN MIDDLE MAP & CARTOGRAPHIC INFO BAR */}
+            <div className="h-[1.6%] shrink-0 bg-white" />
 
-          {/* ARAH UTARA & SKALA (4 cols) */}
-          <div className="md:col-span-4 border-2 border-slate-800 rounded-xl p-3 flex flex-col items-center justify-center text-center space-y-2">
-            <div className="flex items-center gap-2">
-              {/* Rotated Compass Arrow matching the map's rotated North direction */}
-              <div 
-                className="w-8 h-8 rounded-full border-2 border-slate-800 flex items-center justify-center bg-slate-100 shadow-inner transition-transform duration-300"
-                style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
-              >
-                <ArrowUp className="w-5 h-5 text-red-600 font-extrabold" />
+            {/* BAND 3: UNIFIED CARTOGRAPHIC INFO BAR (LEGENDA | UTARA & SKALA | KOORDINAT TOWER) */}
+            <div className="h-[13.8%] shrink-0 border-y-[1.4px] border-black grid grid-cols-[40.5%_30.5%_29%] bg-white text-black">
+
+              {/* COL 1: LEGENDA */}
+              <div className="border-r-[1.3px] border-black px-2.5 py-1 flex items-center gap-2 overflow-hidden">
+                <div className="self-start pt-0.5 text-[9.5px] font-semibold tracking-tight whitespace-nowrap shrink-0">
+                  LEGENDA :
+                </div>
+                <div className="flex-1 grid grid-cols-3 gap-x-2 gap-y-1 text-[8.5px] leading-tight items-center">
+                  {/* Row 1 */}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 18 14" className="w-[18px] h-[14px] shrink-0">
+                      <rect x="2.5" y="1" width="13" height="12" fill="#ffffff" stroke="#dc2626" strokeWidth="1" />
+                      <line x1="2.5" y1="1" x2="15.5" y2="13" stroke="#dc2626" strokeWidth="0.9" />
+                      <line x1="15.5" y1="1" x2="2.5" y2="13" stroke="#dc2626" strokeWidth="0.9" />
+                      <rect x="7.5" y="5.5" width="3" height="3" fill="#ffffff" stroke="#dc2626" strokeWidth="0.7" />
+                    </svg>
+                    <span className="truncate">Tapak Tower</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <defs>
+                        <pattern id="leg-bidang" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                          <line x1="0" y1="0" x2="0" y2="4" stroke="#334155" strokeWidth="0.9" />
+                        </pattern>
+                      </defs>
+                      <rect x="0.8" y="0.8" width="22.4" height="10.4" fill="url(#leg-bidang)" stroke="#334155" strokeWidth="0.85" />
+                    </svg>
+                    <span className="truncate">Areal Bidang Tanah</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <rect x="0.8" y="0.8" width="22.4" height="10.4" fill="#8f7226" stroke="#5c4814" strokeWidth="0.85" />
+                    </svg>
+                    <span className="truncate">Bangunan Lantai 1</span>
+                  </div>
+
+                  {/* Row 2 */}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <rect x="0.8" y="1.5" width="22.4" height="9" fill="#ffffff" stroke="#111827" strokeWidth="0.85" />
+                    </svg>
+                    <span className="truncate">Koridor ROW</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <defs>
+                        <pattern id="leg-air" width="8" height="4" patternUnits="userSpaceOnUse">
+                          <path d="M0 2 Q2 0.5 4 2 T8 2" fill="none" stroke="#38bdf8" strokeWidth="0.8" />
+                        </pattern>
+                      </defs>
+                      <rect x="0.8" y="0.8" width="22.4" height="10.4" fill="url(#leg-air)" stroke="#0284c7" strokeWidth="0.85" />
+                    </svg>
+                    <span className="truncate">Areal Badan Air</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <rect x="0.8" y="0.8" width="22.4" height="10.4" fill="#9333ea" stroke="#581c87" strokeWidth="0.85" />
+                    </svg>
+                    <span className="truncate">Bangunan Lantai 2</span>
+                  </div>
+
+                  {/* Row 3 */}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <line x1="0" y1="6" x2="24" y2="6" stroke="#111827" strokeWidth="1" strokeDasharray="5,2,1.2,2,1.2,2" />
+                    </svg>
+                    <span className="truncate">Batas Desa</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <svg viewBox="0 0 24 12" className="w-[22px] h-[11px] shrink-0">
+                      <defs>
+                        <pattern id="leg-jalan" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                          <line x1="0" y1="0" x2="0" y2="4" stroke="#ef4444" strokeWidth="0.9" />
+                        </pattern>
+                      </defs>
+                      <rect x="0.8" y="0.8" width="22.4" height="10.4" fill="url(#leg-jalan)" stroke="#dc2626" strokeWidth="0.85" />
+                    </svg>
+                    <span className="truncate">Areal Jalan</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="w-[15px] h-[15px] rounded-full border border-slate-800 bg-white text-[8px] font-bold flex items-center justify-center shrink-0 mx-[3.5px]">
+                      1
+                    </span>
+                    <span className="truncate">Nomor Bidang</span>
+                  </div>
+                </div>
               </div>
-              <div className="text-left">
-                <span className="text-[10px] font-black uppercase text-slate-800 block">ARAH UTARA</span>
-                <span className="text-[9px] text-slate-500 font-mono block">
-                  Web: {effectiveRotationAngle.toFixed(1)}° {spanSlopeDetails ? `| GIS: ${spanSlopeDetails.arcgisRotateCcwDeg.toFixed(1)}°` : ''}
-                </span>
-              </div>
-            </div>
-            <div className="border-t border-slate-300 w-full pt-1.5">
-              <span className="text-xs font-black text-slate-900 block">Skala : {currentScaleText}</span>
-              <span className="text-[9px] text-slate-500 block">otomatis beradaptasi pada muka peta 550 mm x 230 mm</span>
-            </div>
-          </div>
 
-          {/* TABEL KOORDINAT TOWER (4 cols) */}
-          <div className="md:col-span-4 border-2 border-slate-800 rounded-xl overflow-hidden">
-            <div className="bg-slate-100 border-b border-slate-800 px-2 py-1 font-extrabold text-[10px] uppercase text-slate-800 text-center">
-              KOORDINAT TAPAK TOWER ({selectedSpan || 'SPAN'})
-            </div>
-            <table className="w-full text-[10px] text-center border-collapse">
-              <thead>
-                <tr className="bg-slate-200 border-b border-slate-800 font-bold text-slate-800">
-                  <th className="py-1 px-1 border-r border-slate-800">TOWER</th>
-                  <th className="py-1 px-1 border-r border-slate-800">X (EASTING)</th>
-                  <th className="py-1 px-1">Y (NORTHING)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {towerPoints.length > 0 ? (
-                  towerPoints.map((tw, idx) => (
-                    <tr key={idx} className="border-b border-slate-300 font-mono">
-                      <td className="py-1 px-1 border-r border-slate-800 font-bold bg-slate-50">{tw.name}</td>
-                      <td className="py-1 px-1 border-r border-slate-800">{Number(tw.utmX ?? tw.lng ?? 0).toFixed(4)}</td>
-                      <td className="py-1 px-1">{Number(tw.utmY ?? tw.lat ?? 0).toFixed(4)}</td>
-                    </tr>
-                  ))
-                ) : (
-                  <tr>
-                    <td colSpan={3} className="py-2 text-slate-400 italic text-[9px]">
-                      Data koordinat tower dimuat otomatis dari layer GeoJSON Tower / As Jalur
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* TABEL DATA BIDANG TANAH SPREADSHEET (SESUAI KODE DESA_SPAN) */}
-        <div className="border-2 border-slate-800 rounded-xl overflow-hidden pt-1">
-          <div className="bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between">
-            <span className="text-xs font-extrabold uppercase tracking-wide flex items-center gap-2">
-              <FileText className="w-4 h-4 text-emerald-400" />
-              DAFTAR BIDANG TANAH TERDAMPAK (SINKRON SPREADSHEET - KODE: {desaSpanCode})
-            </span>
-            <span className="text-[10px] font-mono text-emerald-300 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-500/30">
-              Total {filteredRecords.length} Bidang
-            </span>
-          </div>
-
-          <div className="table-scroll-container overflow-auto max-h-[380px] scrollbar-thin print:max-h-none print:overflow-visible">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="sticky top-0 z-10 bg-slate-100 print:static">
-                <tr className="bg-slate-100 border-b-2 border-slate-800 font-extrabold text-slate-900 uppercase text-[10px]">
-                  <th className="py-2 px-3 border-r border-slate-800 text-center w-12">No. Bidang</th>
-                  <th className="py-2 px-3 border-r border-slate-800">Nama Pihak yang Berhak</th>
-                  <th className="py-2 px-3 border-r border-slate-800">Obyek / Pengunaan Lahan</th>
-                  <th className="py-2 px-3 text-right w-28">Luas (m²)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-300">
-                {filteredRecords.length > 0 ? (
-                  filteredRecords.flatMap((r, i) => {
-                    const parentNoBid = r.NOBID || String(i + 1);
-                    const buildings = getRecordBuildings(r);
-                    const parentRow = (
-                      <tr 
-                        key={r.ID_UNIK || `parent-${i}`} 
-                        onClick={() => onNavigateToInput && onNavigateToInput(r)}
-                        className="hover:bg-amber-50/70 transition font-medium cursor-pointer group"
-                        title="Klik untuk langsung mengedit bidang tanah ini di menu Input & Edit Lahan"
-                      >
-                        <td className="py-2 px-3 border-r border-slate-300 text-center font-bold bg-slate-50 group-hover:bg-amber-100 group-hover:text-amber-900 transition">
-                          {parentNoBid}
-                        </td>
-                        <td className="py-2 px-3 border-r border-slate-300 font-bold text-slate-900 uppercase group-hover:text-amber-600 transition">
-                          <div className="flex items-center justify-between gap-2">
-                            <span>{r.NAMA || '-'}</span>
-                            <div className="flex items-center gap-1">
-                              {onNavigateToInput && (
-                                <span className="opacity-0 group-hover:opacity-100 bg-amber-500 text-slate-950 font-bold text-[9px] px-2 py-0.5 rounded font-sans flex items-center gap-1 shadow-sm shrink-0 transition-opacity">
-                                  <Edit3 className="w-2.5 h-2.5" /> Edit
-                                </span>
-                              )}
-                              {role === 'ADMIN' && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setRecordToDelete(r);
-                                  }}
-                                  className="opacity-0 group-hover:opacity-100 bg-rose-600 hover:bg-rose-700 text-white text-[9px] px-2 py-0.5 rounded font-sans font-bold flex items-center gap-1 shadow-sm shrink-0 transition-opacity cursor-pointer"
-                                  title="Hapus bidang ini dari spreadsheet & database (Khusus Admin)"
-                                >
-                                  <Trash2 className="w-2.5 h-2.5" /> Hapus
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-2 px-3 border-r border-slate-300 text-slate-700 uppercase font-semibold">
-                          {r.PENUTUP_LAHAN || r.OBYEK || r.PEKERJAAN || 'SAWAH / LADANG'}
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">
-                          {r.LUAS ? Number(r.LUAS).toLocaleString('id-ID') : '0'}
-                        </td>
-                      </tr>
-                    );
-
-                    const bRows = buildings.map((b, bIdx) => {
-                      const letter = String.fromCharCode(97 + bIdx); // 'a', 'b', 'c'...
-                      return (
-                        <tr 
-                          key={`${r.ID_UNIK || i}-bld-${bIdx}`} 
-                          onClick={() => onNavigateToInput && onNavigateToInput(r)}
-                          className="bg-amber-50/50 hover:bg-amber-100/70 transition text-slate-800 cursor-pointer group"
-                          title="Klik untuk mengedit data bidang & bangunan ini"
+              {/* COL 2: NORTH ARROW + SKALA + GRAPHIC SCALE BAR */}
+              <div className="border-r-[1.3px] border-black flex flex-col justify-between bg-white">
+                {/* Top Sub-Row: Rotated North Arrow (Left) | Skala Text (Right) */}
+                <div className="grid grid-cols-[44%_56%] flex-1 min-h-0">
+                  <div className="flex items-center justify-center py-0.5">
+                    <div
+                      className="flex items-center justify-center transition-transform duration-300"
+                      style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
+                      title={`Arah Utara (Rotasi Web: ${effectiveRotationAngle.toFixed(1)}°)`}
+                    >
+                      <svg viewBox="0 0 36 44" className="w-7 h-8">
+                        <text
+                          x="18"
+                          y="10"
+                          textAnchor="middle"
+                          fontSize="10.5"
+                          fontStyle="italic"
+                          fontWeight="700"
+                          fill="#000000"
+                          fontFamily="Georgia, serif"
                         >
-                          <td className="py-1.5 px-3 border-r border-slate-300 text-center font-bold text-amber-900 bg-amber-100/60 group-hover:bg-amber-200">
-                            {parentNoBid}{letter}
+                          N
+                        </text>
+                        <polygon points="18,12 12.5,35 18,30.5" fill="#000000" />
+                        <polygon points="18,12 23.5,35 18,30.5" fill="#ffffff" stroke="#000000" strokeWidth="1.2" strokeLinejoin="round" />
+                      </svg>
+                    </div>
+                  </div>
+                  <div className="border-l-[1.2px] border-black flex items-center justify-center px-2">
+                    <span className="text-[11px] font-semibold tracking-tight text-black">
+                      Skala: {currentScaleText}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Bottom Sub-Row: Classic Alternating Cartographic Scale Bar */}
+                <div className="px-2.5 pb-1 pt-0.5">
+                  <div className="flex items-end gap-1">
+                    <div style={{ width: `${scaleBarSpec.widthPct}%` }} className="shrink-0">
+                      {/* Tick labels */}
+                      <div className="relative h-3 text-[8.5px] font-medium text-black leading-none">
+                        <span className="absolute left-0">{scaleBarSpec.t0}</span>
+                        <span className="absolute left-[12.5%] -translate-x-1/2">{scaleBarSpec.t1}</span>
+                        <span className="absolute left-[25%] -translate-x-1/2">{scaleBarSpec.t2}</span>
+                        <span className="absolute left-[50%] -translate-x-1/2">{scaleBarSpec.t3}</span>
+                        <span className="absolute left-[75%] -translate-x-1/2">{scaleBarSpec.t4}</span>
+                        <span className="absolute right-0 translate-x-1/2">{scaleBarSpec.t5}</span>
+                      </div>
+                      {/* Classic 2-row alternating black & white bar */}
+                      <div className="border border-black h-[7px] w-full flex flex-col overflow-hidden">
+                        <div className="flex-1 flex w-full">
+                          <div className="w-[12.5%] bg-white border-r border-black" />
+                          <div className="w-[12.5%] bg-black border-r border-black" />
+                          <div className="w-[25%] bg-white border-r border-black" />
+                          <div className="w-[25%] bg-black border-r border-black" />
+                          <div className="w-[25%] bg-white" />
+                        </div>
+                        <div className="flex-1 flex w-full border-t border-black">
+                          <div className="w-[12.5%] bg-black border-r border-black" />
+                          <div className="w-[12.5%] bg-white border-r border-black" />
+                          <div className="w-[25%] bg-black border-r border-black" />
+                          <div className="w-[25%] bg-white border-r border-black" />
+                          <div className="w-[25%] bg-black" />
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-[8.5px] font-medium text-black leading-none pb-[1px] pl-1 shrink-0">
+                      Meter
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* COL 3: TOWER COORDINATES TABLE (TOWER | X | Y) */}
+              <div className="bg-white overflow-hidden">
+                <table className="w-full h-full border-collapse text-center text-[10px] text-black">
+                  <thead>
+                    <tr className="border-b-[1.2px] border-black font-semibold">
+                      <th className="py-1 px-1.5 border-r-[1.2px] border-black w-[24%]">TOWER</th>
+                      <th className="py-1 px-1.5 border-r-[1.2px] border-black w-[38%]">X</th>
+                      <th className="py-1 px-1.5 w-[38%]">Y</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {towerPoints.length > 0 ? (
+                      towerPoints.slice(0, 3).map((tw, idx) => (
+                        <tr key={idx} className={idx < Math.min(towerPoints.length, 3) - 1 ? 'border-b border-black' : ''}>
+                          <td className="py-0.5 px-1.5 border-r-[1.2px] border-black font-semibold whitespace-nowrap">
+                            {tw.name}
                           </td>
-                          <td className="py-1.5 px-3 border-r border-slate-300 text-slate-400 italic">
-                            -
+                          <td className="py-0.5 px-1.5 border-r-[1.2px] border-black font-normal tabular-nums">
+                            {Number(Number(tw.utmX ?? tw.lng ?? 0).toFixed(3))}
                           </td>
-                          <td className="py-1.5 px-3 border-r border-slate-300 text-amber-950 font-bold text-[11px]">
-                            {b.bentuk}
-                          </td>
-                          <td className="py-1.5 px-3 text-right font-mono font-bold text-amber-900">
-                            {b.luas ? Number(b.luas).toLocaleString('id-ID') : '0'}
+                          <td className="py-0.5 px-1.5 font-normal tabular-nums">
+                            {Number(Number(tw.utmY ?? tw.lat ?? 0).toFixed(3))}
                           </td>
                         </tr>
-                      );
-                    });
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={3} className="py-2 text-[9px] text-slate-500 italic">
+                          Koordinat tower belum ditemukan
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
 
-                    return [parentRow, ...bRows];
-                  })
-                ) : (
-                  <tr>
-                    <td colSpan={4} className="py-6 text-center text-slate-500 italic">
-                      Tidak ada data bidang tanah spreadsheet untuk kode <span className="font-mono font-bold">{desaSpanCode}</span>.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-              {filteredRecords.length > 0 && (
-                <tfoot>
-                  <tr className="bg-slate-200 border-t-2 border-slate-800 font-extrabold text-slate-900">
-                    <td colSpan={3} className="py-2 px-3 border-r border-slate-800 text-right uppercase">
-                      Total Luas Teridentifikasi ({filteredRecords.length} Bidang):
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono text-sm text-amber-900">
-                      {totalLuas.toLocaleString('id-ID')} m²
-                    </td>
-                  </tr>
-                </tfoot>
-              )}
-            </table>
+            {/* BAND 4: BOTTOM OPEN SHEET AREA WITH TOP-LEFT COMPACT PARCEL TABLE */}
+            <div className="flex-1 min-h-0 bg-white overflow-hidden flex items-start gap-2">
+              {parcelTableBlocks.map((blockRows, blockIdx) => (
+                <table
+                  key={blockIdx}
+                  className="border-collapse text-[8.5px] text-black shrink-0"
+                  style={{ width: '16.8%', minWidth: '188px' }}
+                >
+                  <thead>
+                    <tr className="border-b border-black font-bold text-center leading-tight bg-white">
+                      <th className="py-1 px-1 border-r border-black w-[34px]">
+                        NO.<br />BIDANG
+                      </th>
+                      <th className="py-1 px-1.5 border-r border-black">
+                        PIHAK YANG BERHAK
+                      </th>
+                      <th className="py-1 px-1 border-r border-black w-[38px]">
+                        OBYEK
+                      </th>
+                      <th className="py-1 px-1 border-r border-black w-[48px] whitespace-nowrap">
+                        LUAS (M2)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {blockRows.length > 0 ? (
+                      blockRows.map(row => (
+                        <tr
+                          key={row.key}
+                          onClick={() => onNavigateToInput && onNavigateToInput(row.record)}
+                          className="border-b border-black hover:bg-amber-50/80 transition-colors cursor-pointer"
+                          title={`Klik untuk membuka/edit Bidang No. ${row.noBidang} (${row.record.NAMA || '-'})`}
+                        >
+                          <td className="py-[2px] px-1 border-r border-black text-center font-normal">
+                            {row.noBidang}
+                          </td>
+                          <td className="py-[2px] px-1.5 border-r border-black text-left uppercase font-normal truncate max-w-[115px]">
+                            {row.pihak}
+                          </td>
+                          <td className="py-[2px] px-1 border-r border-black text-left uppercase font-normal truncate max-w-[46px]">
+                            {row.obyek}
+                          </td>
+                          <td className="py-[2px] px-1 border-r border-black text-right font-normal tabular-nums">
+                            {row.luasInt}
+                          </td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr className="border-b border-black">
+                        <td colSpan={4} className="py-2 px-2 border-r border-black text-center text-slate-400 italic text-[8px]">
+                          Belum ada bidang untuk {desaSpanCode}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ))}
+            </div>
           </div>
-        </div>
 
-        {/* Footer Stamp / Sign-off */}
-        <div className="flex items-center justify-between text-[10px] text-slate-500 border-t border-slate-300 pt-2 font-mono">
-          <span>Dihasilkan secara otomatis oleh Sistem Informasi Geografis Transmisi (GIS Ventura)</span>
-          <span>Halaman Layout Peta Span & Desa: {selectedDesa}</span>
+          {/* BOTTOM-RIGHT VILLAGE STAMP OUTSIDE NEATLINE (matching "BUKIT PAYUNG" in reference PDF) */}
+          <div className="pt-[2px] text-right text-[8.5px] font-medium tracking-wide text-slate-700 uppercase leading-none">
+            {selectedDesa || '-'}
+          </div>
         </div>
       </div>
 
