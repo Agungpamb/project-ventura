@@ -5,7 +5,7 @@ import {
   Clock, AlertCircle, Building2, Trees, RefreshCw, X, ChevronRight, Eye,
   ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FolderInput, FileDown, Archive, Pin
 } from 'lucide-react';
-import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig } from '../types';
+import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig, resolveInventoryTemplateStyle } from '../types';
 import XLSX from 'xlsx-js-style';
 import MergeParcelModal from './MergeParcelModal';
 import SplitParcelModal from './SplitParcelModal';
@@ -16,6 +16,15 @@ import InventoryFormExportModal from './InventoryFormExportModal';
 import BatchInventoryExportModal from './BatchInventoryExportModal';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
+import {
+  parseBangkinangOwnerIdentity,
+  getBangkinangBuktiLines,
+  getBangkinangBuildingLabel,
+  getBangkinangPlantCounts,
+  resolveBangkinangProvinsi,
+  exportBangkinangNominatifExcel,
+  exportBangkinangNominatifCSV
+} from '../lib/bangkinangNominatifHelper';
 
 interface DaftarNominatifPanelProps {
   records: LandRecord[];
@@ -77,6 +86,12 @@ export default function DaftarNominatifPanel({
     });
   };
 
+  // Dedicated format khusus jalur Petapahan - Bangkinang (tidak mempengaruhi jalur lain)
+  const isBangkinangNominatif = useMemo(
+    () => resolveInventoryTemplateStyle(inventoryPdfConfig, activeProjectName) === 'BANGKINANG_PETAPAHAN',
+    [inventoryPdfConfig, activeProjectName]
+  );
+
   // Exact pixel geometry for frozen columns (PILIH -> NO -> SPAN -> NO BIDANG -> PIHAK -> IDENTITAS PEMILIK)
   const FREEZE_COLS = {
     pilih: { width: 48, left: 0 },
@@ -85,6 +100,14 @@ export default function DaftarNominatifPanel({
     nobid: { width: 76, left: 196 },
     pihak: { width: 136, left: 272 },
     identitas: { width: 230, left: 408 }
+  } as const;
+
+  const FREEZE_COLS_BK = {
+    pilih: { width: 48, left: 0 },
+    no: { width: 44, left: 48 },
+    span: { width: 112, left: 92 },
+    nobid: { width: 72, left: 204 },
+    identitas: { width: 320, left: 276 }
   } as const;
 
   const getFreezeStyle = (col: { width: number; left: number }): React.CSSProperties | undefined => {
@@ -325,6 +348,11 @@ export default function DaftarNominatifPanel({
     return rec ? rec.KABUPATEN.toUpperCase() : '..........';
   }, [filteredRecords, selectedDesa, desaStats]);
 
+  const activeProvinsi = useMemo(
+    () => resolveBangkinangProvinsi(filteredRecords.length > 0 ? filteredRecords : records, activeKabupaten),
+    [filteredRecords, records, activeKabupaten]
+  );
+
   // Summary Totals
   const totalLuas = useMemo(() => {
     return filteredRecords.reduce((acc, r) => {
@@ -487,6 +515,26 @@ export default function DaftarNominatifPanel({
 
     const exportDesaLabel =
       !selectedDesa || selectedDesa === '__ALL__' ? 'SEMUA DESA' : selectedDesa;
+
+    if (isBangkinangNominatif) {
+      const resolvedExportTitle = resolveProjectTitleByDesa(
+        activeProjectName,
+        selectedDesa === '__ALL__' ? '' : selectedDesa,
+        activeProjectId
+      );
+      exportBangkinangNominatifExcel({
+        targetRecords,
+        projectTitle: resolvedExportTitle.title || (activeProjectName || '').toUpperCase(),
+        exportDesaLabel,
+        activeKecamatan,
+        activeKabupaten,
+        activeProvinsi,
+        selectedSpan,
+        getActivePlants,
+        getActiveBuildings
+      });
+      return;
+    }
 
     // Bangun Array-of-Arrays (AOA) untuk Worksheet Excel
     const aoa: (string | number)[][] = [];
@@ -853,6 +901,28 @@ export default function DaftarNominatifPanel({
       return;
     }
 
+    if (isBangkinangNominatif) {
+      const exportDesaLabel =
+        !selectedDesa || selectedDesa === '__ALL__' ? 'SEMUA DESA' : selectedDesa;
+      const resolvedExportTitle = resolveProjectTitleByDesa(
+        activeProjectName,
+        selectedDesa === '__ALL__' ? '' : selectedDesa,
+        activeProjectId
+      );
+      exportBangkinangNominatifCSV({
+        targetRecords,
+        projectTitle: resolvedExportTitle.title || (activeProjectName || '').toUpperCase(),
+        exportDesaLabel,
+        activeKecamatan,
+        activeKabupaten,
+        activeProvinsi,
+        selectedSpan,
+        getActivePlants,
+        getActiveBuildings
+      });
+      return;
+    }
+
     const headers = [
       'NO',
       'SPAN',
@@ -1004,7 +1074,19 @@ export default function DaftarNominatifPanel({
           th {
             background-color: #f0f0f0 !important;
           }
+          .bk-header-cell {
+            background-color: #A9D08E !important;
+            color: #000000 !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          .bk-span-sep, .bk-span-sep td {
+            background-color: #00B0F0 !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
         }
+        ${isBangkinangNominatif ? '@page { size: landscape; margin: 8mm; }' : ''}
       `}</style>
 
       {/* Header Panel (Screen Only) */}
@@ -1326,26 +1408,72 @@ export default function DaftarNominatifPanel({
       {/* MAIN DAFTAR NOMINATIF SHEET CONTAINER */}
       <div id="printable-nominatif" className="glass-card rounded-2xl border border-white/10 shadow-2xl overflow-hidden">
         {/* OFFICIAL SPREADSHEET TITLE HEADER */}
-        <div className="p-6 bg-slate-950 border-b border-white/10 text-center space-y-1">
-          <h2 className="text-base md:text-lg font-black text-white tracking-wide uppercase font-sans">
-            DAFTAR NOMINATIF INVENTARISASI TANAH, BANGUNAN, DAN/ATAU TANAMAN
-          </h2>
-          <h3 className="text-xs md:text-sm font-bold text-emerald-400 font-mono tracking-wider">
-            {resolveProjectTitleByDesa(
-              activeProjectName,
-              selectedDesa === '__ALL__' ? '' : selectedDesa,
-              activeProjectId
-            ).title || activeProjectName.toUpperCase()}
-          </h3>
-          <p className="text-xs text-slate-300 font-semibold pt-1 font-mono">
-            KABUPATEN: <strong className="text-white underline">{activeKabupaten}</strong> &nbsp; | &nbsp; 
-            KECAMATAN: <strong className="text-white underline">{activeKecamatan}</strong> &nbsp; | &nbsp; 
-            DESA: <strong className="text-emerald-300 underline">{selectedDesa === '__ALL__' ? 'SEMUA DESA' : (selectedDesa || 'BELUM DIPILIH')}</strong>
-            {selectedSpan && (
-              <span> &nbsp; | &nbsp; SPAN: <strong className="text-sky-300 underline">{selectedSpan}</strong></span>
-            )}
-          </p>
-        </div>
+        {isBangkinangNominatif ? (
+          <div className="p-5 bg-slate-950 border-b border-white/10 space-y-3">
+            <div className="text-center space-y-0.5">
+              <h2 className="text-sm md:text-base font-black text-white tracking-wide uppercase font-sans">
+                DAFTAR REKAP IDENTIFIKASI DAN INVENTARISASI RIGHT OF WAY
+              </h2>
+              <h3 className="text-xs md:text-sm font-extrabold text-emerald-400 font-sans tracking-wide uppercase">
+                {resolveProjectTitleByDesa(
+                  activeProjectName,
+                  selectedDesa === '__ALL__' ? '' : selectedDesa,
+                  activeProjectId
+                ).title || activeProjectName.toUpperCase()}
+              </h3>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1 text-xs font-semibold text-slate-200 max-w-6xl mx-auto pt-1">
+              <div className="space-y-0.5">
+                <div className="grid grid-cols-[120px_10px_1fr]">
+                  <span className="text-slate-400">Kelurahan / Desa</span>
+                  <span className="text-slate-400">:</span>
+                  <span className="font-bold text-white uppercase">
+                    {selectedDesa === '__ALL__' ? 'SEMUA DESA' : (selectedDesa || 'BELUM DIPILIH')}
+                    {selectedSpan ? ` (SPAN: ${selectedSpan})` : ''}
+                  </span>
+                </div>
+                <div className="grid grid-cols-[120px_10px_1fr]">
+                  <span className="text-slate-400">Kecamatan</span>
+                  <span className="text-slate-400">:</span>
+                  <span className="font-bold text-white uppercase">{activeKecamatan}</span>
+                </div>
+              </div>
+              <div className="space-y-0.5 sm:justify-self-end sm:min-w-[280px]">
+                <div className="grid grid-cols-[95px_10px_1fr]">
+                  <span className="text-slate-400">Kabupaten</span>
+                  <span className="text-slate-400">:</span>
+                  <span className="font-bold text-white uppercase">{activeKabupaten}</span>
+                </div>
+                <div className="grid grid-cols-[95px_10px_1fr]">
+                  <span className="text-slate-400">Provinsi</span>
+                  <span className="text-slate-400">:</span>
+                  <span className="font-bold text-white uppercase">{activeProvinsi}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="p-6 bg-slate-950 border-b border-white/10 text-center space-y-1">
+            <h2 className="text-base md:text-lg font-black text-white tracking-wide uppercase font-sans">
+              DAFTAR NOMINATIF INVENTARISASI TANAH, BANGUNAN, DAN/ATAU TANAMAN
+            </h2>
+            <h3 className="text-xs md:text-sm font-bold text-emerald-400 font-mono tracking-wider">
+              {resolveProjectTitleByDesa(
+                activeProjectName,
+                selectedDesa === '__ALL__' ? '' : selectedDesa,
+                activeProjectId
+              ).title || activeProjectName.toUpperCase()}
+            </h3>
+            <p className="text-xs text-slate-300 font-semibold pt-1 font-mono">
+              KABUPATEN: <strong className="text-white underline">{activeKabupaten}</strong> &nbsp; | &nbsp; 
+              KECAMATAN: <strong className="text-white underline">{activeKecamatan}</strong> &nbsp; | &nbsp; 
+              DESA: <strong className="text-emerald-300 underline">{selectedDesa === '__ALL__' ? 'SEMUA DESA' : (selectedDesa || 'BELUM DIPILIH')}</strong>
+              {selectedSpan && (
+                <span> &nbsp; | &nbsp; SPAN: <strong className="text-sky-300 underline">{selectedSpan}</strong></span>
+              )}
+            </p>
+          </div>
+        )}
 
         {/* VILLAGE SELECTOR (IF NO DESA CHOSEN) OR SCROLLABLE TABLE */}
         {!selectedDesa ? (
@@ -1531,6 +1659,525 @@ export default function DaftarNominatifPanel({
                 ? 'max-h-[580px]'
                 : 'max-h-[calc(100vh-220px)]'
             }`}>
+            {isBangkinangNominatif ? (
+              <table className={`w-full text-left text-xs min-w-[1920px] ${freezeColumns ? 'border-separate border-spacing-0' : 'border-collapse'}`}>
+                <thead className="sticky top-0 z-20 shadow-lg">
+                  {/* HEADER ROW 1 */}
+                  <tr className="text-[10px] font-bold text-center font-sans">
+                    <th
+                      rowSpan={3}
+                      style={getFreezeStyle(FREEZE_COLS_BK.pilih)}
+                      className={`bk-header-cell py-2 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-12 text-center no-print bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950 ${
+                        freezeColumns ? 'nominatif-freeze-cell z-30' : ''
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllFiltered}
+                        className="inline-flex flex-col items-center justify-center gap-0.5 text-emerald-50 [html.light_&]:!text-slate-950 hover:opacity-80 transition cursor-pointer"
+                        title={allFilteredSelected ? 'Batalkan centang semua bidang di daftar ini' : `Centang semua ${filteredRecords.length} bidang di daftar ini`}
+                      >
+                        {allFilteredSelected ? (
+                          <CheckSquare className="w-4 h-4 text-emerald-300 [html.light_&]:!text-emerald-900" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                        <span className="text-[8px] leading-none">PILIH</span>
+                      </button>
+                    </th>
+                    <th
+                      rowSpan={3}
+                      style={getFreezeStyle(FREEZE_COLS_BK.no)}
+                      className={`bk-header-cell py-2 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-11 bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950 ${
+                        freezeColumns ? 'nominatif-freeze-cell z-30' : ''
+                      }`}
+                    >
+                      No
+                    </th>
+                    <th
+                      rowSpan={3}
+                      style={getFreezeStyle(FREEZE_COLS_BK.span)}
+                      className={`bk-header-cell py-2 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[110px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950 ${
+                        freezeColumns ? 'nominatif-freeze-cell z-30' : ''
+                      }`}
+                    >
+                      Lokasi Tanah pada Span Tower
+                    </th>
+                    <th
+                      rowSpan={3}
+                      style={getFreezeStyle(FREEZE_COLS_BK.nobid)}
+                      className={`bk-header-cell py-2 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[72px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950 ${
+                        freezeColumns ? 'nominatif-freeze-cell z-30' : ''
+                      }`}
+                    >
+                      Nomor Bidang
+                    </th>
+                    <th
+                      rowSpan={3}
+                      style={getFreezeStyle(FREEZE_COLS_BK.identitas)}
+                      className={`bk-header-cell py-2 px-3 border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[310px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950 ${
+                        freezeColumns
+                          ? 'nominatif-freeze-cell z-30 border-r-2 border-r-sky-400/60 [html.light_&]:!border-r-slate-900 shadow-[4px_0_10px_-2px_rgba(0,0,0,0.45)]'
+                          : 'border-r border-slate-500/50 [html.light_&]:!border-slate-900'
+                      }`}
+                    >
+                      Nama Anggota Masyarakat Calon Penerimaan Pembayaran Kompensasi
+                    </th>
+                    {/* Rincian Tanah */}
+                    <th
+                      colSpan={3}
+                      className="bk-header-cell py-1.5 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Rincian Tanah
+                    </th>
+                    {/* Bangunan */}
+                    <th
+                      rowSpan={3}
+                      className="bk-header-cell py-2 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[130px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Jenis Bangunan
+                    </th>
+                    <th
+                      rowSpan={3}
+                      className="bk-header-cell py-2 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[86px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Luas Bangunan (m2)
+                    </th>
+                    {/* Rincian Tanaman */}
+                    <th
+                      colSpan={7}
+                      className="bk-header-cell py-1.5 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Rincian Tanaman
+                    </th>
+                    {/* Tanda Tangan */}
+                    <th
+                      rowSpan={3}
+                      className="bk-header-cell py-2 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[110px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Tanda Tangan
+                    </th>
+                    {/* AKSI (Dipertahankan di kolom kanan) */}
+                    <th
+                      rowSpan={3}
+                      className="py-2 px-2 border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[165px] no-print bg-slate-900 text-slate-200 [html.light_&]:!bg-slate-200 [html.light_&]:!text-slate-900 font-mono uppercase"
+                    >
+                      AKSI
+                    </th>
+                  </tr>
+
+                  {/* HEADER ROW 2 */}
+                  <tr className="text-[10px] font-bold text-center font-sans">
+                    <th
+                      rowSpan={2}
+                      className="bk-header-cell py-1.5 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[92px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Jenis Tanah
+                    </th>
+                    <th
+                      rowSpan={2}
+                      className="bk-header-cell py-1.5 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[86px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Luas Tanah (m2)
+                    </th>
+                    <th
+                      rowSpan={2}
+                      className="bk-header-cell py-1.5 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[180px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Jenis Bukti Kepemilikan
+                    </th>
+                    <th
+                      rowSpan={2}
+                      className="bk-header-cell py-1.5 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 min-w-[140px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Jenis Tanaman
+                    </th>
+                    <th
+                      colSpan={6}
+                      className="bk-header-cell py-1 px-2 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950"
+                    >
+                      Jumlah Berdasarkan Kategori Tanaman
+                    </th>
+                  </tr>
+
+                  {/* HEADER ROW 3 */}
+                  <tr className="text-[9.5px] font-bold text-center font-sans">
+                    <th className="bk-header-cell py-1.5 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[68px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950">
+                      Produktif
+                    </th>
+                    <th className="bk-header-cell py-1.5 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[84px] leading-tight bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950">
+                      Tidak Produktif
+                    </th>
+                    <th className="bk-header-cell py-1.5 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[56px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950">
+                      Besar
+                    </th>
+                    <th className="bk-header-cell py-1.5 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[58px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950">
+                      Sedang
+                    </th>
+                    <th className="bk-header-cell py-1.5 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[52px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950">
+                      Kecil
+                    </th>
+                    <th className="bk-header-cell py-1.5 px-1.5 border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 w-[60px] bg-[#2f4b26] text-emerald-50 [html.light_&]:!bg-[#A9D08E] [html.light_&]:!text-slate-950">
+                      Jumlah
+                    </th>
+                  </tr>
+                </thead>
+
+                <tbody className="font-sans">
+                  {filteredRecords.length === 0 ? (
+                    <tr>
+                      <td colSpan={19} className="py-12 text-center text-slate-400 space-y-2">
+                        <FileSpreadsheet className="w-8 h-8 text-slate-600 mx-auto" />
+                        <p className="text-sm font-semibold text-slate-300">Belum ada data nominatif yang sesuai filter</p>
+                        <p className="text-xs text-slate-500">Silakan ubah filter Desa/Span atau masukkan data bidang baru melalui menu Input Lahan.</p>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredRecords.flatMap((r, idx) => {
+                      const idRows = parseBangkinangOwnerIdentity(r);
+                      const buktiLines = getBangkinangBuktiLines(r);
+                      const activePlants = getActivePlants(r);
+                      const activeBuildings = getActiveBuildings(r);
+                      const dataSubRows = Math.max(1, activePlants.length, activeBuildings.length);
+                      const totalParcelRows = dataSubRows + 1; // +1 bottom "Jumlah" row under Rincian Tanaman
+
+                      let totalPlantsParcel = 0;
+                      activePlants.forEach(p => {
+                        totalPlantsParcel += getBangkinangPlantCounts(p).jumlah;
+                      });
+
+                      const isRowSelected = selectedRecordCodes.has(getRecordUniqueKey(r));
+                      const frozenBgClass = isRowSelected
+                        ? 'bg-[#08241d] [html.light_&]:bg-emerald-50'
+                        : 'bg-slate-950 [html.light_&]:bg-white';
+                      const frozenCellClass = freezeColumns
+                        ? `nominatif-freeze-cell z-10 ${frozenBgClass}`
+                        : '';
+
+                      const parcelRows: React.ReactNode[] = [];
+
+                      for (let sIdx = 0; sIdx < dataSubRows; sIdx++) {
+                        const isFirstSub = sIdx === 0;
+                        const currentBuilding = activeBuildings[sIdx] || null;
+                        const currentPlant = activePlants[sIdx] || null;
+                        const pCounts = currentPlant ? getBangkinangPlantCounts(currentPlant) : null;
+
+                        parcelRows.push(
+                          <tr
+                            key={`bk-nom-${idx}-sub-${sIdx}`}
+                            className={`text-[11px] hover:bg-white/5 [html.light_&]:hover:bg-slate-50 transition-colors ${
+                              isRowSelected ? 'bg-emerald-950/20 [html.light_&]:bg-emerald-50/70' : ''
+                            }`}
+                          >
+                            {isFirstSub && (
+                              <>
+                                {/* PILIH */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  style={getFreezeStyle(FREEZE_COLS_BK.pilih)}
+                                  className={`py-2 px-1.5 text-center border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 align-top no-print ${frozenCellClass}`}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleSelectRecord(r)}
+                                    className={`p-1 rounded-md transition-all cursor-pointer inline-flex items-center justify-center ${
+                                      isRowSelected
+                                        ? 'text-emerald-300 bg-emerald-500/20 ring-1 ring-emerald-500/50 scale-105'
+                                        : 'text-slate-500 hover:text-slate-200 hover:bg-white/5'
+                                    }`}
+                                    title={
+                                      isRowSelected
+                                        ? 'Batalkan pilihan bidang ini'
+                                        : 'Pilih bidang ini untuk Batch Form Invent, digabung, atau dipecah'
+                                    }
+                                  >
+                                    {isRowSelected ? (
+                                      <CheckSquare className="w-4 h-4 text-emerald-400" />
+                                    ) : (
+                                      <Square className="w-4 h-4" />
+                                    )}
+                                  </button>
+                                </td>
+
+                                {/* No */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  style={getFreezeStyle(FREEZE_COLS_BK.no)}
+                                  className={`py-2 px-1.5 text-center border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 font-mono text-slate-200 [html.light_&]:!text-slate-950 font-semibold align-top ${frozenCellClass}`}
+                                >
+                                  {idx + 1}
+                                </td>
+
+                                {/* Lokasi Tanah pada Span Tower */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  style={getFreezeStyle(FREEZE_COLS_BK.span)}
+                                  className={`py-2 px-2 text-center border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 font-mono font-bold text-sky-300 [html.light_&]:!text-slate-950 align-top break-words ${frozenCellClass}`}
+                                >
+                                  {r.SPAN || '-'}
+                                </td>
+
+                                {/* Nomor Bidang */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  style={getFreezeStyle(FREEZE_COLS_BK.nobid)}
+                                  className={`py-2 px-1.5 text-center border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 align-top ${frozenCellClass}`}
+                                >
+                                  <div className="flex flex-col items-center gap-1">
+                                    <span className="font-mono font-bold text-white [html.light_&]:!text-slate-950">
+                                      {r.NOBID || '-'}
+                                    </span>
+                                    {r.KETERANGAN?.includes('Penggabungan Bidang') && (
+                                      <span className="px-1 py-0.5 rounded text-[8px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 whitespace-nowrap no-print" title={r.KETERANGAN}>
+                                        GABUNG
+                                      </span>
+                                    )}
+                                    {r.KETERANGAN?.includes('pecahan') && (
+                                      <span className="px-1 py-0.5 rounded text-[8px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 whitespace-nowrap no-print" title={r.KETERANGAN}>
+                                        PECAH
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+
+                                {/* Nama Anggota Masyarakat Calon Penerimaan Pembayaran Kompensasi */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  style={getFreezeStyle(FREEZE_COLS_BK.identitas)}
+                                  className={`py-2 px-2.5 border-b border-slate-500/40 [html.light_&]:!border-slate-900 align-top select-text ${
+                                    freezeColumns
+                                      ? `${frozenCellClass} border-r-2 border-r-sky-400/60 [html.light_&]:!border-r-slate-900 shadow-[4px_0_10px_-2px_rgba(0,0,0,0.45)]`
+                                      : 'border-r border-slate-500/40 [html.light_&]:!border-slate-900'
+                                  }`}
+                                >
+                                  <div className="space-y-0.5 leading-snug text-[10.5px]">
+                                    {idRows.map((item, iIdx) => (
+                                      <div key={iIdx} className="grid grid-cols-[106px_10px_1fr] items-start">
+                                        <span className="text-slate-400 [html.light_&]:!text-slate-700 font-medium whitespace-nowrap">
+                                          {item.label}
+                                        </span>
+                                        <span className="text-slate-500 [html.light_&]:!text-slate-700 text-center">:</span>
+                                        <span className={`break-words ${
+                                          iIdx === 0
+                                            ? 'font-bold text-white [html.light_&]:!text-slate-950'
+                                            : 'text-slate-200 [html.light_&]:!text-slate-900 font-medium'
+                                        }`}>
+                                          {item.value}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </td>
+
+                                {/* Rincian Tanah: Jenis Tanah */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  className="py-2 px-2 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-semibold text-slate-200 [html.light_&]:!text-slate-950 uppercase align-top"
+                                >
+                                  {r.PENUTUP_LAHAN || '-'}
+                                </td>
+
+                                {/* Rincian Tanah: Luas Tanah (m2) */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  className="py-2 px-2 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-bold text-emerald-400 [html.light_&]:!text-slate-950 align-top"
+                                >
+                                  {r.LUAS || '0'}
+                                </td>
+
+                                {/* Rincian Tanah: Jenis Bukti Kepemilikan */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  className="py-2 px-2 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 text-center align-top select-text"
+                                >
+                                  <div className="space-y-1 leading-snug">
+                                    {buktiLines.map((line, bIdx) => (
+                                      <div
+                                        key={bIdx}
+                                        className={
+                                          bIdx === 0
+                                            ? 'font-bold text-amber-300 [html.light_&]:!text-slate-950 text-[11px]'
+                                            : 'text-[10.5px] text-slate-200 [html.light_&]:!text-slate-900 font-mono'
+                                        }
+                                      >
+                                        {line}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </td>
+                              </>
+                            )}
+
+                            {/* Jenis Bangunan */}
+                            <td className="py-1.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-slate-200 [html.light_&]:!text-slate-950 align-top uppercase">
+                              {currentBuilding ? getBangkinangBuildingLabel(currentBuilding) : ''}
+                            </td>
+
+                            {/* Luas Bangunan (m2) */}
+                            <td className="py-1.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono text-sky-300 [html.light_&]:!text-slate-950 align-top">
+                              {currentBuilding?.luas || ''}
+                            </td>
+
+                            {/* Rincian Tanaman: Jenis Tanaman */}
+                            <td className="py-1.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 uppercase font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                              {currentPlant?.jenis ? currentPlant.jenis.toUpperCase() : ''}
+                            </td>
+
+                            {/* Produktif */}
+                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                              {pCounts && pCounts.produktif > 0 ? pCounts.produktif : ''}
+                            </td>
+
+                            {/* Tidak Produktif */}
+                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                              {pCounts && pCounts.tidakProduktif > 0 ? pCounts.tidakProduktif : ''}
+                            </td>
+
+                            {/* Besar */}
+                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                              {pCounts && pCounts.besar > 0 ? pCounts.besar : ''}
+                            </td>
+
+                            {/* Sedang */}
+                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                              {pCounts && pCounts.sedang > 0 ? pCounts.sedang : ''}
+                            </td>
+
+                            {/* Kecil */}
+                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-white [html.light_&]:!text-slate-950 align-top">
+                              {pCounts && pCounts.kecil > 0 ? pCounts.kecil : ''}
+                            </td>
+
+                            {/* Jumlah (baris tanaman) */}
+                            <td className="py-1.5 px-1.5 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-semibold text-emerald-300 [html.light_&]:!text-slate-950 align-top">
+                              {pCounts && pCounts.jumlah > 0 ? pCounts.jumlah : ''}
+                            </td>
+
+                            {isFirstSub && (
+                              <>
+                                {/* Tanda Tangan */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  className="py-2 px-2 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 align-bottom text-center text-[10px] text-slate-600"
+                                />
+
+                                {/* AKSI (Semua menu edit/shortcut di kolom kanan dipertahankan) */}
+                                <td
+                                  rowSpan={totalParcelRows}
+                                  className="py-2.5 px-2 border-b border-slate-500/40 [html.light_&]:!border-slate-900 text-center no-print align-top"
+                                >
+                                  <div className="flex items-center justify-center gap-1 flex-wrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => setRecordForFormPdf(r)}
+                                      className="px-2 py-1.5 bg-sky-500/20 hover:bg-sky-500 text-sky-300 hover:text-slate-950 font-extrabold rounded-lg transition-all cursor-pointer border border-sky-500/35 flex items-center gap-1 text-[10px]"
+                                      title={`Cetak / Ekspor Form Inventarisasi PDF untuk Bidang No. ${r.NOBID} (${r.NAMA || '-'})`}
+                                    >
+                                      <FileDown className="w-3.5 h-3.5" />
+                                      <span>Form</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSplitTarget(r);
+                                        setIsSplitModalOpen(true);
+                                      }}
+                                      className="p-1.5 bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white rounded-lg transition-all cursor-pointer border border-amber-500/30"
+                                      title={`Pecah Bidang No. ${r.NOBID} (Split)`}
+                                    >
+                                      <Scissors className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleQuickMergeClick(r)}
+                                      className={`p-1.5 rounded-lg transition-all cursor-pointer border ${
+                                        isRowSelected
+                                          ? 'bg-emerald-600 text-white border-emerald-400 ring-2 ring-emerald-500/50'
+                                          : 'bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border-emerald-500/30'
+                                      }`}
+                                      title={
+                                        isRowSelected
+                                          ? `Bidang No. ${r.NOBID} sedang dipilih. Klik bidang lain untuk digabung.`
+                                          : `Pilih Bidang No. ${r.NOBID} untuk digabung`
+                                      }
+                                    >
+                                      <GitMerge className="w-3.5 h-3.5" />
+                                    </button>
+                                    {onNavigateToInput && (
+                                      <button
+                                        onClick={() => onNavigateToInput(r)}
+                                        className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg transition-all cursor-pointer border border-white/10"
+                                        title="Edit Data Bidang Ini"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    <button
+                                      onClick={() => setSelectedRecordDetail(r)}
+                                      className="p-1.5 bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 font-bold rounded-lg transition-all cursor-pointer border border-amber-500/30"
+                                      title="Lihat Detil Modal"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                    </button>
+                                    {role === 'ADMIN' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setRecordToDelete(r)}
+                                        className="p-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg transition-all cursor-pointer border border-rose-500/30"
+                                        title={`Hapus Bidang No. ${r.NOBID} (Khusus Admin)`}
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </>
+                            )}
+                          </tr>
+                        );
+                      }
+
+                      // Bottom summary row ("Jumlah") inside Rincian Tanaman
+                      parcelRows.push(
+                        <tr
+                          key={`bk-nom-${idx}-jumlah`}
+                          className={`text-[10.5px] ${
+                            isRowSelected ? 'bg-emerald-950/20 [html.light_&]:bg-emerald-50/70' : ''
+                          }`}
+                        >
+                          <td className="border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900" />
+                          <td className="border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900" />
+                          <td
+                            colSpan={6}
+                            className="py-1 px-2 border-t border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 text-center font-bold text-slate-200 [html.light_&]:!text-slate-950 bg-slate-900/40 [html.light_&]:!bg-slate-50"
+                          >
+                            Jumlah
+                          </td>
+                          <td className="py-1 px-1.5 border-t border-r border-b border-slate-500/50 [html.light_&]:!border-slate-900 text-center font-mono font-bold text-emerald-300 [html.light_&]:!text-slate-950 bg-slate-900/40 [html.light_&]:!bg-slate-50">
+                            {totalPlantsParcel}
+                          </td>
+                        </tr>
+                      );
+
+                      // Cyan-blue horizontal divider bar (#00B0F0) whenever Span changes
+                      const nextRec = filteredRecords[idx + 1];
+                      if (
+                        nextRec &&
+                        (nextRec.SPAN || '').trim().toUpperCase() !== (r.SPAN || '').trim().toUpperCase()
+                      ) {
+                        parcelRows.push(
+                          <tr key={`bk-span-sep-${idx}`} className="bk-span-sep bg-[#00B0F0] h-2.5">
+                            <td colSpan={19} className="p-0 h-2.5 bg-[#00B0F0] border-y border-slate-900" />
+                          </tr>
+                        );
+                      }
+
+                      return parcelRows;
+                    })
+                  )}
+                </tbody>
+              </table>
+            ) : (
             <table className={`w-full text-left text-xs min-w-[2200px] ${freezeColumns ? 'border-separate border-spacing-0' : 'border-collapse'}`}>
             <thead className="sticky top-0 z-20 bg-slate-900 border-b border-white/10 shadow-lg">
               {/* HEADER ROW 1 */}
@@ -2065,6 +2712,7 @@ export default function DaftarNominatifPanel({
               )}
             </tbody>
           </table>
+            )}
         </div>
       </div>
       )}
