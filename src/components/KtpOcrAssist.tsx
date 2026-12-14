@@ -490,7 +490,7 @@ export const KtpSidePreviewPanel: React.FC<KtpSidePreviewPanelProps> = ({
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <span className="font-mono font-bold text-slate-700 dark:text-slate-200 px-1.5 min-w-[42px] text-center">
+          <span className="font-mono font-extrabold text-slate-900 dark:text-white px-1.5 min-w-[42px] text-center">
             {Math.round(zoom * 100)}%
           </span>
           <button
@@ -638,8 +638,8 @@ export const KtpSidePreviewPanel: React.FC<KtpSidePreviewPanelProps> = ({
                 Kolom diisi otomatis: <strong>{ocrFilledFields.join(', ')}</strong>. Silakan cocokkan dengan foto KTP di atas.
               </p>
             ) : (
-              <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
-                Tidak ada kolom baru yang diisi (kolom mungkin sudah terisi atau posisi foto KTP masih miring). Coba putar 90° lalu klik <strong>Scan Ulang</strong>.
+              <p className="text-[11px] text-amber-900 dark:text-amber-300 font-medium leading-relaxed">
+                Tidak ada kolom baru yang diisi (kolom mungkin sudah terisi atau posisi foto KTP masih miring). Coba putar 90° lalu klik <strong>Scan Ulang</strong> atau <strong>Timpa Semua</strong>.
               </p>
             )}
           </div>
@@ -659,7 +659,7 @@ export const KtpSidePreviewPanel: React.FC<KtpSidePreviewPanelProps> = ({
             <button
               type="button"
               onClick={() => onRunOcrAgain(true)}
-              className="px-2.5 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 dark:bg-amber-500/20 dark:hover:bg-amber-500/30 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-500/35 text-[11px] font-bold cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 border border-amber-600 text-[11px] font-extrabold cursor-pointer shadow-xs"
               title="Scan ulang dan timpa semua kolom identitas dengan hasil OCR baru"
             >
               Timpa Semua

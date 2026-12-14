@@ -40,6 +40,7 @@ import {
   type PendingKtpChoice
 } from './KtpOcrAssist';
 import {
+  DUKCAPIL_PEKERJAAN_LIST,
   fetchDriveKtpPreview,
   prepareLocalKtpPreview,
   runKtpOcr,
@@ -308,6 +309,15 @@ export default function FormInput({
   const [ktpOcrFilledFields, setKtpOcrFilledFields] = useState<string[]>([]);
   const [ktpOcrHighlightedKeys, setKtpOcrHighlightedKeys] = useState<Record<string, boolean>>({});
   const [ktpUploadState, setKtpUploadState] = useState<KtpUploadState>({ state: 'idle' });
+  const [isPekerjaanDropdownOpen, setIsPekerjaanDropdownOpen] = useState(false);
+
+  const filteredDukcapilPekerjaan = useMemo(() => {
+    const q = (formData.PEKERJAAN || '').trim().toUpperCase();
+    if (!q) return DUKCAPIL_PEKERJAAN_LIST;
+    const exactMatch = DUKCAPIL_PEKERJAAN_LIST.some(p => p === q);
+    if (exactMatch) return DUKCAPIL_PEKERJAAN_LIST;
+    return DUKCAPIL_PEKERJAAN_LIST.filter(p => p.includes(q));
+  }, [formData.PEKERJAAN]);
 
   const activeParcelKey = selectedEditRecord?.ID_UNIK || selectedEditRecord?.CODE || '__NEW__';
 
@@ -2525,19 +2535,71 @@ export default function FormInput({
                     />
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-600 uppercase mb-1">
-                      PEKERJAAN{renderOcrBadge('PEKERJAAN')}
-                    </label>
+                  <div className="relative">
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-bold text-slate-600 uppercase">
+                        PEKERJAAN{renderOcrBadge('PEKERJAAN')}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setIsPekerjaanDropdownOpen(prev => !prev)}
+                        className="text-[10px] font-bold text-sky-700 hover:text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 px-1.5 py-0.5 rounded cursor-pointer transition-colors"
+                        title="Lihat 88 daftar pekerjaan baku Dukcapil e-KTP"
+                      >
+                        {isPekerjaanDropdownOpen ? 'Tutup Ref. Dukcapil' : 'Ref. Dukcapil (88)'}
+                      </button>
+                    </div>
                     <input
                       type="text"
                       value={formData.PEKERJAAN}
-                      onChange={(e) => handleChange('PEKERJAAN', e.target.value)}
+                      onFocus={() => setIsPekerjaanDropdownOpen(true)}
+                      onBlur={() => setTimeout(() => setIsPekerjaanDropdownOpen(false), 160)}
+                      onChange={(e) => {
+                        handleChange('PEKERJAAN', e.target.value.toUpperCase());
+                        setIsPekerjaanDropdownOpen(true);
+                      }}
                       className={`w-full px-4 py-2 border rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 ${
                         getOcrInputRing('PEKERJAAN') || 'border-slate-200'
                       }`}
-                      placeholder="Contoh: PETANI"
+                      placeholder="Ketik atau pilih dari 88 Ref. Dukcapil (misal: PETANI/PEKEBUN)"
                     />
+
+                    {isPekerjaanDropdownOpen && !isFieldLocked && (
+                      <div className="absolute left-0 right-0 top-full mt-1 z-50 max-h-56 overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/15 shadow-xl py-1 scrollbar-thin">
+                        <div className="px-3 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-white/10 flex items-center justify-between">
+                          <span>Referensi Pekerjaan Baku Dukcapil ({filteredDukcapilPekerjaan.length})</span>
+                          <span className="font-normal normal-case">Klik untuk pilih</span>
+                        </div>
+                        {filteredDukcapilPekerjaan.length > 0 ? (
+                          filteredDukcapilPekerjaan.map(job => {
+                            const isSelected = (formData.PEKERJAAN || '').trim().toUpperCase() === job;
+                            return (
+                              <button
+                                key={job}
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  handleChange('PEKERJAAN', job);
+                                  setIsPekerjaanDropdownOpen(false);
+                                }}
+                                className={`w-full text-left px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer flex items-center justify-between ${
+                                  isSelected
+                                    ? 'bg-amber-100 text-amber-950 dark:bg-amber-500/25 dark:text-amber-200 font-extrabold'
+                                    : 'text-slate-800 dark:text-slate-200 hover:bg-sky-50 dark:hover:bg-white/10'
+                                }`}
+                              >
+                                <span>{job}</span>
+                                {isSelected && <Check className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300 shrink-0" />}
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <div className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400 italic">
+                            Tidak cocok di daftar baku Dukcapil — teks ketikan Anda tetap dapat digunakan.
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 

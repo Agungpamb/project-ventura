@@ -56,6 +56,167 @@ export interface DriveFilePreviewResult {
 }
 
 /**
+ * Daftar 88 Jenis Pekerjaan Baku Resmi Dukcapil / Kemendagri (e-KTP Indonesia).
+ */
+export const DUKCAPIL_PEKERJAAN_LIST: readonly string[] = [
+  'BELUM/TIDAK BEKERJA',
+  'MENGURUS RUMAH TANGGA',
+  'PELAJAR/MAHASISWA',
+  'PENSIUNAN',
+  'PEGAWAI NEGERI SIPIL',
+  'TENTARA NASIONAL INDONESIA',
+  'KEPOLISIAN RI',
+  'PERDAGANGAN',
+  'PETANI/PEKEBUN',
+  'PETERNAK',
+  'NELAYAN/PERIKANAN',
+  'INDUSTRI',
+  'KONSTRUKSI',
+  'TRANSPORTASI',
+  'KARYAWAN SWASTA',
+  'KARYAWAN BUMN',
+  'KARYAWAN BUMD',
+  'KARYAWAN HONORER',
+  'BURUH HARIAN LEPAS',
+  'BURUH TANI/PERKEBUNAN',
+  'BURUH NELAYAN/PERIKANAN',
+  'BURUH PETERNAKAN',
+  'PEMBANTU RUMAH TANGGA',
+  'TUKANG CUKUR',
+  'TUKANG LISTRIK',
+  'TUKANG BATU',
+  'TUKANG KAYU',
+  'TUKANG SOL SEPATU',
+  'TUKANG LAS/PANDAI BESI',
+  'TUKANG JAHIT',
+  'TUKANG GIGI',
+  'PENATA RIAS',
+  'PENATA BUSANA',
+  'PENATA RAMBUT',
+  'MEKANIK',
+  'SENIMAN',
+  'TABIB',
+  'PARAJI',
+  'PERANCANG BUSANA',
+  'PENTERJEMAH',
+  'IMAM MASJID',
+  'PENDETA',
+  'PASTOR',
+  'WARTAWAN',
+  'USTADZ/MUBALIGH',
+  'JURU MASAK',
+  'PROMOTOR ACARA',
+  'ANGGOTA DPR-RI',
+  'ANGGOTA DPD',
+  'ANGGOTA BPK',
+  'PRESIDEN',
+  'WAKIL PRESIDEN',
+  'ANGGOTA MAHKAMAH KONSTITUSI',
+  'ANGGOTA KABINET/KEMENTERIAN',
+  'DUTA BESAR',
+  'GUBERNUR',
+  'WAKIL GUBERNUR',
+  'BUPATI',
+  'WAKIL BUPATI',
+  'WALIKOTA',
+  'WAKIL WALIKOTA',
+  'ANGGOTA DPRD PROVINSI',
+  'ANGGOTA DPRD KABUPATEN/KOTA',
+  'DOSEN',
+  'GURU',
+  'PILOT',
+  'PENGACARA',
+  'NOTARIS',
+  'ARSITEK',
+  'AKUNTAN',
+  'KONSULTAN',
+  'DOKTER',
+  'BIDAN',
+  'PERAWAT',
+  'APOTEKER',
+  'PSIKIATER/PSIKOLOG',
+  'PENYIAR TELEVISI',
+  'PENYIAR RADIO',
+  'PELAUT',
+  'PENELITI',
+  'SOPIR',
+  'PIALANG',
+  'PARANORMAL',
+  'PEDAGANG',
+  'PERANGKAT DESA',
+  'KEPALA DESA',
+  'BIARAWATI',
+  'WIRASWASTA',
+  'LAINNYA'
+] as const;
+
+const INDONESIAN_PROVINCES: readonly string[] = [
+  'ACEH', 'SUMATERA UTARA', 'SUMATERA BARAT', 'RIAU', 'KEPULAUAN RIAU', 'JAMBI',
+  'SUMATERA SELATAN', 'KEPULAUAN BANGKA BELITUNG', 'BENGKULU', 'LAMPUNG',
+  'DKI JAKARTA', 'JAWA BARAT', 'BANTEN', 'JAWA TENGAH', 'DI YOGYAKARTA', 'JAWA TIMUR',
+  'BALI', 'NUSA TENGGARA BARAT', 'NUSA TENGGARA TIMUR',
+  'KALIMANTAN BARAT', 'KALIMANTAN TENGAH', 'KALIMANTAN SELATAN', 'KALIMANTAN TIMUR', 'KALIMANTAN UTARA',
+  'SULAWESI UTARA', 'GORONTALO', 'SULAWESI TENGAH', 'SULAWESI BARAT', 'SULAWESI SELATAN', 'SULAWESI TENGGARA',
+  'MALUKU', 'MALUKU UTARA', 'PAPUA', 'PAPUA BARAT', 'PAPUA SELATAN', 'PAPUA TENGAH', 'PAPUA PEGUNUNGAN', 'PAPUA BARAT DAYA'
+];
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+}
+
+/**
+ * Snap noisy OCR occupation text to the closest official Dukcapil e-KTP occupation name
+ * (e.g. "KARYAWAN SVASTA" -> "KARYAWAN SWASTA", "PETANIIPEKEBUN" -> "PETANI/PEKEBUN").
+ */
+export function matchDukcapilPekerjaan(raw: string): string {
+  const cleaned = (raw || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+
+  // Common abbreviations / shortcuts
+  const normKey = cleaned.replace(/[^A-Z0-9]/g, '');
+  if (normKey === 'PNS') return 'PEGAWAI NEGERI SIPIL';
+  if (normKey === 'TNI') return 'TENTARA NASIONAL INDONESIA';
+  if (normKey === 'POLRI') return 'KEPOLISIAN RI';
+  if (normKey === 'IRT' || normKey.includes('RUMAHTANGGA')) {
+    return normKey.includes('PEMBANTU') ? 'PEMBANTU RUMAH TANGGA' : 'MENGURUS RUMAH TANGGA';
+  }
+  if (normKey === 'PETANI' || normKey === 'PEKEBUN') return 'PETANI/PEKEBUN';
+  if (normKey === 'PELAJAR' || normKey === 'MAHASISWA') return 'PELAJAR/MAHASISWA';
+
+  let bestMatch = cleaned;
+  let bestScore = 0;
+
+  for (const official of DUKCAPIL_PEKERJAAN_LIST) {
+    const offNorm = official.replace(/[^A-Z0-9]/g, '');
+    if (normKey === offNorm) return official;
+    const maxLen = Math.max(normKey.length, offNorm.length, 1);
+    const dist = levenshteinDistance(normKey, offNorm);
+    const sim = 1 - dist / maxLen;
+    if (sim > bestScore) {
+      bestScore = sim;
+      bestMatch = official;
+    }
+  }
+
+  return bestScore >= 0.72 ? bestMatch : cleaned;
+}
+
+/**
  * Extract Google Drive File ID from standard Drive sharing/view/uc URLs.
  */
 export function extractDriveFileIdFromLink(url?: string | null): string | null {
@@ -424,12 +585,24 @@ export function parseIndonesianKtpText(rawText: string): {
   let provinsi = '';
   let kabKota = '';
 
-  // 1. Header lines (PROVINSI & KABUPATEN/KOTA)
+  // 1. Header lines (PROVINSI & KABUPATEN/KOTA) — handle separate or merged lines + OCR typos
   for (let i = 0; i < Math.min(lines.length, 6); i++) {
     const line = lines[i];
-    if (!provinsi && /PROV(?:INSI)?\b/i.test(line)) {
-      provinsi = cleanNameValue(line.replace(/.*PROV(?:INSI)?\b/i, ''));
-    } else if (!kabKota && /(KABUPATEN|KAB\.?|KOTA)\b/i.test(line)) {
+    if (!provinsi) {
+      if (/PR[O0]V(?:[I1L]?NS[I1L!]?)?\b/i.test(line)) {
+        const extracted = cleanNameValue(
+          line
+            .replace(/^.*?PR[O0]V(?:[I1L]?NS[I1L!]?)?\b/i, '')
+            .replace(/\b(KABUPATEN|KAB\.?|KOTA)\b.*$/i, '')
+        );
+        if (extracted) provinsi = extracted;
+      } else {
+        const lineUpper = line.toUpperCase();
+        const foundProv = INDONESIAN_PROVINCES.find(p => lineUpper.includes(p));
+        if (foundProv) provinsi = foundProv;
+      }
+    }
+    if (!kabKota && /(KABUPATEN|KAB\.?|KOTA)\b/i.test(line)) {
       const m = line.match(/(KABUPATEN|KAB\.?|KOTA)\s+(.+)/i);
       if (m) {
         const prefix = m[1].toUpperCase().startsWith('KOTA') ? 'KOTA' : 'KAB.';
@@ -486,10 +659,33 @@ export function parseIndonesianKtpText(rawText: string): {
   }
 
   // 3. Labeled field extraction
+  const isRtRwLabel = (line: string) =>
+    /(?:\bR[T7I1]\s*[\/|\\I1\-.,]?\s*R[WVU]\b|\bRTRW\b)/i.test(line);
+
+  const parseRtRwPair = (text: string): string => {
+    // Match patterns like "001 / 004", "001/004", "01 / 02", "OO1 / OO4", "001 - 004"
+    const m = text.match(/([0-9OoQqIl|]{1,3})\s*[\/|\\\-]\s*([0-9OoQqIl|]{1,3})/);
+    if (m) {
+      const rt = fixOcrDigits(m[1]);
+      const rw = fixOcrDigits(m[2]);
+      if (rt.length >= 1 && rt.length <= 3 && rw.length >= 1 && rw.length <= 3) {
+        return `RT ${rt.padStart(3, '0')}/RW ${rw.padStart(3, '0')}`;
+      }
+    }
+    const digits = fixOcrDigits(text);
+    if (digits.length === 6) {
+      return `RT ${digits.slice(0, 3)}/RW ${digits.slice(3, 6)}`;
+    }
+    return '';
+  };
+
   const isAnyFieldLabel = (line: string) =>
-    /^(N[I1L]K|Nama|Tempat|Tgl|Jenis\s*Kel|Gol\.?\s*Dar|Alamat|RT\s*\/?\s*RW|Kel\s*\/?\s*Desa|Desa|Kecamatan|Agama|Status|Pekerjaan|Kewarganegaraan|Berlaku)/i.test(
+    /^(N[I1L]K|Nama|Tempat|Tgl|Jenis\s*Kel|Gol\.?\s*Dar|Alamat|R[T7I1]\s*[\/|\\I1\-.,]?\s*R[WVU]|RTRW|Kel\s*\/?\s*Desa|Desa|Kecamatan|Agama|Status|Pekerjaan|Kewarganegaraan|Berlaku)/i.test(
       line.replace(/^[^A-Za-z]+/, '')
     );
+
+  let alamatLineIdx = -1;
+  let kecamatanLineIdx = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -517,24 +713,17 @@ export function parseIndonesianKtpText(rawText: string): {
         jenisKelamin = 'Laki-laki';
       }
     } else if (!alamat && /\bAlamat\b/i.test(line)) {
+      alamatLineIdx = i;
       let val = extractValueAfterLabel(line, /^.*?\bAlamat\b/i);
-      if (nextLine && !isAnyFieldLabel(nextLine) && !/RT\s*\/?\s*RW/i.test(nextLine) && nextLine.length <= 45) {
+      // Do NOT swallow the RT/RW line into Alamat (even if RT/RW label was partially misread)
+      const nextLooksLikeRtRw = isRtRwLabel(nextLine) || Boolean(parseRtRwPair(nextLine));
+      if (nextLine && !isAnyFieldLabel(nextLine) && !nextLooksLikeRtRw && nextLine.length <= 45) {
         val = val ? `${val} ${cleanFieldValue(nextLine)}` : cleanFieldValue(nextLine);
       }
       alamat = cleanNameValue(val);
-    } else if (!rtRw && /\bR[T7]\s*\/?\s*RW\b/i.test(line)) {
-      const val = extractValueAfterLabel(line, /^.*?\bR[T7]\s*\/?\s*RW\b/i);
-      const m = val.match(/([0-9OoIl|]{1,3})\s*[\/\-\s.,]+\s*([0-9OoIl|]{1,3})/);
-      if (m) {
-        const rt = fixOcrDigits(m[1]).padStart(3, '0');
-        const rw = fixOcrDigits(m[2]).padStart(3, '0');
-        if (rt && rw) rtRw = `RT ${rt}/RW ${rw}`;
-      } else {
-        const digits = fixOcrDigits(val);
-        if (digits.length === 6) {
-          rtRw = `RT ${digits.slice(0, 3)}/RW ${digits.slice(3, 6)}`;
-        }
-      }
+    } else if (!rtRw && isRtRwLabel(line)) {
+      const val = extractValueAfterLabel(line, /^.*?(?:\bR[T7I1]\s*[\/|\\I1\-.,]?\s*R[WVU]\b|\bRTRW\b)/i);
+      rtRw = parseRtRwPair(val) || (nextLine && !isAnyFieldLabel(nextLine) ? parseRtRwPair(nextLine) : '');
     } else if (!kelDesa && /(Kel\s*\/?\s*Desa|Kelurahan|Desa)\b/i.test(line) && !/PROV/i.test(line)) {
       let val = extractValueAfterLabel(line, /^.*?(Kel\s*\/?\s*Desa|Kelurahan|Desa)\b/i);
       if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
@@ -542,6 +731,7 @@ export function parseIndonesianKtpText(rawText: string): {
       }
       kelDesa = cleanNameValue(val);
     } else if (!kecamatan && /\bKecamatan\b/i.test(line)) {
+      kecamatanLineIdx = i;
       let val = extractValueAfterLabel(line, /^.*?\bKecamatan\b/i);
       if (!val && nextLine && !isAnyFieldLabel(nextLine)) {
         val = nextLine;
@@ -553,7 +743,28 @@ export function parseIndonesianKtpText(rawText: string): {
         val = nextLine;
       }
       val = val.replace(/\b(WNI|SEUMUR\s*HIDUP).*$/i, '').trim();
-      pekerjaan = cleanNameValue(val);
+      pekerjaan = matchDukcapilPekerjaan(cleanNameValue(val));
+    }
+  }
+
+  // Fallback RT/RW detection: scan lines between Alamat and Kecamatan (or whole card) for standalone "001 / 004"
+  if (!rtRw) {
+    const startIdx = alamatLineIdx >= 0 ? alamatLineIdx : 0;
+    const endIdx = kecamatanLineIdx > startIdx ? kecamatanLineIdx : lines.length - 1;
+    for (let i = startIdx; i <= endIdx; i++) {
+      const line = lines[i];
+      // Skip date lines like "14-03-1983" or "24-01-2013"
+      if (/\d{2}[-/.]\d{2}[-/.]\d{4}/.test(line)) continue;
+      // Match strictly slash-separated 2-3 digit pairs (e.g. "001 / 004" or "001/004")
+      const slashMatch = line.match(/(?:^|[^0-9])([0-9OoQqIl|]{2,3})\s*\/\s*([0-9OoQqIl|]{2,3})(?:$|[^0-9])/);
+      if (slashMatch) {
+        const rt = fixOcrDigits(slashMatch[1]);
+        const rw = fixOcrDigits(slashMatch[2]);
+        if (rt.length >= 2 && rw.length >= 2) {
+          rtRw = `RT ${rt.padStart(3, '0')}/RW ${rw.padStart(3, '0')}`;
+          break;
+        }
+      }
     }
   }
 
