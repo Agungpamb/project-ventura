@@ -385,7 +385,8 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
  */
 async function preprocessKtpImageForOcr(
   imageUrl: string,
-  rotationDeg = 0
+  rotationDeg = 0,
+  mode: 'enhanced' | 'original' = 'enhanced'
 ): Promise<HTMLCanvasElement> {
   const img = await loadHtmlImage(imageUrl);
   const normRot = ((rotationDeg % 360) + 360) % 360;
@@ -425,7 +426,11 @@ async function preprocessKtpImageForOcr(
   );
   ctx.restore();
 
-  // Blue-background suppression + contrast stretch
+  if (mode === 'original') {
+    return canvas;
+  }
+
+  // Gentle ink-preserving grayscale + mild contrast stretch (avoids washing out bright/overexposed KTPs)
   const imageData = ctx.getImageData(0, 0, outW, outH);
   const data = imageData.data;
   const pixelCount = outW * outH;
@@ -436,19 +441,15 @@ async function preprocessKtpImageForOcr(
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
-    // Red-channel weighted luminance makes cyan/blue KTP background much brighter than black text
-    let v = Math.round(0.65 * r + 0.25 * g + 0.10 * b);
-    // Boost pixels that are strongly bluish/cyan (typical e-KTP background)
-    if (b > r + 18 && g > r + 8) {
-      v = Math.min(255, v + 32);
-    }
+    // Balanced red-weighted luminance suppresses blue card tint without blowing out faint dark ink
+    const v = Math.round(0.55 * r + 0.30 * g + 0.15 * b);
     gray[p] = v;
     hist[v]++;
   }
 
-  // Find 2nd and 90th percentile for robust contrast stretch
-  const lowTarget = Math.floor(pixelCount * 0.02);
-  const highTarget = Math.floor(pixelCount * 0.90);
+  // Find 1st and 96th percentile so bright/overexposed cards do not lose thin text strokes
+  const lowTarget = Math.floor(pixelCount * 0.01);
+  const highTarget = Math.floor(pixelCount * 0.96);
   let acc = 0;
   let lowVal = 0;
   let highVal = 255;
@@ -468,13 +469,13 @@ async function preprocessKtpImageForOcr(
     }
   }
 
-  const range = Math.max(24, highVal - lowVal);
+  const range = Math.max(32, highVal - lowVal);
   for (let i = 0, p = 0; i < data.length; i += 4, p++) {
     let norm = ((gray[p] - lowVal) * 255) / range;
     if (norm < 0) norm = 0;
     if (norm > 255) norm = 255;
-    // Mild S-curve gamma to darken ink strokes & whiten background
-    const c = norm < 135 ? Math.max(0, norm * 0.82) : Math.min(255, 135 + (norm - 135) * 1.18);
+    // Gently darken text strokes (< 160) while keeping light background clean
+    const c = norm < 160 ? Math.max(0, norm * 0.78) : Math.min(255, 160 + (norm - 160) * 1.1);
     const out = Math.round(c);
     data[i] = out;
     data[i + 1] = out;
@@ -613,20 +614,38 @@ export function parseIndonesianKtpText(rawText: string): {
   }
 
   // 2. NIK extraction (explicit NIK label first, then fallback to 16-digit candidate line)
+  const pickBest16DigitNik = (digits: string): string => {
+    if (digits.length === 16) return digits;
+    if (digits.length < 16) return digits;
+    // Try contiguous 16-digit windows that pass Dukcapil DOB validation
+    for (let s = 0; s <= digits.length - 16; s++) {
+      const sub = digits.slice(s, s + 16);
+      if (decodeIndonesianNik(sub).valid) return sub;
+    }
+    // If exactly 17 digits (e.g., one stray smudge digit inside), test removing 1 digit at any position
+    if (digits.length === 17) {
+      for (let drop = 0; drop < 17; drop++) {
+        const cand = digits.slice(0, drop) + digits.slice(drop + 1);
+        if (decodeIndonesianNik(cand).valid) return cand;
+      }
+    }
+    return digits.slice(0, 16);
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (/\bN[I1L]K\b/i.test(line)) {
       const after = line.replace(/.*\bN[I1L]K\b/i, '');
       const digits = fixOcrDigits(after);
       if (digits.length >= 16) {
-        nik = digits.slice(0, 16);
+        nik = pickBest16DigitNik(digits);
         break;
       }
       // Sometimes NIK digits appear on the next line
       if (i + 1 < lines.length) {
         const nextDigits = fixOcrDigits(lines[i + 1]);
         if (nextDigits.length >= 16) {
-          nik = nextDigits.slice(0, 16);
+          nik = pickBest16DigitNik(nextDigits);
           break;
         }
       }
@@ -638,21 +657,21 @@ export function parseIndonesianKtpText(rawText: string): {
 
   if (nik.length < 16) {
     for (const line of lines) {
-      // Look for contiguous token(s) forming 16 digits
+      // Look for contiguous token(s) forming 16-17 digits
       const tokens = line.split(/\s+/);
       for (const tok of tokens) {
         if (tok.length >= 14 && tok.length <= 20) {
           const d = fixOcrDigits(tok);
-          if (d.length === 16) {
-            nik = d;
+          if (d.length >= 16) {
+            nik = pickBest16DigitNik(d);
             break;
           }
         }
       }
       if (nik.length === 16) break;
       const allD = fixOcrDigits(line);
-      if (allD.length === 16) {
-        nik = allD;
+      if (allD.length >= 16 && allD.length <= 18) {
+        nik = pickBest16DigitNik(allD);
         break;
       }
     }
@@ -860,23 +879,28 @@ export async function runKtpOcr(
   }
 
   onProgress?.({ status: 'Menyiapkan & mempertajam gambar KTP...', progress: 8 });
-  const processedCanvas = await preprocessKtpImageForOcr(imageUrl, rotationDeg);
+  const enhancedCanvas = await preprocessKtpImageForOcr(imageUrl, rotationDeg, 'enhanced');
 
   onProgress?.({ status: 'Memuat mesin OCR lokal (Tesseract)...', progress: 18 });
   const Tesseract = await import('tesseract.js');
 
+  let activePass = 1;
   const worker = await Tesseract.createWorker('ind', 1, {
     logger: (msg: any) => {
       if (!onProgress || !msg) return;
       const pct = typeof msg.progress === 'number' ? msg.progress : 0;
       if (msg.status === 'loading tesseract core') {
-        onProgress({ status: 'Memuat inti Tesseract...', progress: Math.round(20 + pct * 12) });
+        onProgress({ status: 'Memuat inti Tesseract...', progress: Math.round(20 + pct * 10) });
       } else if (msg.status === 'loading language traineddata') {
-        onProgress({ status: 'Mengunduh kamus Bahasa Indonesia (1× cache)...', progress: Math.round(32 + pct * 25) });
+        onProgress({ status: 'Mengunduh kamus Bahasa Indonesia (1× cache)...', progress: Math.round(30 + pct * 22) });
       } else if (msg.status === 'initializing api') {
-        onProgress({ status: 'Menginisialisasi OCR...', progress: Math.round(57 + pct * 8) });
+        onProgress({ status: 'Menginisialisasi OCR...', progress: Math.round(52 + pct * 6) });
       } else if (msg.status === 'recognizing text') {
-        onProgress({ status: 'Membaca teks pada foto KTP...', progress: Math.round(65 + pct * 32) });
+        if (activePass === 1) {
+          onProgress({ status: 'Membaca teks pada foto KTP...', progress: Math.round(58 + pct * 24) });
+        } else {
+          onProgress({ status: 'Menyempurnakan bacaan foto terang (Pass 2)...', progress: Math.round(82 + pct * 14) });
+        }
       }
     }
   });
@@ -885,24 +909,67 @@ export async function runKtpOcr(
     await worker.setParameters({
       tessedit_pageseg_mode: Tesseract.PSM.AUTO
     });
-    const { data } = await worker.recognize(processedCanvas);
+
+    // Pass 1: Enhanced grayscale canvas
+    const pass1Res = await worker.recognize(enhancedCanvas);
+    const raw1 = pass1Res.data?.text || '';
+    const conf1 = typeof pass1Res.data?.confidence === 'number' ? Math.round(pass1Res.data.confidence) : 0;
+    const parsed1 = parseIndonesianKtpText(raw1);
+    const count1 = Object.values(parsed1.fields).filter(v => String(v || '').trim().length > 0).length;
+
+    let finalFields = { ...parsed1.fields };
+    let finalRawText = raw1;
+    let finalConfidence = conf1;
+    let finalNikVerified = parsed1.nikVerified;
+
+    // Pass 2 automatic fallback for bright/overexposed KTPs when Pass 1 detects < 6 fields or unverified NIK
+    if (count1 < 6 || !parsed1.nikVerified) {
+      activePass = 2;
+      const originalCanvas = await preprocessKtpImageForOcr(imageUrl, rotationDeg, 'original');
+      const pass2Res = await worker.recognize(originalCanvas);
+      const raw2 = pass2Res.data?.text || '';
+      const conf2 = typeof pass2Res.data?.confidence === 'number' ? Math.round(pass2Res.data.confidence) : 0;
+      const parsed2 = parseIndonesianKtpText(raw2);
+      const count2 = Object.values(parsed2.fields).filter(v => String(v || '').trim().length > 0).length;
+
+      const preferPass2 =
+        count2 > count1 ||
+        (count2 === count1 && ((parsed2.nikVerified && !parsed1.nikVerified) || conf2 > conf1));
+
+      const primary = preferPass2 ? parsed2 : parsed1;
+      const secondary = preferPass2 ? parsed1 : parsed2;
+
+      const merged: KtpParsedFields = { ...primary.fields };
+      (Object.keys(merged) as Array<keyof KtpParsedFields>).forEach((k) => {
+        if (!String(merged[k] || '').trim() && String(secondary.fields[k] || '').trim()) {
+          (merged as any)[k] = secondary.fields[k];
+        }
+      });
+      // Prefer whichever pass achieved a Dukcapil-verified 16-digit NIK
+      if (!primary.nikVerified && secondary.nikVerified && secondary.fields.NIK) {
+        merged.NIK = secondary.fields.NIK;
+        if (secondary.fields.JENIS_KELAMIN) merged.JENIS_KELAMIN = secondary.fields.JENIS_KELAMIN;
+      }
+
+      finalFields = merged;
+      finalRawText = preferPass2 ? raw2 : raw1;
+      finalConfidence = preferPass2 ? conf2 : conf1;
+      finalNikVerified = primary.nikVerified || secondary.nikVerified;
+    }
+
     onProgress?.({ status: 'Memetakan hasil ke kolom formulir...', progress: 98 });
 
-    const rawText = data?.text || '';
-    const confidence = typeof data?.confidence === 'number' ? Math.round(data.confidence) : 0;
-    const { fields, nikVerified } = parseIndonesianKtpText(rawText);
-
-    const detectedFieldCount = Object.values(fields).filter(v => String(v || '').trim().length > 0).length;
+    const detectedFieldCount = Object.values(finalFields).filter(v => String(v || '').trim().length > 0).length;
     onProgress?.({ status: 'Selesai!', progress: 100 });
 
     return {
       engine: 'tesseract',
-      fields,
-      rawText,
-      confidence,
+      fields: finalFields,
+      rawText: finalRawText,
+      confidence: finalConfidence,
       durationMs: Math.round(performance.now() - startedAt),
       detectedFieldCount,
-      nikVerified
+      nikVerified: finalNikVerified
     };
   } finally {
     try {

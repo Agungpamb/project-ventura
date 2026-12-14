@@ -320,9 +320,11 @@ export default function FormInput({
   }, [formData.PEKERJAAN]);
 
   const activeParcelKey = selectedEditRecord?.ID_UNIK || selectedEditRecord?.CODE || '__NEW__';
+  const dismissedKtpParcelKeyRef = useRef<string | null>(null);
 
-  // Clean up preview ObjectURLs when switching parcels
+  // Clean up preview ObjectURLs when switching parcels & auto-open sticky preview if LINK_KTP already exists in Drive
   useEffect(() => {
+    dismissedKtpParcelKeyRef.current = null;
     setPendingKtpChoice(null);
     setLocalKtpFile(null);
     setLocalKtpPreview(prev => {
@@ -347,8 +349,19 @@ export default function FormInput({
     setKtpOcrFilledFields([]);
     setKtpOcrHighlightedKeys({});
     setKtpUploadState({ state: 'idle' });
-    setIsKtpSidePanelOpen(false);
+    const hasExistingDriveKtp = Boolean(
+      (selectedEditRecord?.LINK_KTP || latestFormDataRef.current.LINK_KTP || '').trim()
+    );
+    setIsKtpSidePanelOpen(hasExistingDriveKtp);
   }, [activeParcelKey]);
+
+  // Auto-open & stream sticky KTP panel whenever LINK_KTP becomes available from Google Drive (unless user closed it)
+  useEffect(() => {
+    const hasDriveLink = Boolean((formData.LINK_KTP || '').trim());
+    if (hasDriveLink && dismissedKtpParcelKeyRef.current !== activeParcelKey) {
+      setIsKtpSidePanelOpen(true);
+    }
+  }, [formData.LINK_KTP, activeParcelKey]);
 
   // Revoke any remaining ObjectURLs on unmount
   useEffect(() => {
@@ -413,7 +426,7 @@ export default function FormInput({
     try {
       const prepared = await prepareLocalKtpPreview(file);
       setKtpRotationDeg(0);
-      setPendingKtpOverwrite(false);
+      setPendingKtpOverwrite(true);
       setPendingKtpChoice({
         file,
         previewUrl: prepared.imageUrl,
@@ -563,23 +576,27 @@ export default function FormInput({
         { key: 'ALAMAT_KTP_BARIS_4', label: 'Alamat Baris 4' }
       ];
 
+      // Compute field patch synchronously from latestFormDataRef so React 19 state batching
+      // never leaves filledLabels / highlighted empty!
+      const currentSnapshot = latestFormDataRef.current;
+      const patchToApply: Partial<LandRecord> = {};
       const filledLabels: string[] = [];
       const highlighted: Record<string, boolean> = {};
 
-      setFormData(prev => {
-        const next: LandRecord = { ...prev };
-        for (const { key, label } of FIELD_LABELS) {
-          const parsedVal = String(result.fields[key] || '').trim();
-          if (!parsedVal) continue;
-          const existingVal = String((prev as any)[key] || '').trim();
-          if (overwrite || !existingVal) {
-            (next as any)[key] = parsedVal;
-            filledLabels.push(label);
-            highlighted[key] = true;
-          }
+      for (const { key, label } of FIELD_LABELS) {
+        const parsedVal = String(result.fields[key] || '').trim();
+        if (!parsedVal) continue;
+        const existingVal = String((currentSnapshot as any)[key] || '').trim();
+        if (overwrite || !existingVal) {
+          (patchToApply as any)[key] = parsedVal;
+          filledLabels.push(label);
+          highlighted[key] = true;
         }
-        return next;
-      });
+      }
+
+      if (filledLabels.length > 0) {
+        setFormData(prev => ({ ...prev, ...patchToApply }));
+      }
 
       setKtpOcrResult(result);
       setKtpOcrFilledFields(filledLabels);
@@ -2239,7 +2256,13 @@ export default function FormInput({
                 uploadState={ktpUploadState}
                 hasPendingLocalFile={Boolean(localKtpFile)}
                 onFileSelected={handleKtpFileSelected}
-                onToggleSidePanel={() => setIsKtpSidePanelOpen(prev => !prev)}
+                onToggleSidePanel={() => {
+                  setIsKtpSidePanelOpen(prev => {
+                    const next = !prev;
+                    dismissedKtpParcelKeyRef.current = next ? null : activeParcelKey;
+                    return next;
+                  });
+                }}
                 onUploadPendingToDrive={() => {
                   if (localKtpFile) void uploadKtpFileToDrive(localKtpFile);
                 }}
@@ -2740,7 +2763,10 @@ export default function FormInput({
                       }
                     }}
                     onRetryDriveStream={() => setDriveStreamReloadTick(t => t + 1)}
-                    onClose={() => setIsKtpSidePanelOpen(false)}
+                    onClose={() => {
+                      dismissedKtpParcelKeyRef.current = activeParcelKey;
+                      setIsKtpSidePanelOpen(false);
+                    }}
                   />
                 )}
               </div>
