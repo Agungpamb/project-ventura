@@ -3,7 +3,7 @@ import {
   FileSpreadsheet, Printer, Download, Filter, Search, 
   FileText, Edit3, Layers, User, MapPin, CheckCircle2, 
   Clock, AlertCircle, Building2, Trees, RefreshCw, X, ChevronRight, Eye,
-  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FolderInput, FileDown, Archive, Pin
+  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FolderInput, FileDown, Archive, Pin, Link2
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig, resolveInventoryTemplateStyle } from '../types';
 import XLSX from 'xlsx-js-style';
@@ -12,6 +12,7 @@ import SplitParcelModal from './SplitParcelModal';
 import QuickParcelPickerModal from './QuickParcelPickerModal';
 import DeleteParcelModal from './DeleteParcelModal';
 import DriveFolderSyncModal from './DriveFolderSyncModal';
+import ReverseDriveLinkModal from './ReverseDriveLinkModal';
 import InventoryFormExportModal from './InventoryFormExportModal';
 import BatchInventoryExportModal from './BatchInventoryExportModal';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
@@ -148,6 +149,7 @@ export default function DaftarNominatifPanel({
   const [recordForFormPdf, setRecordForFormPdf] = useState<LandRecord | null>(null);
   const [isBatchFormModalOpen, setIsBatchFormModalOpen] = useState<boolean>(false);
   const [isDriveSyncModalOpen, setIsDriveSyncModalOpen] = useState<boolean>(false);
+  const [isReverseSyncModalOpen, setIsReverseSyncModalOpen] = useState<boolean>(false);
   const [driveSyncInitialSelectedCodes, setDriveSyncInitialSelectedCodes] = useState<string[] | undefined>(undefined);
   const [driveSyncOpenMovePanel, setDriveSyncOpenMovePanel] = useState<boolean>(false);
 
@@ -1164,6 +1166,19 @@ export default function DaftarNominatifPanel({
                     {records.filter(r => !(r.DRIVE_FOLDER_ID || '').trim()).length} Kosong
                   </span>
                 )}
+              </button>
+            )}
+
+            {/* Tombol Khusus Admin: Reverse Workflow Tarik & Petakan Link File Drive -> Database */}
+            {role === 'ADMIN' && (
+              <button
+                type="button"
+                onClick={() => setIsReverseSyncModalOpen(true)}
+                className="px-3.5 py-2 bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-500 hover:to-sky-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-sky-600/20 border border-sky-400/35 flex items-center gap-2 cursor-pointer"
+                title="Khusus Admin: Scan file yang diunggah langsung ke folder Google Drive tapi belum nempel di database, auto-rekomendasi kategori, rapikan/rename, dan tempelkan linknya ke database"
+              >
+                <Link2 className="w-4 h-4 text-white-keep" />
+                <span>Reverse Sync Link Drive</span>
               </button>
             )}
 
@@ -3169,6 +3184,30 @@ export default function DaftarNominatifPanel({
           initialSpan={selectedSpan && selectedSpan !== '__ALL__' ? selectedSpan : ''}
           initialSelectedCodes={driveSyncInitialSelectedCodes}
           initialOpenMovePanel={driveSyncOpenMovePanel}
+          onRequestGoogleAuth={onRequestGoogleAuth}
+          onSaveUpdatedRecords={async (newRecords, logSummary) => {
+            if (onBatchUpdateRecords) {
+              await onBatchUpdateRecords(newRecords, logSummary);
+            }
+          }}
+        />
+      )}
+      {/* MODAL REVERSE WORKFLOW: TARIK & PETAKAN LINK FILE GOOGLE DRIVE -> DATABASE (KHUSUS ADMIN) */}
+      {role === 'ADMIN' && isReverseSyncModalOpen && (
+        <ReverseDriveLinkModal
+          isOpen={isReverseSyncModalOpen}
+          onClose={() => setIsReverseSyncModalOpen(false)}
+          records={records}
+          activeProjectName={activeProjectName}
+          uploadsFolderId={
+            uploadsFolderId ||
+            projects?.find(p => p.id === activeProjectId)?.uploadsFolderId ||
+            projects?.find(p => p.id === activeProjectId)?.folderId ||
+            ''
+          }
+          accessToken={accessToken || null}
+          initialDesa={selectedDesa && selectedDesa !== '__ALL__' ? selectedDesa : ''}
+          initialSpan={selectedSpan && selectedSpan !== '__ALL__' ? selectedSpan : ''}
           onRequestGoogleAuth={onRequestGoogleAuth}
           onSaveUpdatedRecords={async (newRecords, logSummary) => {
             if (onBatchUpdateRecords) {
