@@ -13,6 +13,7 @@
 
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { isHeicFile, normalizeHeicFileIfNeeded } from './heicConverter';
 
 // Ensure pdf.js worker is initialized for PDF KTP previews & OCR
 if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -286,11 +287,17 @@ export async function prepareLocalKtpPreview(file: File): Promise<DriveFilePrevi
     };
   }
 
-  const objUrl = URL.createObjectURL(file);
+  let finalFile = file;
+  if (isHeicFile(file)) {
+    const converted = await normalizeHeicFileIfNeeded(file);
+    finalFile = converted.file;
+  }
+
+  const objUrl = URL.createObjectURL(finalFile);
   return {
     imageUrl: objUrl,
     isPdf: false,
-    mimeType: file.type || 'image/jpeg',
+    mimeType: finalFile.type || 'image/jpeg',
     shouldRevoke: true
   };
 }
@@ -331,12 +338,14 @@ export async function fetchDriveKtpPreview(
   const blob = await resp.blob();
   const contentType = (resp.headers.get('content-type') || blob.type || '').toLowerCase();
 
-  // Sniff PDF magic bytes (%PDF) in case Drive returns application/octet-stream
+  // Sniff PDF (%PDF) or iPhone HEIC/HEIF (ftypheic/ftypheix/ftypmif1) magic bytes
   let isPdf = contentType.includes('pdf');
-  if (!isPdf && blob.size >= 4) {
+  let isHeic = contentType.includes('heic') || contentType.includes('heif');
+  if (!isPdf && !isHeic && blob.size >= 12) {
     try {
-      const head = await blob.slice(0, 5).text();
+      const head = await blob.slice(0, 16).text();
       if (head.startsWith('%PDF')) isPdf = true;
+      else if (/ftyp(heic|heix|hevc|hevx|mif1|msf1)/i.test(head)) isHeic = true;
     } catch {
       // ignore sniff failure
     }
@@ -352,11 +361,20 @@ export async function fetchDriveKtpPreview(
     };
   }
 
-  const objUrl = URL.createObjectURL(blob);
+  let finalBlob: Blob = blob;
+  let finalMime = contentType || 'image/jpeg';
+  if (isHeic) {
+    const fakeFile = new File([blob], 'drive_photo.heic', { type: 'image/heic' });
+    const converted = await normalizeHeicFileIfNeeded(fakeFile);
+    finalBlob = converted.file;
+    finalMime = 'image/jpeg';
+  }
+
+  const objUrl = URL.createObjectURL(finalBlob);
   return {
     imageUrl: objUrl,
     isPdf: false,
-    mimeType: contentType || 'image/jpeg',
+    mimeType: finalMime,
     shouldRevoke: true
   };
 }

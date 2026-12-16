@@ -3,9 +3,9 @@ import {
   FileText, Upload, CheckCircle2, AlertCircle, ExternalLink, 
   Search, Loader2, FolderOpen, Info, ShieldAlert, MapPin, Check,
   FileDown, Cloud, PenTool, Trash2, Layers, FolderCheck, Image as ImageIcon,
-  X, Archive, Zap, RefreshCw, Images
+  X, Archive, Zap, RefreshCw, Images, Eye, ZoomIn, ZoomOut, RotateCw
 } from 'lucide-react';
-import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryPhotoLayout, resolveInventoryTemplateStyle } from '../types';
+import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryPhotoLayout, resolveInventoryTemplateStyle, computeQcAwalProgress } from '../types';
 import { enqueueBackgroundPdfJob } from '../lib/backgroundPdfQueue';
 import { 
   findOrCreateFolder, 
@@ -14,11 +14,14 @@ import {
   getCategoryForDocType,
   buildSanitizedFileName,
   archiveReplacedParcelFiles,
+  archiveSingleParcelDriveFile,
   compressPhotoFileForUpload,
   type ParcelSubfolderCategory,
   PARCEL_SUBFOLDERS,
   PARCEL_ARCHIVE_SUBFOLDER
 } from '../lib/googleApi';
+import { isHeicFile, normalizeHeicFileIfNeeded } from '../lib/heicConverter';
+import { fetchDriveKtpPreview, prepareLocalKtpPreview, type DriveFilePreviewResult } from '../lib/ktpOcr';
 import { generateInventoryPDF, getVendorPresetDefaults } from '../lib/pdfGenerator';
 import { getCoordinateProjectionOption } from '../lib/geoUtils';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
@@ -80,6 +83,7 @@ interface StagedSlotFile {
   file: File;
   previewUrl: string | null;
   addedAt: number;
+  convertedFromHeic?: boolean;
 }
 
 interface SlotUploadStatus {
@@ -116,6 +120,36 @@ export default function DocUpload({
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(preselectedRecordId || null);
   const [isSavingPDFToDrive, setIsSavingPDFToDrive] = useState(false);
   const [activeCategoryTab, setActiveCategoryTab] = useState<ParcelSubfolderCategory>('1. Dokumentasi Lapangan dan Foto Warga');
+  const [convertingHeicSlots, setConvertingHeicSlots] = useState<Record<string, boolean>>({});
+
+  // Quick-Preview ("Intip Berkas") Lightbox state (supports both Drive links & staged local files, JPG/PNG/PDF)
+  const [previewTarget, setPreviewTarget] = useState<{
+    label: string;
+    fileName?: string;
+    driveUrl?: string;
+    localFile?: File;
+  } | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<DriveFilePreviewResult | null>(null);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
+  const [previewRotate, setPreviewRotate] = useState(0);
+
+  // Soft-Delete ("Hapus -> Pindah ke 5. Arsip + Hapus Link DB") confirmation state
+  const [archiveTargetSlot, setArchiveTargetSlot] = useState<{
+    slot: DocTypeConfig;
+    linkValue: string;
+  } | null>(null);
+  const [isArchivingSlot, setIsArchivingSlot] = useState(false);
+
+  // Revoke lightbox preview ObjectURL on unmount/change
+  useEffect(() => {
+    return () => {
+      if (previewMedia?.shouldRevoke && previewMedia.imageUrl) {
+        try { URL.revokeObjectURL(previewMedia.imageUrl); } catch {}
+      }
+    };
+  }, [previewMedia]);
 
   useEffect(() => {
     if (preselectedRecordId) {
@@ -373,9 +407,9 @@ export default function DocUpload({
     const mime = (file.type || '').toLowerCase();
 
     if (slot?.isSignature) {
-      const isImg = mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp'].includes(ext);
+      const isImg = mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'heic', 'heif'].includes(ext) || isHeicFile(file);
       if (!isImg) {
-        return { ok: false, error: `Format ${slot.label} harus berupa gambar (PNG/JPG).` };
+        return { ok: false, error: `Format ${slot.label} harus berupa gambar (PNG/JPG/HEIC).` };
       }
       return { ok: true };
     }
@@ -386,12 +420,22 @@ export default function DocUpload({
       docType === 'Wajah_Pemilik';
 
     if (isImageOrPdf) {
-      const allowedMimes = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-      const allowedExts = ['pdf', 'jpg', 'jpeg', 'png', 'webp'];
-      if (!allowedMimes.includes(mime) && !allowedExts.includes(ext)) {
+      const allowedMimes = [
+        'application/pdf',
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif',
+        'image/heic-sequence',
+        'image/heif-sequence'
+      ];
+      const allowedExts = ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'];
+      if (!allowedMimes.includes(mime) && !allowedExts.includes(ext) && !isHeicFile(file)) {
         return {
           ok: false,
-          error: `Format ${docType.replace(/_/g, ' ')} harus berupa PDF atau Gambar (JPG, JPEG, PNG).`
+          error: `Format ${docType.replace(/_/g, ' ')} harus berupa PDF atau Gambar (JPG, JPEG, PNG, HEIC iPhone).`
         };
       }
       return { ok: true };
@@ -406,8 +450,8 @@ export default function DocUpload({
     return { ok: true };
   };
 
-  // Stage a single file into a slot (Opsi B: tampung dulu, tidak langsung upload)
-  const stageFileForSlot = (docType: DocType, file: File) => {
+  // Stage a single file into a slot (Opsi B: tampung dulu, tidak langsung upload; auto-convert iPhone HEIC -> JPG)
+  const stageFileForSlot = async (docType: DocType, rawFile: File): Promise<boolean> => {
     if (!selectedRecord) {
       setStatusMessage({ type: 'error', text: 'Mohon pilih data lahan terlebih dahulu.' });
       return false;
@@ -417,10 +461,34 @@ export default function DocUpload({
       return false;
     }
 
-    const check = validateFileForDocType(file, docType);
+    const check = validateFileForDocType(rawFile, docType);
     if (!check.ok) {
       setStatusMessage({ type: 'error', text: check.error || 'Format file tidak sesuai.' });
       return false;
+    }
+
+    let file = rawFile;
+    let convertedFromHeic = false;
+
+    if (isHeicFile(rawFile)) {
+      setConvertingHeicSlots(prev => ({ ...prev, [docType]: true }));
+      try {
+        const res = await normalizeHeicFileIfNeeded(rawFile);
+        file = res.file;
+        convertedFromHeic = res.convertedFromHeic;
+      } catch (convErr: any) {
+        setStatusMessage({
+          type: 'error',
+          text: convErr?.message || `Gagal mengonversi foto iPhone HEIC "${rawFile.name}" ke JPG.`
+        });
+        return false;
+      } finally {
+        setConvertingHeicSlots(prev => {
+          const next = { ...prev };
+          delete next[docType];
+          return next;
+        });
+      }
     }
 
     const isImg = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp)$/i.test(file.name);
@@ -433,14 +501,21 @@ export default function DocUpload({
       }
       return {
         ...prev,
-        [docType]: { file, previewUrl, addedAt: Date.now() }
+        [docType]: { file, previewUrl, addedAt: Date.now(), convertedFromHeic }
       };
     });
     setSlotStatuses((prev) => ({
       ...prev,
       [docType]: { state: 'idle' }
     }));
-    setStatusMessage(null);
+    setStatusMessage(
+      convertedFromHeic
+        ? {
+            type: 'success',
+            text: `Foto iPhone HEIC "${rawFile.name}" otomatis dikonversi ke JPG (${file.name}) agar tampil sempurna di Form Invent & browser!`
+          }
+        : null
+    );
     return true;
   };
 
@@ -462,8 +537,8 @@ export default function DocUpload({
     });
   };
 
-  // Bulk stage multiple photos into Tab 1 photo slots (great for Explorer multi-drag & Mobile gallery multi-select!)
-  const handleBulkStagePhotos = (fileList: FileList | File[]) => {
+  // Bulk stage multiple photos into Tab 1 photo slots (supports iPhone HEIC auto-convert + Explorer multi-drag!)
+  const handleBulkStagePhotos = async (fileList: FileList | File[]) => {
     if (!selectedRecord) {
       setStatusMessage({ type: 'error', text: 'Mohon pilih data lahan terlebih dahulu.' });
       return;
@@ -489,6 +564,7 @@ export default function DocUpload({
         : fallbackAllSlots;
 
     let added = 0;
+    let heicConvertedCount = 0;
     const rejected: string[] = [];
 
     for (const file of files) {
@@ -499,25 +575,33 @@ export default function DocUpload({
         rejected.push(file.name);
         continue;
       }
-      stageFileForSlot(targetSlot.docType, file);
-      added++;
+      const wasHeic = isHeicFile(file);
+      const ok = await stageFileForSlot(targetSlot.docType, file);
+      if (ok) {
+        added++;
+        if (wasHeic) heicConvertedCount++;
+      } else {
+        rejected.push(file.name);
+      }
     }
 
     const overflow = Math.max(0, files.length - rejected.length - added);
+    const heicNote =
+      heicConvertedCount > 0 ? ` (${heicConvertedCount} foto iPhone HEIC otomatis dikonversi ke JPG)` : '';
     if (rejected.length > 0) {
       setStatusMessage({
         type: 'error',
-        text: `${added} foto masuk antrean. ${rejected.length} file dilewati karena format tidak valid (${rejected.slice(0, 2).join(', ')}).`
+        text: `${added} foto masuk antrean${heicNote}. ${rejected.length} file dilewati karena format tidak valid (${rejected.slice(0, 2).join(', ')}).`
       });
     } else if (overflow > 0) {
       setStatusMessage({
         type: 'success',
-        text: `${added} foto berhasil dimasukkan ke slot Foto Lapangan (maksimal ${photoSlots.length} slot foto; ${overflow} file berlebih tidak dimasukkan). Cek preview lalu klik "Upload Semua".`
+        text: `${added} foto berhasil dimasukkan ke slot Foto Lapangan${heicNote} (maksimal ${photoSlots.length} slot foto; ${overflow} file berlebih tidak dimasukkan). Cek preview lalu klik "Upload Semua".`
       });
     } else if (added > 0) {
       setStatusMessage({
         type: 'success',
-        text: `${added} foto masuk daftar siap upload! Periksa pratinjau tiap slot, lalu klik "Upload Semua Berkas".`
+        text: `${added} foto masuk daftar siap upload${heicNote}! Periksa pratinjau tiap slot, lalu klik "Upload Semua Berkas".`
       });
     }
   };
@@ -525,9 +609,123 @@ export default function DocUpload({
   const handleSlotInputChange = (event: React.ChangeEvent<HTMLInputElement>, docType: DocType) => {
     const file = event.target.files?.[0];
     if (file) {
-      stageFileForSlot(docType, file);
+      void stageFileForSlot(docType, file);
     }
     event.target.value = '';
+  };
+
+  // Open Quick-Preview ("Intip Berkas") for either an uploaded Drive link or a staged local file
+  const handleOpenSlotPreview = async (params: {
+    label: string;
+    fileName?: string;
+    driveUrl?: string;
+    localFile?: File;
+  }) => {
+    setPreviewTarget(params);
+    setPreviewZoom(1);
+    setPreviewRotate(0);
+    setPreviewError(null);
+    setPreviewMedia(prev => {
+      if (prev?.shouldRevoke && prev.imageUrl) {
+        try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+      }
+      return null;
+    });
+
+    if (params.localFile) {
+      setIsLoadingPreview(true);
+      try {
+        const res = await prepareLocalKtpPreview(params.localFile);
+        setPreviewMedia(res);
+      } catch (err: any) {
+        setPreviewError(err?.message || 'Gagal membuka pratinjau file lokal.');
+      } finally {
+        setIsLoadingPreview(false);
+      }
+      return;
+    }
+
+    if (params.driveUrl) {
+      if (params.driveUrl.startsWith('data:image/')) {
+        setPreviewMedia({
+          imageUrl: params.driveUrl,
+          isPdf: false,
+          mimeType: 'image/png',
+          shouldRevoke: false
+        });
+        return;
+      }
+      if (!accessToken || accessToken === 'GUEST_BYPASS' || accessToken === 'null') {
+        setPreviewError('Token Google Drive diperlukan untuk mengintip berkas langsung.');
+        return;
+      }
+      setIsLoadingPreview(true);
+      try {
+        const res = await fetchDriveKtpPreview(params.driveUrl, accessToken);
+        setPreviewMedia(res);
+      } catch (err: any) {
+        setPreviewError(err?.message || 'Gagal memuat pratinjau berkas dari Google Drive.');
+      } finally {
+        setIsLoadingPreview(false);
+      }
+    }
+  };
+
+  // Confirm Soft-Delete: Move file into sibling folder "5. Arsip" in Google Drive AND clear its link in Database
+  const handleConfirmArchiveRemoveSlot = async () => {
+    if (!archiveTargetSlot || !selectedRecord || isArchivingSlot) return;
+    const { slot, linkValue } = archiveTargetSlot;
+    setIsArchivingSlot(true);
+    setStatusMessage(null);
+
+    try {
+      let archiveNote = '';
+      if (
+        accessToken &&
+        accessToken !== 'GUEST_BYPASS' &&
+        accessToken !== 'null' &&
+        !linkValue.startsWith('data:image/')
+      ) {
+        const res = await archiveSingleParcelDriveFile({
+          accessToken,
+          fileUrl: linkValue,
+          record: selectedRecord,
+          uploadsFolderId
+        });
+        if (res.archived) {
+          archiveNote = ` File dipindahkan ke folder ${PARCEL_ARCHIVE_SUBFOLDER} (${res.archivedName || 'diarsipkan'}).`;
+        } else if (res.alreadyMissing) {
+          archiveNote = ' File sudah tidak ada di Drive; link di database tetap dibersihkan.';
+        }
+      }
+
+      const updatedRecord: LandRecord = {
+        ...selectedRecord,
+        [slot.key]: ''
+      };
+      const prog = computeQcAwalProgress(updatedRecord);
+      updatedRecord.PROGRES_BERKAS_PERSEN = prog.percentLabel;
+      updatedRecord.STATUS_KELENGKAPAN_BERKAS = prog.statusKelengkapan;
+
+      await onUpdateRecord(updatedRecord);
+      setSlotStatuses(prev => {
+        const next = { ...prev };
+        delete next[slot.docType];
+        return next;
+      });
+      setArchiveTargetSlot(null);
+      setStatusMessage({
+        type: 'success',
+        text: `Berkas "${slot.label}" berhasil dihapus dari slot & link database dikosongkan.${archiveNote}`
+      });
+    } catch (err: any) {
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || `Gagal memindahkan "${slot.label}" ke folder ${PARCEL_ARCHIVE_SUBFOLDER}.`
+      });
+    } finally {
+      setIsArchivingSlot(false);
+    }
   };
 
   // Batch Parallel Upload (3 concurrent) + Folder Cache + Auto-Compress + Auto-Archive ("5. Arsip") + Atomic DB Merge
@@ -912,10 +1110,11 @@ export default function DocUpload({
       slot.isSignature;
 
     const acceptTypes = slot.isSignature
-      ? 'image/*'
+      ? 'image/*,.heic,.heif'
       : isImageAndPdf
-      ? 'application/pdf,image/jpeg,image/jpg,image/png,image/webp'
+      ? 'application/pdf,image/jpeg,image/jpg,image/png,image/webp,image/heic,image/heif,.heic,.heif'
       : 'application/pdf';
+    const isConvertingHeic = Boolean(convertingHeicSlots[slotDocType]);
 
     const pickLabel = slot.isSignature
       ? 'Pilih Foto / TTD'
@@ -960,7 +1159,7 @@ export default function DocUpload({
           if (isBatchUploading) return;
           const droppedFile = e.dataTransfer?.files?.[0];
           if (droppedFile) {
-            stageFileForSlot(slotDocType, droppedFile);
+            void stageFileForSlot(slotDocType, droppedFile);
           }
         }}
         className={`p-4 rounded-xl border shadow-xs flex flex-col gap-3 transition-all ${cardBorderClass}`}
@@ -969,7 +1168,13 @@ export default function DocUpload({
           <div className="space-y-1 max-w-md min-w-0">
             <h4 className="text-xs font-bold text-slate-900 dark:text-slate-200 tracking-tight flex flex-wrap items-center gap-1.5">
               <span>{slot.label}</span>
-              {isUploaded && !staged && (
+              {isConvertingHeic && (
+                <span className="text-[10px] font-bold text-indigo-800 bg-indigo-100 dark:text-indigo-300 dark:bg-indigo-500/15 px-2 py-0.5 rounded-full border border-indigo-300 dark:border-indigo-500/35 flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Konversi HEIC → JPG...
+                </span>
+              )}
+              {isUploaded && !staged && !isConvertingHeic && (
                 <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 dark:text-emerald-300 dark:bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-300 dark:border-emerald-500/20 flex items-center gap-1">
                   <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
                   Tersedia
@@ -1013,18 +1218,45 @@ export default function DocUpload({
             </p>
           </div>
 
-          <div className="shrink-0 self-end sm:self-auto flex items-center gap-2">
+          <div className="shrink-0 self-end sm:self-auto flex flex-wrap items-center gap-1.5">
             {isUploaded && (
-              <a
-                href={linkValue}
-                target="_blank"
-                referrerPolicy="no-referrer"
-                rel="noopener noreferrer"
-                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300 dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-slate-200 dark:border-white/10 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors shadow-xs"
-              >
-                <ExternalLink className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
-                Buka File
-              </a>
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleOpenSlotPreview({
+                      label: slot.label,
+                      driveUrl: linkValue
+                    })
+                  }
+                  className="px-2.5 py-1.5 bg-sky-50 hover:bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-500/15 dark:hover:bg-sky-500/25 dark:text-sky-300 dark:border-sky-500/35 text-xs font-bold rounded-lg border flex items-center gap-1 transition-colors shadow-xs cursor-pointer"
+                  title="Intip isi berkas langsung dari Google Drive untuk cross-check"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Intip</span>
+                </button>
+                <a
+                  href={linkValue}
+                  target="_blank"
+                  referrerPolicy="no-referrer"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300 dark:bg-slate-900 dark:hover:bg-slate-800 dark:text-slate-200 dark:border-white/10 text-xs font-semibold rounded-lg border flex items-center gap-1 transition-colors shadow-xs"
+                  title="Buka berkas di tab baru Google Drive"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
+                  <span className="hidden md:inline">Buka</span>
+                </a>
+                <button
+                  type="button"
+                  disabled={isBatchUploading || isArchivingSlot}
+                  onClick={() => setArchiveTargetSlot({ slot, linkValue })}
+                  className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-300 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 dark:text-rose-300 dark:border-rose-500/35 text-xs font-bold rounded-lg border flex items-center gap-1 transition-colors shadow-xs cursor-pointer disabled:opacity-40"
+                  title={`Salah upload? Pindahkan berkas ini ke folder ${PARCEL_ARCHIVE_SUBFOLDER} (tidak dihapus permanen) dan kosongkan link di database`}
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Arsipkan</span>
+                </button>
+              </>
             )}
 
             <label
@@ -1082,6 +1314,11 @@ export default function DocUpload({
                 </p>
                 <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-300 mt-0.5">
                   <span className="font-mono font-bold">{formatFileSize(staged.file.size)}</span>
+                  {staged.convertedFromHeic && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300 font-bold">
+                      HEIC → JPG ✓
+                    </span>
+                  )}
                   {autoCompressPhotos && !slot.isSignature && staged.file.type.startsWith('image/') && staged.file.size >= 450 * 1024 && (
                     <span className="text-emerald-700 dark:text-emerald-300 font-semibold">• Akan dikompres otomatis</span>
                   )}
@@ -1100,16 +1337,33 @@ export default function DocUpload({
               </div>
             </div>
 
-            {!isBatchUploading && (
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
-                onClick={() => unstageSlot(slotDocType)}
-                className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors cursor-pointer shrink-0"
-                title="Hapus file ini dari antrean sebelum diunggah"
+                onClick={() =>
+                  void handleOpenSlotPreview({
+                    label: `${slot.label} (Antrean Lokal)`,
+                    fileName: staged.file.name,
+                    localFile: staged.file
+                  })
+                }
+                className="px-2 py-1 rounded-lg bg-white/90 hover:bg-sky-100 dark:bg-slate-800 dark:hover:bg-sky-500/20 text-sky-800 dark:text-sky-300 border border-sky-300 dark:border-sky-500/35 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                title="Intip file sebelum diunggah"
               >
-                <X className="w-4 h-4" />
+                <Eye className="w-3.5 h-3.5" />
+                <span>Intip</span>
               </button>
-            )}
+              {!isBatchUploading && (
+                <button
+                  type="button"
+                  onClick={() => unstageSlot(slotDocType)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors cursor-pointer shrink-0"
+                  title="Hapus file ini dari antrean sebelum diunggah"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1611,7 +1865,7 @@ export default function DocUpload({
                           Pilih / Drag Banyak Foto Sekaligus (1–{photoSlots.length} Foto)
                         </p>
                         <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                          Otomatis mengisi slot Foto 1 → 2 → 3 → Wajah Pemilik yang masih kosong. Bisa diperiksa dulu sebelum upload.
+                          Otomatis mengisi slot Foto 1 → 2 → 3 → Wajah Pemilik yang masih kosong. Mendukung <strong>JPG, PNG, WebP, &amp; HEIC iPhone</strong> (HEIC otomatis dikonversi ke JPG).
                         </p>
                       </div>
                     </div>
@@ -1627,10 +1881,10 @@ export default function DocUpload({
                       <input
                         type="file"
                         multiple
-                        accept="image/jpeg,image/jpg,image/png,image/webp,application/pdf"
+                        accept="image/jpeg,image/jpg,image/png,image/webp,image/heic,image/heif,.heic,.heif,application/pdf"
                         onChange={(e) => {
                           if (e.target.files?.length) {
-                            handleBulkStagePhotos(e.target.files);
+                            void handleBulkStagePhotos(e.target.files);
                           }
                           e.target.value = '';
                         }}
@@ -1791,6 +2045,180 @@ export default function DocUpload({
           </div>
         )}
       </div>
+
+      {/* LIGHTBOX MODAL: INTIP BERKAS LANGSUNG (JPG / PNG / PDF) */}
+      {previewTarget && (
+        <div
+          className="fixed inset-0 z-[130] bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+          onClick={() => setPreviewTarget(null)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[90vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-white/15 shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 bg-slate-900 text-white-keep flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold truncate">{previewTarget.label}</p>
+                <p className="text-[10px] text-slate-300 truncate">
+                  {previewTarget.fileName ||
+                    (selectedRecord ? `${selectedRecord.DESA} · ${selectedRecord.SPAN} · No.${selectedRecord.NOBID}` : 'Google Drive Preview')}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom(z => Math.max(1, Number((z - 0.25).toFixed(2))))}
+                  className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                  title="Perkecil"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="text-[11px] font-mono font-bold px-1">{Math.round(previewZoom * 100)}%</span>
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom(z => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                  className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                  title="Perbesar"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewRotate(r => (r + 90) % 360)}
+                  className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+                  title="Putar 90°"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+                {previewTarget.driveUrl && !previewTarget.driveUrl.startsWith('data:') && (
+                  <a
+                    href={previewTarget.driveUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    referrerPolicy="no-referrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-[11px] font-bold inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Drive</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewTarget(null)}
+                  className="p-1.5 rounded-lg hover:bg-white/15 cursor-pointer"
+                  title="Tutup"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-[340px] max-h-[75vh] overflow-auto bg-slate-950 flex items-center justify-center p-4">
+              {isLoadingPreview ? (
+                <div className="flex flex-col items-center gap-2 text-slate-300">
+                  <Loader2 className="w-8 h-8 animate-spin text-sky-400" />
+                  <span className="text-xs font-semibold">Memuat pratinjau berkas...</span>
+                </div>
+              ) : previewError ? (
+                <div className="text-center space-y-2.5 max-w-sm">
+                  <AlertCircle className="w-8 h-8 text-amber-400 mx-auto" />
+                  <p className="text-xs text-rose-200 leading-relaxed">{previewError}</p>
+                  {previewTarget.driveUrl && !previewTarget.driveUrl.startsWith('data:') && (
+                    <a
+                      href={previewTarget.driveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      referrerPolicy="no-referrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 text-white-keep text-xs font-bold"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Buka Langsung di Google Drive</span>
+                    </a>
+                  )}
+                </div>
+              ) : previewMedia?.imageUrl ? (
+                <div
+                  style={{ width: `${Math.round(previewZoom * 100)}%`, minWidth: '100%' }}
+                  className="flex justify-center"
+                >
+                  <img
+                    src={previewMedia.imageUrl}
+                    alt={previewTarget.label}
+                    style={{ transform: `rotate(${previewRotate}deg)` }}
+                    className="max-h-[68vh] w-auto object-contain rounded-lg transition-transform duration-200"
+                  />
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL KONFIRMASI ARSIPKAN / HAPUS BERKAS DARI SLOT */}
+      {archiveTargetSlot && (
+        <div
+          className="fixed inset-0 z-[130] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn"
+          onClick={() => !isArchivingSlot && setArchiveTargetSlot(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-white/15 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-gradient-to-r from-rose-600 to-amber-600 text-white-keep flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Archive className="w-5 h-5 shrink-0" />
+                <h3 className="text-sm font-extrabold">Arsipkan &amp; Lepas Berkas dari Slot?</h3>
+              </div>
+              <button
+                type="button"
+                disabled={isArchivingSlot}
+                onClick={() => setArchiveTargetSlot(null)}
+                className="p-1 rounded-lg hover:bg-white/15 cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-xs text-slate-800 dark:text-slate-200 leading-relaxed space-y-1.5">
+                <p>
+                  Berkas <strong>{archiveTargetSlot.slot.label}</strong> akan:
+                </p>
+                <ul className="list-disc pl-5 space-y-1 text-[11px]">
+                  <li>
+                    <strong>Dipindahkan ke folder <code className="font-mono font-bold">{PARCEL_ARCHIVE_SUBFOLDER}</code></strong> di Google Drive (file tetap aman, <em>tidak dihapus permanen</em>).
+                  </li>
+                  <li>
+                    <strong>Link berkas dikosongkan dari Database</strong> (Google Sheets &amp; Cloud Cache) dan progres berkas otomatis dihitung ulang.
+                  </li>
+                </ul>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isArchivingSlot}
+                  onClick={() => setArchiveTargetSlot(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/10 dark:hover:bg-white/15 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer disabled:opacity-40"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isArchivingSlot}
+                  onClick={() => void handleConfirmArchiveRemoveSlot()}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white-keep text-xs font-extrabold inline-flex items-center gap-1.5 shadow-md cursor-pointer disabled:opacity-50"
+                >
+                  {isArchivingSlot ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Archive className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isArchivingSlot ? 'Memindahkan ke 5. Arsip...' : 'Ya, Pindahkan ke Arsip'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

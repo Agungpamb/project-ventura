@@ -1367,6 +1367,100 @@ export async function archiveReplacedParcelFiles(params: {
 }
 
 /**
+ * Archives a single Drive file into sibling folder "5. Arsip" (soft-delete: never permanently deletes!)
+ * Used when a team member removes a mistakenly uploaded document/photo from a parcel slot.
+ */
+export async function archiveSingleParcelDriveFile(params: {
+  accessToken: string;
+  fileUrl: string;
+  record: LandRecord;
+  uploadsFolderId?: string;
+}): Promise<{
+  archived: boolean;
+  archivedName?: string;
+  archiveFolderId?: string | null;
+  alreadyMissing?: boolean;
+}> {
+  const { accessToken, fileUrl, record, uploadsFolderId } = params;
+  const fileId = extractDriveFileIdFromUrl(fileUrl);
+  if (!fileId) {
+    return { archived: false, alreadyMissing: true };
+  }
+
+  // 1. Fetch current metadata of the file
+  const metaRes = await fetchWithTimeout(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,parents,trashed&supportsAllDrives=true`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    15000
+  );
+
+  if (metaRes.status === 404) {
+    return { archived: false, alreadyMissing: true };
+  }
+  if (!metaRes.ok) {
+    if (metaRes.status === 401) {
+      throw new Error('Sesi Google Drive kedaluwarsa (401). Silakan perbarui sesi Google Anda.');
+    }
+    throw new Error(`Gagal membaca metadata file di Google Drive (HTTP ${metaRes.status}).`);
+  }
+
+  const meta = await metaRes.json();
+  if (!meta?.id || meta.trashed) {
+    return { archived: false, alreadyMissing: true };
+  }
+
+  // 2. Resolve parcel root folder ID (for sibling "5. Arsip")
+  let parcelFolderId = extractDriveFolderId(record.DRIVE_FOLDER_ID || '');
+  if (!parcelFolderId) {
+    const mainFolderId =
+      uploadsFolderId || (await findOrCreateFolder(accessToken, 'SIP_Berkas_Pertanahan_Desa'));
+    const hierarchy = await getOrCreateParcelFolderHierarchy(accessToken, mainFolderId, record);
+    parcelFolderId = hierarchy.parcelFolderId;
+  }
+
+  // 3. Find/create "5. Arsip" inside parcel root folder
+  const archiveFolderId = await findOrCreateFolder(accessToken, PARCEL_ARCHIVE_SUBFOLDER, parcelFolderId);
+  const currentParents: string[] = Array.isArray(meta.parents) ? meta.parents : [];
+  const originalName: string = meta.name || 'BERKAS';
+  const tsPrefix = buildArchiveTimestampPrefix();
+  const archivedName = originalName.toUpperCase().startsWith('[ARSIP_')
+    ? originalName
+    : `${tsPrefix} ${originalName}`;
+
+  if (currentParents.includes(archiveFolderId)) {
+    return { archived: true, archivedName: originalName, archiveFolderId };
+  }
+
+  const queryParams = new URLSearchParams({
+    addParents: archiveFolderId,
+    supportsAllDrives: 'true',
+    fields: 'id,name,parents'
+  });
+  if (currentParents.length > 0) {
+    queryParams.set('removeParents', currentParents.join(','));
+  }
+
+  const moveRes = await fetchWithTimeout(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?${queryParams.toString()}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ name: archivedName })
+    },
+    20000
+  );
+
+  if (!moveRes.ok) {
+    throw new Error(`Gagal memindahkan file "${originalName}" ke folder 5. Arsip (HTTP ${moveRes.status}).`);
+  }
+
+  return { archived: true, archivedName, archiveFolderId };
+}
+
+/**
  * Compresses large field photos (JPEG/PNG) in-browser before Drive upload.
  * Never touches PDFs, transparent signatures, or already-small images.
  */

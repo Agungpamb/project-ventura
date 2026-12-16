@@ -19,7 +19,8 @@ import {
   ChevronDown,
   ChevronUp,
   CreditCard,
-  ShieldCheck
+  ShieldCheck,
+  Archive
 } from 'lucide-react';
 import type { KtpOcrProgress, KtpOcrResult } from '../lib/ktpOcr';
 
@@ -49,6 +50,8 @@ interface KtpTopUploadBarProps {
   onFileSelected: (file: File) => void;
   onToggleSidePanel: () => void;
   onUploadPendingToDrive: () => void;
+  onArchiveRemoveKtp?: () => void;
+  isArchivingKtp?: boolean;
 }
 
 /**
@@ -68,7 +71,9 @@ export const KtpTopUploadBar: React.FC<KtpTopUploadBarProps> = ({
   hasPendingLocalFile,
   onFileSelected,
   onToggleSidePanel,
-  onUploadPendingToDrive
+  onUploadPendingToDrive,
+  onArchiveRemoveKtp,
+  isArchivingKtp = false
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -80,9 +85,9 @@ export const KtpTopUploadBar: React.FC<KtpTopUploadBarProps> = ({
     const ok =
       mime.startsWith('image/') ||
       mime === 'application/pdf' ||
-      ['jpg', 'jpeg', 'png', 'webp', 'pdf'].includes(ext);
+      ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'pdf'].includes(ext);
     if (!ok) {
-      alert('Format file KTP harus berupa gambar (JPG, JPEG, PNG, WebP) atau PDF.');
+      alert('Format file KTP harus berupa gambar (JPG, JPEG, PNG, WebP, HEIC iPhone) atau PDF.');
       return;
     }
     onFileSelected(file);
@@ -112,7 +117,7 @@ export const KtpTopUploadBar: React.FC<KtpTopUploadBarProps> = ({
       <input
         ref={inputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp,application/pdf"
+        accept="image/jpeg,image/jpg,image/png,image/webp,image/heic,image/heif,.heic,.heif,application/pdf"
         className="hidden"
         onChange={(e) => {
           validateAndEmit(e.target.files?.[0]);
@@ -187,6 +192,23 @@ export const KtpTopUploadBar: React.FC<KtpTopUploadBarProps> = ({
               <ExternalLink className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Drive</span>
             </a>
+          )}
+
+          {existingLinkKtp && !isLocked && onArchiveRemoveKtp && (
+            <button
+              type="button"
+              disabled={isArchivingKtp || isOcrRunning}
+              onClick={onArchiveRemoveKtp}
+              className="px-2.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 dark:text-rose-300 dark:border-rose-500/35 text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              title="Salah upload KTP? Pindahkan ke folder 5. Arsip (tidak dihapus permanen) dan kosongkan link KTP di database"
+            >
+              {isArchivingKtp ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Archive className="w-3.5 h-3.5" />
+              )}
+              <span>{isArchivingKtp ? 'Mengarsipkan...' : 'Arsipkan'}</span>
+            </button>
           )}
         </div>
       </div>

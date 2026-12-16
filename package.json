@@ -20,6 +20,7 @@
     "express": "^4.21.2",
     "firebase": "^12.16.0",
     "geotiff": "^3.0.5",
+    "heic2any": "^0.0.4",
     "html-to-image": "^1.11.13",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",

@@ -30,8 +30,11 @@ import {
   uploadBase64ImageToDrive,
   uploadFileToDrive,
   archiveReplacedParcelFiles,
-  compressPhotoFileForUpload
+  archiveSingleParcelDriveFile,
+  compressPhotoFileForUpload,
+  PARCEL_ARCHIVE_SUBFOLDER
 } from '../lib/googleApi';
+import { isHeicFile, normalizeHeicFileIfNeeded } from '../lib/heicConverter';
 import {
   KtpTopUploadBar,
   KtpOcrChoiceModal,
@@ -309,6 +312,7 @@ export default function FormInput({
   const [ktpOcrFilledFields, setKtpOcrFilledFields] = useState<string[]>([]);
   const [ktpOcrHighlightedKeys, setKtpOcrHighlightedKeys] = useState<Record<string, boolean>>({});
   const [ktpUploadState, setKtpUploadState] = useState<KtpUploadState>({ state: 'idle' });
+  const [isArchivingKtp, setIsArchivingKtp] = useState(false);
   const [isPekerjaanDropdownOpen, setIsPekerjaanDropdownOpen] = useState(false);
 
   const filteredDukcapilPekerjaan = useMemo(() => {
@@ -422,8 +426,15 @@ export default function FormInput({
     };
   }, [isKtpSidePanelOpen, localKtpPreview?.imageUrl, formData.LINK_KTP, accessToken, driveStreamReloadTick]);
 
-  const handleKtpFileSelected = async (file: File) => {
+  const handleKtpFileSelected = async (rawFile: File) => {
     try {
+      let file = rawFile;
+      if (isHeicFile(rawFile)) {
+        setKtpUploadState({ state: 'uploading', message: 'Mengonversi foto iPhone HEIC ke JPG...' });
+        const converted = await normalizeHeicFileIfNeeded(rawFile);
+        file = converted.file;
+        setKtpUploadState({ state: 'idle' });
+      }
       const prepared = await prepareLocalKtpPreview(file);
       setKtpRotationDeg(0);
       setPendingKtpOverwrite(true);
@@ -437,6 +448,98 @@ export default function FormInput({
         state: 'error',
         message: err?.message || 'Gagal membuka pratinjau file KTP.'
       });
+    }
+  };
+
+  const handleArchiveRemoveKtp = async () => {
+    const existingUrl = (latestFormDataRef.current.LINK_KTP || '').trim();
+    if (!existingUrl || isArchivingKtp || isFieldLocked) return;
+
+    const ok = window.confirm(
+      `Pindahkan file KTP ke folder "${PARCEL_ARCHIVE_SUBFOLDER}" di Google Drive (tidak dihapus permanen) dan kosongkan link KTP di database?`
+    );
+    if (!ok) return;
+
+    setIsArchivingKtp(true);
+    setKtpUploadState({ state: 'uploading', message: `Memindahkan KTP ke ${PARCEL_ARCHIVE_SUBFOLDER}...` });
+
+    try {
+      const live = latestFormDataRef.current;
+      let archiveNote = '';
+      if (
+        accessToken &&
+        accessToken !== 'GUEST_BYPASS' &&
+        accessToken !== 'null' &&
+        !existingUrl.startsWith('data:image/')
+      ) {
+        const res = await archiveSingleParcelDriveFile({
+          accessToken,
+          fileUrl: existingUrl,
+          record: live,
+          uploadsFolderId
+        });
+        if (res.archived) {
+          archiveNote = ` (${res.archivedName || 'dipindahkan ke ' + PARCEL_ARCHIVE_SUBFOLDER})`;
+        } else if (res.alreadyMissing) {
+          archiveNote = ' (file sudah tidak ada di Drive; link database dibersihkan)';
+        }
+      }
+
+      setFormData(prev => ({ ...prev, LINK_KTP: '' }));
+      setDriveKtpPreview(prev => {
+        if (prev?.shouldRevoke && prev.imageUrl) {
+          try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+        }
+        return null;
+      });
+      setDriveKtpLoadedUrl('');
+      setLocalKtpFile(null);
+      setLocalKtpPreview(prev => {
+        if (prev?.shouldRevoke && prev.imageUrl) {
+          try { URL.revokeObjectURL(prev.imageUrl); } catch {}
+        }
+        return null;
+      });
+      setIsKtpSidePanelOpen(false);
+
+      if (selectedEditRecord && onUpdateRecord) {
+        const mergedToPersist: LandRecord = {
+          ...selectedEditRecord,
+          ...live,
+          LINK_KTP: '',
+          plants: compactPlantsArray(live.plants),
+          buildings: compactBuildingsArray(live.buildings)
+        };
+        const prog = computeQcAwalProgress(mergedToPersist);
+        const withProgress: LandRecord = {
+          ...mergedToPersist,
+          PROGRES_BERKAS_PERSEN: prog.percentLabel,
+          STATUS_KELENGKAPAN_BERKAS: prog.statusKelengkapan
+        };
+        await onUpdateRecord(withProgress);
+        setSelectedEditRecord(prev =>
+          prev
+            ? {
+                ...prev,
+                LINK_KTP: '',
+                PROGRES_BERKAS_PERSEN: prog.percentLabel,
+                STATUS_KELENGKAPAN_BERKAS: prog.statusKelengkapan
+              }
+            : prev
+        );
+      }
+
+      setKtpUploadState({
+        state: 'done',
+        message: `KTP dipindahkan ke ${PARCEL_ARCHIVE_SUBFOLDER} & link database dikosongkan${archiveNote}.`
+      });
+    } catch (err: any) {
+      setKtpUploadState({
+        state: 'error',
+        message: err?.message || `Gagal memindahkan KTP ke ${PARCEL_ARCHIVE_SUBFOLDER}.`
+      });
+    } finally {
+      setIsArchivingKtp(false);
     }
   };
 
@@ -2266,6 +2369,8 @@ export default function FormInput({
                 onUploadPendingToDrive={() => {
                   if (localKtpFile) void uploadKtpFileToDrive(localKtpFile);
                 }}
+                onArchiveRemoveKtp={handleArchiveRemoveKtp}
+                isArchivingKtp={isArchivingKtp}
               />
 
               {/* RESPONSIVE 2-COLUMN WORKSPACE WHEN KTP PREVIEW PANEL IS OPEN ON THE RIGHT */}
