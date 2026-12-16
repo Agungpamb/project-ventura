@@ -870,9 +870,55 @@ export async function saveRecordToSpreadsheet(
 // In-flight & session cache for Google Drive folder lookups so parallel uploads never create duplicate folders
 // and repeated uploads for the same Desa/Span/Bidang/Subfolder skip redundant Drive API round-trips.
 const driveFolderLookupCache = new Map<string, Promise<string>>();
+const verifiedDriveFolderCache = new Map<string, Promise<{ exists: boolean; parentId: string; name: string }>>();
 
 export function clearDriveFolderCache(): void {
   driveFolderLookupCache.clear();
+  verifiedDriveFolderCache.clear();
+}
+
+/**
+ * Verifies whether an existing Google Drive folder ID still exists and is not trashed.
+ * Throws on auth/network errors so transient failures NEVER cause duplicate folder creation.
+ */
+async function verifyExistingDriveFolder(
+  accessToken: string,
+  folderId: string
+): Promise<{ exists: boolean; parentId: string; name: string }> {
+  const cleanId = folderId.trim();
+  const cached = verifiedDriveFolderCache.get(cleanId);
+  if (cached) return cached;
+
+  const p = (async () => {
+    const res = await fetchWithTimeout(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?fields=id,name,parents,trashed,mimeType&supportsAllDrives=true`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      15000
+    );
+    if (res.status === 404) {
+      return { exists: false, parentId: '', name: '' };
+    }
+    if (!res.ok) {
+      verifiedDriveFolderCache.delete(cleanId);
+      await handleResponseError(res, 'Gagal memverifikasi folder Google Drive bidang');
+    }
+    const data = await res.json();
+    const isLiveFolder =
+      Boolean(data?.id) &&
+      !data.trashed &&
+      data.mimeType === 'application/vnd.google-apps.folder';
+    if (!isLiveFolder) {
+      return { exists: false, parentId: '', name: '' };
+    }
+    const parentId = Array.isArray(data.parents) && data.parents.length > 0 ? String(data.parents[0]) : '';
+    return { exists: true, parentId, name: String(data.name || '') };
+  })().catch(err => {
+    verifiedDriveFolderCache.delete(cleanId);
+    throw err;
+  });
+
+  verifiedDriveFolderCache.set(cleanId, p);
+  return p;
 }
 
 export async function findOrCreateFolder(
@@ -901,9 +947,12 @@ export async function findOrCreateFolder(
         query = `(name='${escapedFolderName}' or name contains '${escapedIdUnik}') and mimeType='application/vnd.google-apps.folder' and ${parentQuery} and trashed=false`;
       }
 
-      const response = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name, description, appProperties)`, {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      });
+      const response = await fetchWithTimeout(
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name,description,appProperties)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` }
+        }
+      );
 
       if (!response.ok) {
         await handleResponseError(response, "Gagal mencari folder");
@@ -918,7 +967,7 @@ export async function findOrCreateFolder(
         // If the folder name is outdated or still has a legacy ID-..._ prefix, rename it on the fly to the clean name!
         if (currentName !== expectedName) {
           try {
-            await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${folderId}`, {
+            await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${folderId}?supportsAllDrives=true`, {
               method: 'PATCH',
               headers: {
                 Authorization: `Bearer ${accessToken}`,
@@ -935,7 +984,7 @@ export async function findOrCreateFolder(
 
       // Create the folder using the clean folderName directly (without ID prefix)
       const finalFolderName = folderName;
-      const createResponse = await fetchWithTimeout('https://www.googleapis.com/drive/v3/files', {
+      const createResponse = await fetchWithTimeout('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -1604,6 +1653,28 @@ export async function getOrCreateParcelFolderHierarchy(
   targetFolderId: string;
 }> {
   try {
+    // PRIORITY 1: If the parcel ALREADY has a valid DRIVE_FOLDER_ID in the database,
+    // ALWAYS reuse that exact existing folder ID in-place (never create a duplicate folder
+    // when owner name or span formatting changes!).
+    const existingParcelFolderId = extractDriveFolderId(record.DRIVE_FOLDER_ID || '');
+    if (existingParcelFolderId) {
+      const verified = await verifyExistingDriveFolder(accessToken, existingParcelFolderId);
+      if (verified.exists) {
+        let targetFolderId = existingParcelFolderId;
+        if (targetCategory) {
+          targetFolderId = await findOrCreateFolder(accessToken, targetCategory, existingParcelFolderId);
+        }
+        return {
+          desaFolderId: '',
+          spanFolderId: verified.parentId || '',
+          parcelFolderId: existingParcelFolderId,
+          targetFolderId
+        };
+      }
+    }
+
+    // PRIORITY 2: No existing DRIVE_FOLDER_ID (or folder was deleted/trashed) ->
+    // locate existing DESA -> SPAN -> Parcel folder (matching normalized/code prefix before creating!)
     // 1. Desa Folder: e.g. "DESA KUTA"
     const desaName = sanitizeTextForDrive(record.DESA || 'DESA_LAIN');
     const desaFolderName = `DESA ${desaName}`;
@@ -1614,12 +1685,45 @@ export async function getOrCreateParcelFolderHierarchy(
     const spanFolderName = `SPAN ${spanName}`;
     const spanFolderId = await findOrCreateFolder(accessToken, spanFolderName, desaFolderId);
 
-    // 3. Parcel Main Folder: standard Android format "<KODE_BIDANG>_<NAMA_PEMILIK>"
-    // e.g. "BURU_T12_T14_12_SUTRISNO"
+    // 3. Parcel Main Folder: first check if ANY folder in spanFolderId already shares this parcel's
+    // CODE prefix (e.g. "LABOY_JAYA_BP_53_BP_54_6_...") so changing owner name NEVER creates a duplicate!
     const parcelFolderName = buildSanitizedParcelFolderName(record);
-    const parcelFolderId = await findOrCreateFolder(accessToken, parcelFolderName, spanFolderId, record.ID_UNIK);
+    const cleanDesa = sanitizeTextForDrive(record.DESA || '');
+    const cleanSpan = sanitizeTextForDrive(record.SPAN || '');
+    const cleanNobid = sanitizeTextForDrive(record.NOBID || '');
+    const codePrefix = cleanDesa && cleanSpan && cleanNobid ? `${cleanDesa}_${cleanSpan}_${cleanNobid}` : '';
 
-    // 4. Ensure target subfolder or all 4 subfolders exist inside parcelFolderId
+    let parcelFolderId = '';
+    if (codePrefix) {
+      try {
+        const escapedPrefix = codePrefix.replace(/'/g, "\\'");
+        const prefixQuery = `name contains '${escapedPrefix}' and mimeType='application/vnd.google-apps.folder' and '${spanFolderId}' in parents and trashed=false`;
+        const prefixRes = await fetchWithTimeout(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(prefixQuery)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=50`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+          15000
+        );
+        if (prefixRes.ok) {
+          const prefixData = await prefixRes.json();
+          const upperPrefix = codePrefix.toUpperCase();
+          const exactPrefixMatch = (prefixData.files || []).find((f: any) => {
+            const n = String(f.name || '').trim().toUpperCase();
+            return n === upperPrefix || n.startsWith(`${upperPrefix}_`) || n.startsWith(`${upperPrefix} `);
+          });
+          if (exactPrefixMatch?.id) {
+            parcelFolderId = exactPrefixMatch.id;
+          }
+        }
+      } catch (prefixErr) {
+        console.warn('Pencarian prefix folder bidang dilewati:', prefixErr);
+      }
+    }
+
+    if (!parcelFolderId) {
+      parcelFolderId = await findOrCreateFolder(accessToken, parcelFolderName, spanFolderId, record.ID_UNIK);
+    }
+
+    // 4. Ensure target subfolder exists inside parcelFolderId
     let targetFolderId = parcelFolderId;
     if (targetCategory) {
       targetFolderId = await findOrCreateFolder(accessToken, targetCategory, parcelFolderId);

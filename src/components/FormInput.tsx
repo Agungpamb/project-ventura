@@ -556,14 +556,29 @@ export default function FormInput({
     setKtpUploadState({ state: 'uploading', message: 'Mengunggah KTP ke Google Drive...' });
 
     try {
+      const liveRecordMatch = records.find(
+        r =>
+          (selectedEditRecord?.ID_UNIK && r.ID_UNIK === selectedEditRecord.ID_UNIK) ||
+          (live.ID_UNIK && r.ID_UNIK === live.ID_UNIK) ||
+          (live.CODE && r.CODE && r.CODE.trim().toUpperCase() === live.CODE.trim().toUpperCase())
+      );
+      const resolvedDriveFolderId =
+        live.DRIVE_FOLDER_ID ||
+        selectedEditRecord?.DRIVE_FOLDER_ID ||
+        liveRecordMatch?.DRIVE_FOLDER_ID ||
+        '';
+
       let targetRecord: LandRecord = {
+        ...(liveRecordMatch || {}),
         ...(selectedEditRecord || {}),
         ...live,
+        DRIVE_FOLDER_ID: resolvedDriveFolderId,
         plants: compactPlantsArray(live.plants),
         buildings: compactBuildingsArray(live.buildings),
         ID_UNIK:
           selectedEditRecord?.ID_UNIK ||
           live.ID_UNIK ||
+          liveRecordMatch?.ID_UNIK ||
           `ID-${(live.CODE || `${live.DESA}_${live.SPAN}_${live.NOBID}`).replace(/[\s-]/g, '_')}`
       };
 
