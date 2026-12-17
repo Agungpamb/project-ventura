@@ -27,6 +27,7 @@ import { type SignatureType } from './SignatureModal';
 import {
   findOrCreateFolder,
   getOrCreateParcelFolderHierarchy,
+  collectClaimedDriveFolderIds,
   uploadBase64ImageToDrive,
   uploadFileToDrive,
   archiveReplacedParcelFiles,
@@ -594,7 +595,8 @@ export default function FormInput({
         accessToken!,
         mainFolderId,
         targetRecord,
-        '2. Berkas'
+        '2. Berkas',
+        { claimedFolderIds: collectClaimedDriveFolderIds(allProjectRecords || records, targetRecord) }
       );
 
       const uploadRes = await uploadFileToDrive(
@@ -960,7 +962,8 @@ export default function FormInput({
           accessToken,
           uploadsFolderId || 'root',
           formData,
-          '3. Dokumen'
+          '3. Dokumen',
+          { claimedFolderIds: collectClaimedDriveFolderIds(allProjectRecords || records, formData) }
         );
 
         const uploadRes = await uploadBase64ImageToDrive(
@@ -2982,6 +2985,7 @@ export default function FormInput({
                           `ID-${(formData.CODE || 'REC').replace(/[\s-]/g, '_')}`
                       }}
                       records={records}
+                      allProjectRecords={allProjectRecords}
                       accessToken={accessToken}
                       onBeforeUpload={async () => {
                         const liveDraft: LandRecord = {

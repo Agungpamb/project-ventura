@@ -24,6 +24,7 @@ import {
   buildSanitizedFileName,
   findOrCreateFolder,
   getOrCreateParcelFolderHierarchy,
+  collectClaimedDriveFolderIds,
   uploadFileToDrive,
   archiveReplacedParcelFiles,
   PARCEL_ARCHIVE_SUBFOLDER
@@ -407,7 +408,8 @@ export default function BatchInventoryExportModal({
             validToken,
             mainFolderId,
             rec,
-            '4. Form Invent'
+            '4. Form Invent',
+            { claimedFolderIds: collectClaimedDriveFolderIds(records, rec) }
           );
 
           setItemStates((prev) => ({

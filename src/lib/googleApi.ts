@@ -921,18 +921,76 @@ async function verifyExistingDriveFolder(
   return p;
 }
 
-export async function findOrCreateFolder(
+/**
+ * Always creates a brand-new folder in Google Drive under parentId without reusing any existing folder.
+ */
+export async function createNewDriveFolder(
   accessToken: string,
   folderName: string,
   parentId?: string,
   idUnik?: string
 ): Promise<string> {
   const validParentId = parentId && /^[a-zA-Z0-9_-]{15,60}$/.test(parentId.trim()) ? parentId.trim() : undefined;
+  const createResponse = await fetchWithTimeout('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      name: folderName,
+      mimeType: 'application/vnd.google-apps.folder',
+      parents: validParentId ? [validParentId] : ['root'],
+      ...(idUnik ? { appProperties: { idUnik } } : {})
+    })
+  });
+
+  if (!createResponse.ok) {
+    await handleResponseError(createResponse, 'Gagal membuat folder baru');
+  }
+
+  const folder = await createResponse.json();
+  clearDriveFolderCache();
+  return folder.id;
+}
+
+/**
+ * Collects all non-empty Google Drive folder IDs already assigned to records in the database
+ * (optionally excluding one record currently being resolved) so lookup/creation never hijacks another parcel's ID.
+ */
+export function collectClaimedDriveFolderIds(
+  records: LandRecord[],
+  excludeRecord?: Partial<LandRecord> | null
+): Set<string> {
+  const claimed = new Set<string>();
+  const excludeKey = excludeRecord ? getRecordUniqueKey(excludeRecord as LandRecord) : '';
+
+  for (const r of records) {
+    if (excludeKey && getRecordUniqueKey(r) === excludeKey) continue;
+    const raw = (r.DRIVE_FOLDER_ID || '').trim();
+    if (!raw) continue;
+    const extracted = extractDriveFolderId(raw);
+    if (extracted) claimed.add(extracted);
+  }
+  return claimed;
+}
+
+export async function findOrCreateFolder(
+  accessToken: string,
+  folderName: string,
+  parentId?: string,
+  idUnik?: string,
+  excludeIds?: Set<string>
+): Promise<string> {
+  const validParentId = parentId && /^[a-zA-Z0-9_-]{15,60}$/.test(parentId.trim()) ? parentId.trim() : undefined;
+  const hasExclusions = Boolean(excludeIds && excludeIds.size > 0);
   const cacheKey = `${validParentId || 'root'}::${folderName.trim().toLowerCase()}::${(idUnik || '').trim().toLowerCase()}`;
 
-  const cachedPromise = driveFolderLookupCache.get(cacheKey);
-  if (cachedPromise) {
-    return cachedPromise;
+  if (!hasExclusions) {
+    const cachedPromise = driveFolderLookupCache.get(cacheKey);
+    if (cachedPromise) {
+      return cachedPromise;
+    }
   }
 
   const lookupPromise = (async () => {
@@ -959,9 +1017,10 @@ export async function findOrCreateFolder(
       }
 
       const data = await response.json();
-      if (data.files && data.files.length > 0) {
-        const folderId = data.files[0].id;
-        const currentName = data.files[0].name || "";
+      const unownedMatches = (data.files || []).filter((f: any) => !excludeIds || !excludeIds.has(f.id));
+      if (unownedMatches.length > 0) {
+        const folderId = unownedMatches[0].id;
+        const currentName = unownedMatches[0].name || "";
         const expectedName = folderName;
 
         // If the folder name is outdated or still has a legacy ID-..._ prefix, rename it on the fly to the clean name!
@@ -982,36 +1041,20 @@ export async function findOrCreateFolder(
         return folderId;
       }
 
-      // Create the folder using the clean folderName directly (without ID prefix)
-      const finalFolderName = folderName;
-      const createResponse = await fetchWithTimeout('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          name: finalFolderName,
-          mimeType: 'application/vnd.google-apps.folder',
-          parents: validParentId ? [validParentId] : ['root'],
-          ...(idUnik ? { appProperties: { idUnik } } : {})
-        })
-      });
-
-      if (!createResponse.ok) {
-        await handleResponseError(createResponse, "Gagal membuat folder baru");
-      }
-
-      const folder = await createResponse.json();
-      return folder.id;
+      // Create a brand-new folder using the clean folderName directly
+      return await createNewDriveFolder(accessToken, folderName, validParentId, idUnik);
     } catch (err) {
-      driveFolderLookupCache.delete(cacheKey);
+      if (!hasExclusions) {
+        driveFolderLookupCache.delete(cacheKey);
+      }
       console.error("Error findOrCreateFolder:", err);
       throw err;
     }
   })();
 
-  driveFolderLookupCache.set(cacheKey, lookupPromise);
+  if (!hasExclusions) {
+    driveFolderLookupCache.set(cacheKey, lookupPromise);
+  }
   return lookupPromise;
 }
 
@@ -1093,17 +1136,22 @@ export function buildSanitizedParcelFolderName(
 export async function renameFolderInDrive(
   accessToken: string,
   folderId: string,
-  newName: string
+  newName: string,
+  options?: { idUnik?: string }
 ): Promise<boolean> {
   try {
     if (!folderId || !newName) return false;
-    const res = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${folderId}`, {
+    const payload: Record<string, any> = { name: newName };
+    if (options?.idUnik) {
+      payload.appProperties = { idUnik: options.idUnik };
+    }
+    const res = await fetchWithTimeout(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?supportsAllDrives=true`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ name: newName })
+      body: JSON.stringify(payload)
     });
     if (res.ok) clearDriveFolderCache();
     return res.ok;
@@ -1645,7 +1693,8 @@ export async function getOrCreateParcelFolderHierarchy(
   accessToken: string,
   uploadsFolderId: string,
   record: LandRecord,
-  targetCategory?: ParcelSubfolderCategory
+  targetCategory?: ParcelSubfolderCategory,
+  options?: { claimedFolderIds?: Set<string> }
 ): Promise<{
   desaFolderId: string;
   spanFolderId: string;
@@ -1653,6 +1702,8 @@ export async function getOrCreateParcelFolderHierarchy(
   targetFolderId: string;
 }> {
   try {
+    const claimedFolderIds = options?.claimedFolderIds;
+
     // PRIORITY 1: If the parcel ALREADY has a valid DRIVE_FOLDER_ID in the database,
     // ALWAYS reuse that exact existing folder ID in-place (never create a duplicate folder
     // when owner name or span formatting changes!).
@@ -1674,7 +1725,8 @@ export async function getOrCreateParcelFolderHierarchy(
     }
 
     // PRIORITY 2: No existing DRIVE_FOLDER_ID (or folder was deleted/trashed) ->
-    // locate existing DESA -> SPAN -> Parcel folder (matching normalized/code prefix before creating!)
+    // locate existing DESA -> SPAN -> Parcel folder (matching normalized/code prefix before creating!),
+    // while NEVER stealing any folder ID that is already claimed by another parcel in the database.
     // 1. Desa Folder: e.g. "DESA KUTA"
     const desaName = sanitizeTextForDrive(record.DESA || 'DESA_LAIN');
     const desaFolderName = `DESA ${desaName}`;
@@ -1685,7 +1737,7 @@ export async function getOrCreateParcelFolderHierarchy(
     const spanFolderName = `SPAN ${spanName}`;
     const spanFolderId = await findOrCreateFolder(accessToken, spanFolderName, desaFolderId);
 
-    // 3. Parcel Main Folder: first check if ANY folder in spanFolderId already shares this parcel's
+    // 3. Parcel Main Folder: first check if ANY unclaimed folder in spanFolderId already shares this parcel's
     // CODE prefix (e.g. "LABOY_JAYA_BP_53_BP_54_6_...") so changing owner name NEVER creates a duplicate!
     const parcelFolderName = buildSanitizedParcelFolderName(record);
     const cleanDesa = sanitizeTextForDrive(record.DESA || '');
@@ -1707,6 +1759,7 @@ export async function getOrCreateParcelFolderHierarchy(
           const prefixData = await prefixRes.json();
           const upperPrefix = codePrefix.toUpperCase();
           const exactPrefixMatch = (prefixData.files || []).find((f: any) => {
+            if (claimedFolderIds && claimedFolderIds.has(f.id)) return false;
             const n = String(f.name || '').trim().toUpperCase();
             return n === upperPrefix || n.startsWith(`${upperPrefix}_`) || n.startsWith(`${upperPrefix} `);
           });
@@ -1720,7 +1773,13 @@ export async function getOrCreateParcelFolderHierarchy(
     }
 
     if (!parcelFolderId) {
-      parcelFolderId = await findOrCreateFolder(accessToken, parcelFolderName, spanFolderId, record.ID_UNIK);
+      parcelFolderId = await findOrCreateFolder(
+        accessToken,
+        parcelFolderName,
+        spanFolderId,
+        record.ID_UNIK,
+        claimedFolderIds
+      );
     }
 
     // 4. Ensure target subfolder exists inside parcelFolderId
@@ -3833,6 +3892,7 @@ export async function auditProjectDriveFolders(
 
   // Step C: Evaluate each record according to the workflow (including WRONG_LOCATION detection!)
   const auditResults: ParcelFolderAuditItem[] = [];
+  const allClaimedFolderIds = collectClaimedDriveFolderIds(records);
 
   for (let i = 0; i < records.length; i++) {
     const r = records[i];
@@ -3864,8 +3924,12 @@ export async function auditProjectDriveFolders(
       }
     }
 
-    // Find all folders in the target Span that match this parcel (to detect duplicates!)
+    // Find all folders in the target Span that match this parcel (excluding folders already claimed by OTHER parcels!)
+    const claimedByOthers = new Set<string>(allClaimedFolderIds);
+    if (cleanDbFolderId) claimedByOthers.delete(cleanDbFolderId);
+
     const matchingFoldersInSpan = allSpanParcelFolders.filter(pf =>
+      !claimedByOthers.has(pf.id) &&
       doesFolderMatchRecord(pf, r, expectedFolderName, codePrefix, exactCodeOnly)
     );
 
@@ -4203,6 +4267,16 @@ export async function executeUnifiedDriveFolderWorkflow(
     }
   });
 
+  // Always process parcels that ALREADY own a DRIVE_FOLDER_ID first (so shifted parcels rename before unlinked parcels search!)
+  targetIndices.sort((aIdx, bIdx) => {
+    const aHasId = extractDriveFolderId(updatedRecords[aIdx].DRIVE_FOLDER_ID || '') ? 0 : 1;
+    const bHasId = extractDriveFolderId(updatedRecords[bIdx].DRIVE_FOLDER_ID || '') ? 0 : 1;
+    return aHasId - bHasId;
+  });
+
+  // Track all folder IDs claimed by records across the database so CASE B / CASE C never reuse another parcel's ID
+  const activeClaimedFolderIds = collectClaimedDriveFolderIds(updatedRecords);
+
   let movedCount = 0;
   let renamedCount = 0;
   let mergedFolderCount = 0;
@@ -4288,7 +4362,11 @@ export async function executeUnifiedDriveFolderWorkflow(
         ? await listDriveSubfoldersInParent(accessToken, spanFolderId)
         : [];
 
+      const claimedByOthers = new Set<string>(activeClaimedFolderIds);
+      if (cleanDbId) claimedByOthers.delete(cleanDbId);
+
       const matchingInSpan = spanParcelFolders.filter(pf =>
+        !claimedByOthers.has(pf.id) &&
         doesFolderMatchRecord(pf, r, expectedFolderName, codePrefix, exactCodeOnly)
       );
 
@@ -4403,6 +4481,7 @@ export async function executeUnifiedDriveFolderWorkflow(
           DRIVE_FOLDER_ID: finalDbVal,
           _lastModified: Date.now()
         };
+        activeClaimedFolderIds.add(primaryId);
         linkedExistingCount++;
         continue;
       }
@@ -4412,7 +4491,13 @@ export async function executeUnifiedDriveFolderWorkflow(
         throw new Error('Folder Span tidak dapat ditemukan atau dibuat. Pastikan ID Folder Utama Berkas Proyek sudah diisi.');
       }
 
-      const newParcelFolderId = await findOrCreateFolder(accessToken, expectedFolderName, spanFolderId, r.ID_UNIK);
+      const newParcelFolderId = await findOrCreateFolder(
+        accessToken,
+        expectedFolderName,
+        spanFolderId,
+        r.ID_UNIK,
+        claimedByOthers
+      );
       if (createSubfolders) {
         for (const subCat of PARCEL_SUBFOLDERS) {
           await findOrCreateFolder(accessToken, subCat, newParcelFolderId);
@@ -4427,6 +4512,7 @@ export async function executeUnifiedDriveFolderWorkflow(
         DRIVE_FOLDER_ID: finalDbVal,
         _lastModified: Date.now()
       };
+      activeClaimedFolderIds.add(newParcelFolderId);
       createdFromZeroCount++;
     } catch (err) {
       console.error(`Gagal memproses workflow folder untuk ${expectedFolderName}:`, err);
@@ -4443,6 +4529,214 @@ export async function executeUnifiedDriveFolderWorkflow(
     linkedExistingCount,
     verifiedSyncedCount,
     failedCount
+  };
+}
+
+/**
+ * Provisions Google Drive folders cleanly right after Pecah Bidang (Split Parcel):
+ * 1. Renames shifted parcels' Drive folders first (old NOBID -> new NOBID) so their old prefixes never collide.
+ * 2. Preserves & updates Part 1's existing DRIVE_FOLDER_ID (or creates one cleanly if Part 1 had none).
+ * 3. Always creates a brand-new folder + 4 standard subfolders with a brand-new unique DRIVE_FOLDER_ID
+ *    for each new split part (Bagian 2..N), guaranteeing zero ID reuse across split or shifted parcels.
+ */
+export async function provisionSplitParcelDriveFolders(params: {
+  accessToken: string;
+  uploadsFolderId: string;
+  updatedRecords: LandRecord[];
+  part1Key: string;
+  newPartKeys: string[];
+  shiftedKeys: string[];
+  originalTargetFolderId?: string;
+}): Promise<{
+  updatedRecords: LandRecord[];
+  createdCount: number;
+  renamedCount: number;
+  failedCount: number;
+  warnings: string[];
+}> {
+  const {
+    accessToken,
+    uploadsFolderId,
+    updatedRecords,
+    part1Key,
+    newPartKeys,
+    shiftedKeys,
+    originalTargetFolderId
+  } = params;
+
+  clearDriveFolderCache();
+
+  const resultRecords = [...updatedRecords];
+  const indexByKey = new Map<string, number>();
+  resultRecords.forEach((r, idx) => {
+    indexByKey.set(getRecordUniqueKey(r), idx);
+  });
+
+  const claimedFolderIds = collectClaimedDriveFolderIds(resultRecords);
+  const extractedOrigTargetId = originalTargetFolderId ? extractDriveFolderId(originalTargetFolderId) : '';
+  if (extractedOrigTargetId) claimedFolderIds.add(extractedOrigTargetId);
+
+  let createdCount = 0;
+  let renamedCount = 0;
+  let failedCount = 0;
+  const warnings: string[] = [];
+
+  // 1. Rename shifted parcels' folders FIRST so old prefix (e.g. DESA_SPAN_7_...) is cleared before Part 2 uses No. 7
+  for (const sKey of shiftedKeys) {
+    const idx = indexByKey.get(sKey);
+    if (idx === undefined) continue;
+    const rec = resultRecords[idx];
+    const folderId = extractDriveFolderId(rec.DRIVE_FOLDER_ID || '');
+    if (!folderId) continue;
+
+    try {
+      const expectedName = buildSanitizedParcelFolderName(rec);
+      const verified = await verifyExistingDriveFolder(accessToken, folderId);
+      if (verified.exists && verified.name.trim() !== expectedName) {
+        const ok = await renameFolderInDrive(accessToken, folderId, expectedName, { idUnik: rec.ID_UNIK });
+        if (ok) renamedCount++;
+      }
+    } catch (err: any) {
+      warnings.push(`Gagal rename folder bidang bergeser No. ${rec.NOBID}: ${err?.message || 'Error Drive'}`);
+    }
+  }
+
+  // 2. Preserve/update Part 1 folder & discover parent Span folder if needed
+  let knownPart1SpanId = '';
+  const part1Idx = indexByKey.get(part1Key);
+  if (part1Idx !== undefined) {
+    const part1Rec = resultRecords[part1Idx];
+    const part1FolderId = extractDriveFolderId(part1Rec.DRIVE_FOLDER_ID || '');
+    if (part1FolderId) {
+      claimedFolderIds.add(part1FolderId);
+      try {
+        const verified = await verifyExistingDriveFolder(accessToken, part1FolderId);
+        if (verified.exists) {
+          knownPart1SpanId = verified.parentId || '';
+          const expectedName = buildSanitizedParcelFolderName(part1Rec);
+          if (verified.name.trim() !== expectedName) {
+            const ok = await renameFolderInDrive(accessToken, part1FolderId, expectedName, { idUnik: part1Rec.ID_UNIK });
+            if (ok) renamedCount++;
+          }
+        }
+      } catch (err: any) {
+        warnings.push(`Gagal memverifikasi folder Bagian 1: ${err?.message || 'Error Drive'}`);
+      }
+    }
+  }
+
+  // 3. Resolve Span parent folder for newly created parts
+  const refRec =
+    (newPartKeys.length > 0 && indexByKey.get(newPartKeys[0]) !== undefined
+      ? resultRecords[indexByKey.get(newPartKeys[0])!]
+      : undefined) ||
+    (part1Idx !== undefined ? resultRecords[part1Idx] : undefined);
+
+  let targetSpanFolderId = '';
+  if (refRec) {
+    const cleanRootId = extractDriveFolderId(uploadsFolderId || '');
+    if (cleanRootId && cleanRootId !== 'guest_bypass') {
+      const spanHierarchy = await consolidateAndResolveDesaSpanHierarchy(
+        accessToken,
+        cleanRootId,
+        refRec.DESA,
+        refRec.SPAN,
+        knownPart1SpanId || undefined
+      );
+      targetSpanFolderId = spanHierarchy.spanFolderId;
+    } else if (knownPart1SpanId) {
+      targetSpanFolderId = knownPart1SpanId;
+    } else {
+      const defaultRootId = await findOrCreateFolder(accessToken, MAIN_FOLDER_NAME);
+      const spanHierarchy = await consolidateAndResolveDesaSpanHierarchy(
+        accessToken,
+        defaultRootId,
+        refRec.DESA,
+        refRec.SPAN
+      );
+      targetSpanFolderId = spanHierarchy.spanFolderId;
+    }
+  }
+
+  // 4. Create Part 1 folder only if Part 1 itself had no valid folder yet
+  if (part1Idx !== undefined && targetSpanFolderId) {
+    const part1Rec = resultRecords[part1Idx];
+    const part1ExistingId = extractDriveFolderId(part1Rec.DRIVE_FOLDER_ID || '');
+    let part1Exists = false;
+    if (part1ExistingId) {
+      try {
+        part1Exists = (await verifyExistingDriveFolder(accessToken, part1ExistingId)).exists;
+      } catch {
+        part1Exists = true;
+      }
+    }
+    if (!part1ExistingId || !part1Exists) {
+      try {
+        const expectedName = buildSanitizedParcelFolderName(part1Rec);
+        const freshPart1Id = await createNewDriveFolder(accessToken, expectedName, targetSpanFolderId, part1Rec.ID_UNIK);
+        claimedFolderIds.add(freshPart1Id);
+        for (const subCat of PARCEL_SUBFOLDERS) {
+          await findOrCreateFolder(accessToken, subCat, freshPart1Id);
+        }
+        resultRecords[part1Idx] = {
+          ...part1Rec,
+          DRIVE_FOLDER_ID: freshPart1Id,
+          _lastModified: Date.now()
+        };
+        createdCount++;
+      } catch (err: any) {
+        failedCount++;
+        warnings.push(`Gagal membuat folder Bagian 1: ${err?.message || 'Error Drive'}`);
+      }
+    }
+  }
+
+  // 5. Always mint a brand-new folder & unique DRIVE_FOLDER_ID for every newly created split part (Bagian 2..N)
+  for (const newKey of newPartKeys) {
+    const idx = indexByKey.get(newKey);
+    if (idx === undefined) continue;
+    const newRec = resultRecords[idx];
+    if (!targetSpanFolderId) {
+      failedCount++;
+      warnings.push(`Folder Span tidak ditemukan untuk Bagian baru No. ${newRec.NOBID}.`);
+      continue;
+    }
+
+    try {
+      const expectedName = buildSanitizedParcelFolderName(newRec);
+      const brandNewFolderId = await createNewDriveFolder(
+        accessToken,
+        expectedName,
+        targetSpanFolderId,
+        newRec.ID_UNIK
+      );
+      if (claimedFolderIds.has(brandNewFolderId)) {
+        throw new Error(`ID folder baru bertabrakan dengan bidang lain (${brandNewFolderId}).`);
+      }
+      claimedFolderIds.add(brandNewFolderId);
+
+      for (const subCat of PARCEL_SUBFOLDERS) {
+        await findOrCreateFolder(accessToken, subCat, brandNewFolderId);
+      }
+
+      resultRecords[idx] = {
+        ...newRec,
+        DRIVE_FOLDER_ID: brandNewFolderId,
+        _lastModified: Date.now()
+      };
+      createdCount++;
+    } catch (err: any) {
+      failedCount++;
+      warnings.push(`Gagal membuat folder baru untuk No. ${newRec.NOBID}: ${err?.message || 'Error Drive'}`);
+    }
+  }
+
+  return {
+    updatedRecords: resultRecords,
+    createdCount,
+    renamedCount,
+    failedCount,
+    warnings
   };
 }
 
@@ -4656,6 +4950,13 @@ export async function executeBatchMoveParcelFolders(
     if (selectedCodes.has(uniqueKey) || selectedCodes.has(codeKey) || selectedCodes.has(r.ID_UNIK)) {
       targetIndices.push(idx);
     }
+  });
+
+  // Always process parcels that ALREADY own a DRIVE_FOLDER_ID first (so shifted parcels rename before unlinked parcels search!)
+  targetIndices.sort((aIdx, bIdx) => {
+    const aHasId = extractDriveFolderId(updatedRecords[aIdx].DRIVE_FOLDER_ID || '') ? 0 : 1;
+    const bHasId = extractDriveFolderId(updatedRecords[bIdx].DRIVE_FOLDER_ID || '') ? 0 : 1;
+    return aHasId - bHasId;
   });
 
   const resolvedSpanCache = new Map<string, string>();

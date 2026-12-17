@@ -3063,6 +3063,14 @@ export default function DaftarNominatifPanel({
           }}
           targetRecord={splitTarget}
           allRecords={records}
+          uploadsFolderId={
+            uploadsFolderId ||
+            projects?.find(p => p.id === activeProjectId)?.uploadsFolderId ||
+            projects?.find(p => p.id === activeProjectId)?.folderId ||
+            ''
+          }
+          accessToken={accessToken || null}
+          onRequestGoogleAuth={onRequestGoogleAuth}
           onConfirmSplit={async (updatedRecords, logMsg) => {
             if (onBatchUpdateRecords) {
               await onBatchUpdateRecords(updatedRecords, logMsg);

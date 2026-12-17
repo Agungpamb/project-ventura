@@ -11,6 +11,7 @@ import {
   findOrCreateFolder, 
   uploadFileToDrive, 
   getOrCreateParcelFolderHierarchy, 
+  collectClaimedDriveFolderIds,
   getCategoryForDocType,
   buildSanitizedFileName,
   archiveReplacedParcelFiles,
@@ -28,6 +29,7 @@ import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
 
 interface DocUploadProps {
   records: LandRecord[];
+  allProjectRecords?: LandRecord[];
   accessToken: string;
   onUpdateRecord: (updatedRecord: LandRecord) => Promise<void>;
   uploadsFolderId?: string;
@@ -104,6 +106,7 @@ function formatFileSize(bytes: number): string {
 
 export default function DocUpload({ 
   records, 
+  allProjectRecords,
   accessToken, 
   onUpdateRecord, 
   uploadsFolderId,
@@ -818,7 +821,8 @@ export default function DocUpload({
               accessToken,
               mainFolderId,
               targetRecord,
-              category
+              category,
+              { claimedFolderIds: collectClaimedDriveFolderIds(allProjectRecords || records, targetRecord) }
             );
 
             const finalDocTypeLabel =
@@ -1043,7 +1047,8 @@ export default function DocUpload({
         accessToken,
         mainFolderId,
         selectedRecord,
-        '4. Form Invent'
+        '4. Form Invent',
+        { claimedFolderIds: collectClaimedDriveFolderIds(allProjectRecords || records, selectedRecord) }
       );
 
       // 3. Upload file to "4. Form Invent" subfolder with sanitized tag FORM_INVENT

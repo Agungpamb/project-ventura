@@ -10,12 +10,16 @@ import {
   parseNobid, 
   SplitPartInput 
 } from '../lib/parcelManagement';
+import { provisionSplitParcelDriveFolders } from '../lib/googleApi';
 
 interface SplitParcelModalProps {
   isOpen: boolean;
   onClose: () => void;
   targetRecord: LandRecord;
   allRecords: LandRecord[];
+  uploadsFolderId?: string;
+  accessToken?: string | null;
+  onRequestGoogleAuth?: () => Promise<string | null>;
   onConfirmSplit: (updatedRecords: LandRecord[], logSummary: string) => Promise<void>;
 }
 
@@ -24,6 +28,9 @@ export default function SplitParcelModal({
   onClose,
   targetRecord,
   allRecords,
+  uploadsFolderId,
+  accessToken,
+  onRequestGoogleAuth,
   onConfirmSplit
 }: SplitParcelModalProps) {
   const originalLuas = useMemo(() => {
@@ -62,6 +69,7 @@ export default function SplitParcelModal({
 
   const [plantAllocationMode, setPlantAllocationMode] = useState<'KEEP_ON_PART_1' | 'COPY_TO_ALL_PARTS'>('KEEP_ON_PART_1');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [submitStatusText, setSubmitStatusText] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Reset parts whenever targetRecord changes
@@ -132,6 +140,7 @@ export default function SplitParcelModal({
   const handleExecute = async () => {
     try {
       setIsSubmitting(true);
+      setSubmitStatusText('Menghitung penomoran pecahan bidang...');
       setErrorMessage(null);
 
       // Validate luas (allow 0 m² for plant/building-only parcels, reject negative/NaN)
@@ -142,17 +151,70 @@ export default function SplitParcelModal({
         }
       }
 
-      const { updatedRecords, logSummary } = executeSplitParcel(allRecords, targetRecord, parts, {
+      const {
+        updatedRecords,
+        logSummary,
+        part1Key,
+        newPartKeys,
+        shiftedKeys
+      } = executeSplitParcel(allRecords, targetRecord, parts, {
         plantAllocationMode
       });
 
-      await onConfirmSplit(updatedRecords, logSummary);
+      let finalRecords = updatedRecords;
+      let finalLogSummary = logSummary;
+
+      const normalizeToken = (t?: string | null) =>
+        t && t !== 'GUEST_BYPASS' && t !== 'IFRAME_OPERATOR_BYPASS' && t !== 'null' ? t : null;
+
+      let validToken =
+        normalizeToken(accessToken) ||
+        (typeof window !== 'undefined' ? normalizeToken(sessionStorage.getItem('project_ventura_oauth_token')) : null);
+
+      if (!validToken && onRequestGoogleAuth) {
+        setSubmitStatusText('Menghubungkan Google Drive untuk buat folder baru...');
+        try {
+          validToken = normalizeToken(await onRequestGoogleAuth());
+        } catch {}
+      }
+
+      if (validToken) {
+        setSubmitStatusText('Membuat folder & ID Drive baru untuk pecahan bidang...');
+        try {
+          const driveRes = await provisionSplitParcelDriveFolders({
+            accessToken: validToken,
+            uploadsFolderId: uploadsFolderId || '',
+            updatedRecords,
+            part1Key,
+            newPartKeys,
+            shiftedKeys,
+            originalTargetFolderId: targetRecord.DRIVE_FOLDER_ID
+          });
+          finalRecords = driveRes.updatedRecords;
+          const driveNotes: string[] = [];
+          if (driveRes.createdCount > 0) driveNotes.push(`${driveRes.createdCount} folder Drive baru dibuat`);
+          if (driveRes.renamedCount > 0) driveNotes.push(`${driveRes.renamedCount} folder Drive diperbarui namanya`);
+          if (driveRes.warnings.length > 0) driveNotes.push(`Peringatan Drive: ${driveRes.warnings[0]}`);
+          if (driveNotes.length > 0) {
+            finalLogSummary = `${logSummary} [${driveNotes.join('; ')}]`;
+          }
+        } catch (driveErr: any) {
+          console.warn('Pembuatan folder Drive saat pecah bidang terkendala:', driveErr);
+          finalLogSummary = `${logSummary} [Pembuatan folder Drive tertunda: ${driveErr?.message || 'Koneksi Drive bermasalah'}]`;
+        }
+      } else {
+        finalLogSummary = `${logSummary} [Mode offline/tanpa sesi Drive: ID folder baru masih kosong agar tidak bentrok, buat via upload/Sync Drive saat online]`;
+      }
+
+      setSubmitStatusText('Menyimpan ke Database & Spreadsheet...');
+      await onConfirmSplit(finalRecords, finalLogSummary);
       onClose();
     } catch (err: any) {
       console.error('Split error:', err);
       setErrorMessage(err.message || 'Terjadi kesalahan saat memecah bidang.');
     } finally {
       setIsSubmitting(false);
+      setSubmitStatusText('');
     }
   };
 
@@ -310,9 +372,13 @@ export default function SplitParcelModal({
                         <span className="px-2 py-0.5 rounded font-mono font-bold text-xs bg-amber-500/20 text-amber-300 border border-amber-500/30">
                           {isPart1 ? `Bagian 1 (Tetap No. ${assignedNum})` : `Bagian ${idx + 1} (Menjadi No. ${assignedNum})`}
                         </span>
-                        {isPart1 && (
+                        {isPart1 ? (
                           <span className="text-[10px] text-slate-400 italic">
                             (Menyimpan identitas, folder Drive & alas hak asal)
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-emerald-400 italic">
+                            (Otomatis dibuatkan Folder & ID Drive baru yang unik)
                           </span>
                         )}
                       </div>
@@ -509,7 +575,7 @@ export default function SplitParcelModal({
               className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl font-bold text-xs transition-all shadow-lg shadow-amber-600/20 cursor-pointer flex items-center gap-2 disabled:opacity-50"
             >
               <Scissors className="w-4 h-4" />
-              <span>{isSubmitting ? 'Memproses Pemecahan...' : 'Eksekusi Pecah Bidang'}</span>
+              <span>{isSubmitting ? (submitStatusText || 'Memproses Pemecahan...') : 'Eksekusi Pecah Bidang'}</span>
             </button>
           </div>
         </div>

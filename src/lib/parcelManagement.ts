@@ -968,7 +968,13 @@ export function executeSplitParcel(
   targetRecord: LandRecord,
   parts: SplitPartInput[],
   options?: SplitParcelOptions
-): { updatedRecords: LandRecord[]; logSummary: string } {
+): {
+  updatedRecords: LandRecord[];
+  logSummary: string;
+  part1Key: string;
+  newPartKeys: string[];
+  shiftedKeys: string[];
+} {
   if (parts.length < 2) {
     throw new Error('Pecah bidang minimal harus menghasilkan 2 bagian.');
   }
@@ -1055,6 +1061,7 @@ export function executeSplitParcel(
 
   // 3. Re-assemble all records
   const updatedRecords: LandRecord[] = [];
+  const shiftedKeys: string[] = [];
   let hasInsertedSplit = false;
 
   allRecords.forEach(r => {
@@ -1086,13 +1093,15 @@ export function executeSplitParcel(
       const newNum = num + insertedCount;
       const newNobid = formatNobid(newNum, suffix, effectivePad);
       const newCode = buildConsistentParcelCode(r.DESA, r.SPAN, newNobid, r.CODE);
-      updatedRecords.push({
+      const shiftedRec: LandRecord = {
         ...r,
         NOBID: newNobid,
         CODE: newCode,
         ID_UNIK: `ID-${newCode.replace(/[\s-]/g, '_')}`,
         _lastModified: Date.now()
-      });
+      };
+      shiftedKeys.push(getRecordUniqueKey(shiftedRec));
+      updatedRecords.push(shiftedRec);
     }
   });
 
@@ -1103,7 +1112,13 @@ export function executeSplitParcel(
 
   const logSummary = `Pecah Bidang: No. ${targetRecord.NOBID} (${targetRecord.NAMA || '-'}) dipecah menjadi ${parts.length} bagian (No. ${formatNobid(splitNum, '', padLen)} s.d. ${formatNobid(splitNum + insertedCount, '', padLen)}) di Desa ${targetDesa} Span ${targetSpan}. Penomoran bidang di atasnya disesuaikan (+${insertedCount}).`;
 
-  return { updatedRecords, logSummary };
+  return {
+    updatedRecords,
+    logSummary,
+    part1Key: getRecordUniqueKey(part1Record),
+    newPartKeys: newPartRecords.map(np => getRecordUniqueKey(np)),
+    shiftedKeys
+  };
 }
 
 /**
