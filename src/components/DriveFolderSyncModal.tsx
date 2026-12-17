@@ -19,7 +19,14 @@ import {
   CheckSquare,
   Square,
   KeyRound,
-  MapPin
+  MapPin,
+  Eye,
+  Scissors,
+  Loader2,
+  RotateCw,
+  ZoomIn,
+  ZoomOut,
+  FileText
 } from 'lucide-react';
 import { type LandRecord } from '../types';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
@@ -34,6 +41,16 @@ import {
   type ParcelFolderAuditItem,
   type ParcelFolderAuditStatus
 } from '../lib/googleApi';
+import {
+  findDuplicateDriveFolderIdGroups,
+  inspectFoldersForRecovery,
+  executeMixedFolderSeparation,
+  type FolderRecoveryGroup,
+  type FolderFileInspectionItem,
+  type RecoverySlotField
+} from '../lib/driveFolderRecovery';
+import { REVERSE_DRIVE_SLOT_OPTIONS } from '../lib/reverseDriveSync';
+import { fetchDriveKtpPreview, type DriveFilePreviewResult } from '../lib/ktpOcr';
 
 interface DriveFolderSyncModalProps {
   isOpen: boolean;
@@ -92,6 +109,36 @@ export default function DriveFolderSyncModal({
   const [moveTargetSpan, setMoveTargetSpan] = useState<string>('__KEEP_RECORD_SPAN__');
   const [moveCustomSpan, setMoveCustomSpan] = useState<string>('');
   const [moveUpdateDbFields, setMoveUpdateDbFields] = useState<boolean>(true);
+
+  // Admin-only Duplicate ID & Mixed Files Recovery panel state
+  const [showRecoveryPanel, setShowRecoveryPanel] = useState<boolean>(false);
+  const [recoveryPlans, setRecoveryPlans] = useState<FolderRecoveryGroup[] | null>(null);
+  const [recoveryTargetParcelKey, setRecoveryTargetParcelKey] = useState<string>('');
+  const [recoveryCustomFolderInput, setRecoveryCustomFolderInput] = useState<string>('');
+  const [renameMovedFilesToTarget, setRenameMovedFilesToTarget] = useState<boolean>(true);
+
+  // Inline File Preview Lightbox state for Recovery Inspection
+  const [recoveryPreviewFile, setRecoveryPreviewFile] = useState<FolderFileInspectionItem | null>(null);
+  const [recoveryPreviewMedia, setRecoveryPreviewMedia] = useState<DriveFilePreviewResult | null>(null);
+  const [isLoadingRecoveryPreview, setIsLoadingRecoveryPreview] = useState<boolean>(false);
+  const [recoveryPreviewError, setRecoveryPreviewError] = useState<string | null>(null);
+  const [recoveryPreviewZoom, setRecoveryPreviewZoom] = useState<number>(1);
+  const [recoveryPreviewRotate, setRecoveryPreviewRotate] = useState<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (recoveryPreviewMedia?.shouldRevoke && recoveryPreviewMedia.imageUrl) {
+        try { URL.revokeObjectURL(recoveryPreviewMedia.imageUrl); } catch {}
+      }
+    };
+  }, [recoveryPreviewMedia]);
+
+  // Instant 0-API detection of duplicate/shared DRIVE_FOLDER_ID across all project records
+  const duplicateIdGroups = useMemo(() => findDuplicateDriveFolderIdGroups(records), [records]);
+  const duplicateFolderIdSet = useMemo(
+    () => new Set<string>(duplicateIdGroups.map(g => g.folderId)),
+    [duplicateIdGroups]
+  );
 
   // Checkbox selection state (stores record key from getRecordUniqueKey)
   const [selectedCodes, setSelectedCodes] = useState<Set<string>>(() => {
@@ -589,6 +636,228 @@ export default function DriveFolderSyncModal({
     }
   };
 
+  // --- RECOVERY HANDLERS: INSPECT & SPLIT MIXED FOLDERS / DUPLICATE DRIVE_FOLDER_ID ---
+  const handleInspectRecoveryFolders = async (
+    targetFolderIds: string[],
+    options?: { onlyMixedOrDuplicate?: boolean; emptyResultMsg?: string }
+  ) => {
+    setFeedback(null);
+    if (targetFolderIds.length === 0) {
+      setFeedback({
+        type: 'warning',
+        message: 'Tidak ada folder Drive target yang dipilih untuk diperiksa.'
+      });
+      return;
+    }
+
+    const token = await ensureValidGoogleToken();
+    if (!token) return;
+
+    setIsProcessing(true);
+    setProgressInfo({
+      current: 0,
+      total: targetFolderIds.length,
+      message: 'Memeriksa isi folder Google Drive & mencocokkan nama/link file terhadap bidang...'
+    });
+
+    try {
+      const inspected = await inspectFoldersForRecovery({
+        accessToken: token,
+        allRecords: records,
+        targetFolderIds,
+        onlyMixedOrDuplicate: options?.onlyMixedOrDuplicate,
+        onProgress: (current, total, message) => {
+          setProgressInfo({ current, total, message });
+        }
+      });
+
+      setRecoveryPlans(inspected);
+      if (inspected.length === 0) {
+        setFeedback({
+          type: 'success',
+          message:
+            options?.emptyResultMsg ||
+            'Tidak ditemukan folder dengan ID kembar maupun file milik bidang lain yang tercampur.'
+        });
+      } else {
+        const dupCount = inspected.filter(g => g.hasDuplicateDbId).length;
+        const mixedFileTotal = inspected.reduce((sum, g) => sum + g.foreignFileCount, 0);
+        setFeedback({
+          type: dupCount > 0 || mixedFileTotal > 0 ? 'warning' : 'success',
+          message: `Pindai Selesai: Ditemukan ${inspected.length} folder (${dupCount} dengan ID Drive kembar di DB, ${mixedFileTotal} file terindikasi milik bidang lain). Silakan cek & tentukan bidang tujuan di bawah lalu klik Eksekusi Pisah.`
+        });
+      }
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'Gagal memeriksa isi folder Google Drive.'
+      });
+    } finally {
+      setIsProcessing(false);
+      setProgressInfo(null);
+    }
+  };
+
+  const handleOpenRecoveryPreview = async (file: FolderFileInspectionItem) => {
+    const token = await ensureValidGoogleToken();
+    if (!token) return;
+
+    if (recoveryPreviewMedia?.shouldRevoke && recoveryPreviewMedia.imageUrl) {
+      try { URL.revokeObjectURL(recoveryPreviewMedia.imageUrl); } catch {}
+    }
+
+    setRecoveryPreviewFile(file);
+    setRecoveryPreviewMedia(null);
+    setRecoveryPreviewError(null);
+    setRecoveryPreviewZoom(1);
+    setRecoveryPreviewRotate(0);
+    setIsLoadingRecoveryPreview(true);
+
+    try {
+      const previewRes = await fetchDriveKtpPreview(token, file.webViewLink || file.fileId);
+      setRecoveryPreviewMedia(previewRes);
+    } catch (err: any) {
+      setRecoveryPreviewError(err?.message || 'Gagal memuat pratinjau file dari Google Drive.');
+    } finally {
+      setIsLoadingRecoveryPreview(false);
+    }
+  };
+
+  const updateRecoveryPlanPrimary = (folderId: string, newPrimaryKey: string) => {
+    setRecoveryPlans(prev =>
+      prev
+        ? prev.map(plan => {
+            if (plan.folderId !== folderId) return plan;
+            const sharingKeys = plan.sharingRecords.map(r => getRecordUniqueKey(r));
+            const nextNeedingNew = sharingKeys.filter(k => k !== newPrimaryKey);
+            const nextFiles = plan.files.map(f => {
+              const targetKey = f.targetRecordKey || newPrimaryKey;
+              const isForeignTarget = targetKey !== newPrimaryKey;
+              if (f.detectedRecordKey) {
+                return {
+                  ...f,
+                  shouldMove: f.detectedRecordKey !== newPrimaryKey,
+                  matchStatus: f.detectedRecordKey === newPrimaryKey ? ('MATCH_PRIMARY' as const) : ('FOREIGN_PARCEL' as const)
+                };
+              }
+              return {
+                ...f,
+                shouldMove: isForeignTarget
+              };
+            });
+            return {
+              ...plan,
+              primaryRecordKey: newPrimaryKey,
+              recordsNeedingNewFolderKeys: nextNeedingNew,
+              files: nextFiles
+            };
+          })
+        : null
+    );
+  };
+
+  const updateRecoveryFileItem = (
+    folderId: string,
+    fileId: string,
+    patch: Partial<Pick<FolderFileInspectionItem, 'shouldMove' | 'targetRecordKey' | 'selectedSlot'>>
+  ) => {
+    setRecoveryPlans(prev =>
+      prev
+        ? prev.map(plan => {
+            if (plan.folderId !== folderId) return plan;
+            return {
+              ...plan,
+              files: plan.files.map(f => (f.fileId === fileId ? { ...f, ...patch } : f))
+            };
+          })
+        : null
+    );
+  };
+
+  const handleExecuteRecoverySeparation = async () => {
+    if (!recoveryPlans || recoveryPlans.length === 0) return;
+
+    const newFoldersNeeded = recoveryPlans.reduce((sum, p) => {
+      const targetKeys = new Set<string>(p.recordsNeedingNewFolderKeys);
+      p.files.forEach(f => {
+        if (f.shouldMove && f.targetRecordKey && f.targetRecordKey !== p.primaryRecordKey) {
+          const rec = p.candidateRecords.find(c => getRecordUniqueKey(c) === f.targetRecordKey);
+          const id = rec ? extractDriveFolderId(rec.DRIVE_FOLDER_ID || '') : '';
+          if (!id || id === p.folderId) targetKeys.add(f.targetRecordKey);
+        }
+      });
+      return sum + targetKeys.size;
+    }, 0);
+    const totalMoveCount = recoveryPlans.reduce(
+      (sum, p) => sum + p.files.filter(f => f.shouldMove && f.targetRecordKey && f.targetRecordKey !== p.primaryRecordKey).length,
+      0
+    );
+
+    if (newFoldersNeeded === 0 && totalMoveCount === 0) {
+      setFeedback({
+        type: 'warning',
+        message: 'Tidak ada file yang dicentang untuk dipindah maupun ID folder kembar yang perlu dibuatkan ID baru.'
+      });
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Eksekusi Pemisahan Folder & ID Drive?\n` +
+        `• Buat Folder & ID Drive Baru yang Unik: ${newFoldersNeeded} bidang\n` +
+        `• Pindahkan File Tercampur ke Bidang Tujuan: ${totalMoveCount} file\n` +
+        `• Sesuaikan Nama File dengan Pemilik Tujuan: ${renameMovedFilesToTarget ? 'YA' : 'TIDAK'}\n\n` +
+        `Tidak ada file yang dihapus — seluruh link di Database & Spreadsheet akan ikut disinkronkan.`
+    );
+    if (!confirmed) return;
+
+    setFeedback(null);
+    const token = await ensureValidGoogleToken();
+    if (!token) return;
+
+    setIsProcessing(true);
+    setProgressInfo({
+      current: 0,
+      total: Math.max(1, newFoldersNeeded + totalMoveCount),
+      message: 'Membuat folder Drive baru & memindahkan file tercampur...'
+    });
+
+    try {
+      const res = await executeMixedFolderSeparation({
+        accessToken: token,
+        uploadsFolderId,
+        allRecords: records,
+        plans: recoveryPlans,
+        renameMovedFilesToTarget,
+        onProgress: (current, total, message) => {
+          setProgressInfo({ current, total, message });
+        }
+      });
+
+      const summaryLog = `[Admin Pemisahan Folder & ID Kembar] ${res.newFoldersCreated} folder/ID Drive baru dibuat, ${res.filesMovedCount} file dipindahkan ke bidang tujuan, ${res.linksUpdatedCount} kolom link & ${res.renamedFoldersCount} nama folder diperbarui${res.failedActions.length > 0 ? ` (${res.failedActions.length} gagal)` : ''}.`;
+
+      setProgressInfo({
+        current: 1,
+        total: 1,
+        message: 'Menyimpan ID Drive & link berkas terbaru ke Google Spreadsheet & Firestore...'
+      });
+      await onSaveUpdatedRecords(res.updatedFullRecords, summaryLog);
+
+      setRecoveryPlans(null);
+      setFeedback({
+        type: res.failedActions.length > 0 ? 'warning' : 'success',
+        message: `Pemisahan Selesai! ${res.newFoldersCreated} folder & ID Drive baru dibuat, ${res.filesMovedCount} file berhasil dipindahkan ke bidang masing-masing, dan ${res.linksUpdatedCount} link berkas di DB telah diperbarui.${res.failedActions.length > 0 ? ` Catatan kendala: ${res.failedActions.slice(0, 2).join(' | ')}` : ''}`
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'Gagal mengeksekusi pemisahan folder.'
+      });
+    } finally {
+      setIsProcessing(false);
+      setProgressInfo(null);
+    }
+  };
+
   // Refresh Google OAuth token with full Drive scope if existing folders showed BROKEN_LINK
   const handleRefreshFullDriveScope = async () => {
     if (!onRequestGoogleAuth) return;
@@ -823,6 +1092,28 @@ export default function DriveFolderSyncModal({
 
             {/* Statistik Cakupan & 2 Tombol Utama */}
             <div className="lg:col-span-7 flex flex-col justify-between gap-3 border-t lg:border-t-0 lg:border-l border-white/10 pt-3 lg:pt-0 lg:pl-4">
+              {duplicateIdGroups.length > 0 && (
+                <div className="p-2.5 bg-rose-500/15 border border-rose-500/40 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 text-rose-200 font-bold">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>
+                      Terdeteksi <strong>{duplicateIdGroups.length}</strong> ID Folder Drive kembar dipakai bersama di Database (indikasi bekas Pecah Bidang)!
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => {
+                      setShowRecoveryPanel(true);
+                      handleInspectRecoveryFolders(duplicateIdGroups.map(g => g.folderId));
+                    }}
+                    className="px-3 py-1 bg-rose-500 hover:bg-rose-400 text-white font-black rounded-lg text-[11px] shrink-0 cursor-pointer"
+                  >
+                    Cek &amp; Pisah ID Kembar
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div className="bg-slate-900/90 border border-white/10 rounded-xl p-2.5">
                   <span className="text-[10px] font-bold text-slate-400 uppercase block">Total Cakupan</span>
@@ -846,13 +1137,13 @@ export default function DriveFolderSyncModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                 {/* Tombol 1: Cek & Pindai Struktur Drive */}
                 <button
                   type="button"
                   disabled={isProcessing || scopeStats.total === 0}
                   onClick={() => handleRunFolderAudit()}
-                  className="px-3.5 py-3 bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 disabled:opacity-50 text-emerald-300 font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  className="px-3 py-3 bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 disabled:opacity-50 text-emerald-300 font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Search className="w-4 h-4 shrink-0" />
                   <span>1. Pindai Drive ({scopeStats.total})</span>
@@ -863,7 +1154,7 @@ export default function DriveFolderSyncModal({
                   type="button"
                   disabled={isProcessing || selectedCodes.size === 0}
                   onClick={() => handleExecuteWorkflowBatch()}
-                  className="px-3.5 py-3 bg-gradient-to-r from-amber-500 to-emerald-500 hover:from-amber-400 hover:to-emerald-400 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition-all shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 cursor-pointer"
+                  className="px-3 py-3 bg-gradient-to-r from-amber-500 to-emerald-500 hover:from-amber-400 hover:to-emerald-400 disabled:opacity-50 text-slate-950 font-black text-xs rounded-xl transition-all shadow-lg shadow-amber-500/20 flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4 shrink-0" />
                   <span>2. Proses Batch ({selectedCodes.size})</span>
@@ -873,8 +1164,11 @@ export default function DriveFolderSyncModal({
                 <button
                   type="button"
                   disabled={isProcessing}
-                  onClick={() => setShowMovePanel(prev => !prev)}
-                  className={`px-3.5 py-3 border font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                  onClick={() => {
+                    setShowMovePanel(prev => !prev);
+                    setShowRecoveryPanel(false);
+                  }}
+                  className={`px-3 py-3 border font-black text-xs rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer ${
                     showMovePanel
                       ? 'bg-indigo-500 text-white border-indigo-300 shadow-lg shadow-indigo-500/30'
                       : 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border-indigo-400/40'
@@ -883,6 +1177,30 @@ export default function DriveFolderSyncModal({
                 >
                   <FolderInput className="w-4 h-4 shrink-0" />
                   <span>3. Pindah Folder ({selectedCodes.size})</span>
+                </button>
+
+                {/* Tombol 4: Panel Pisah File Tercampur & Buat ID Drive Baru */}
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => {
+                    setShowRecoveryPanel(prev => !prev);
+                    setShowMovePanel(false);
+                  }}
+                  className={`px-3 py-3 border font-black text-xs rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer relative ${
+                    showRecoveryPanel
+                      ? 'bg-rose-500 text-white border-rose-300 shadow-lg shadow-rose-500/30'
+                      : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border-rose-400/40'
+                  }`}
+                  title="Pisahkan file yang tercampur di satu folder & buatkan Folder + ID Drive baru jika ada bidang berbagi ID yang sama"
+                >
+                  <Scissors className="w-4 h-4 shrink-0" />
+                  <span>4. Pisah ID &amp; File</span>
+                  {duplicateIdGroups.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black leading-none">
+                      {duplicateIdGroups.length}
+                    </span>
+                  )}
                 </button>
               </div>
             </div>
@@ -1107,6 +1425,385 @@ export default function DriveFolderSyncModal({
                   <span>Eksekusi Pindahkan Folder ({selectedCodes.size})</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* PANEL 4: PEMISAHAN FILE TERCAMPUR & PERBAIKAN ID DRIVE KEMBAR */}
+          {showRecoveryPanel && (
+            <div className="bg-rose-950/30 border border-rose-500/40 rounded-2xl p-4 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-rose-400/20 pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-400/40 flex items-center justify-center text-rose-300 shrink-0">
+                    <Scissors className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-sm font-black text-white">Alat Pemisah File Tercampur &amp; ID Folder Drive Kembar</h3>
+                      <span className="px-2 py-0.5 rounded-md bg-rose-500 text-white text-[9px] font-black uppercase tracking-wider">
+                        Pemulihan Pecah Bidang
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-rose-100/80 mt-0.5">
+                      Mendeteksi bidang yang berbagi <code className="text-amber-300">DRIVE_FOLDER_ID</code> yang sama, memindai isi folder untuk mencari file pemilik lain yang sempat tergabung, membuatkan Folder &amp; ID Drive baru yang unik, dan memindahkan file secara aman tanpa upload ulang.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => setShowRecoveryPanel(false)}
+                  className="self-start sm:self-center px-2.5 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-800 text-slate-300 text-[11px] font-bold cursor-pointer"
+                >
+                  Tutup Alat Pemisah
+                </button>
+              </div>
+
+              {/* 3 Mode Pemindaian Recovery */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                {/* Mode A: Cek ID Folder Kembar di DB */}
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3 flex flex-col justify-between gap-2.5">
+                  <div>
+                    <div className="text-xs font-black text-rose-300 flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>1. ID Drive Kembar di DB</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {duplicateIdGroups.length > 0
+                        ? `Ditemukan ${duplicateIdGroups.length} ID folder yang dipakai bersama oleh ${duplicateIdGroups.reduce((s, g) => s + g.records.length, 0)} baris bidang di proyek ini.`
+                        : 'Saat ini tidak ada DRIVE_FOLDER_ID kembar di kolom Database (0 bentrok ID).'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isProcessing || duplicateIdGroups.length === 0}
+                    onClick={() => handleInspectRecoveryFolders(duplicateIdGroups.map(g => g.folderId))}
+                    className="w-full py-2 px-3 bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black text-xs rounded-lg cursor-pointer flex items-center justify-center gap-1.5"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>Pindai {duplicateIdGroups.length} ID Kembar</span>
+                  </button>
+                </div>
+
+                {/* Mode B: Pindai Semua Folder di Desa/Span Filter untuk Cari File Tercampur */}
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3 flex flex-col justify-between gap-2.5">
+                  <div>
+                    <div className="text-xs font-black text-amber-300 flex items-center gap-1.5">
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>2. Cari File Tercampur di Filter Ini</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Memindai isi seluruh folder pada cakupan <strong>{selectedDesa} / {selectedSpan}</strong> untuk menemukan folder yang terindikasi berisi file pemilik lain (mis. akibat pernah gabung duplikat).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isProcessing || scopeStats.filledCount === 0}
+                    onClick={() => {
+                      const folderIds = scopedRecords
+                        .map(r => extractDriveFolderId(r.DRIVE_FOLDER_ID || ''))
+                        .filter(Boolean);
+                      handleInspectRecoveryFolders(folderIds, {
+                        onlyMixedOrDuplicate: true,
+                        emptyResultMsg: `Seluruh ${folderIds.length} folder pada cakupan ${selectedDesa} / ${selectedSpan} bersih (tidak ditemukan ID kembar maupun file milik bidang lain yang tercampur).`
+                      });
+                    }}
+                    className="w-full py-2 px-3 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-black text-xs rounded-lg cursor-pointer flex items-center justify-center gap-1.5"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>Pindai {scopeStats.filledCount} Folder di Filter</span>
+                  </button>
+                </div>
+
+                {/* Mode C: Pilih Bidang / Paste ID Folder Drive Tertentu */}
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3 flex flex-col justify-between gap-2">
+                  <div className="text-xs font-black text-emerald-300 flex items-center gap-1.5">
+                    <FolderSync className="w-3.5 h-3.5" />
+                    <span>3. Cek Folder / Bidang Tertentu</span>
+                  </div>
+                  <select
+                    value={recoveryTargetParcelKey}
+                    disabled={isProcessing}
+                    onChange={(e) => {
+                      setRecoveryTargetParcelKey(e.target.value);
+                      const rec = records.find(r => getRecordUniqueKey(r) === e.target.value);
+                      if (rec?.DRIVE_FOLDER_ID) {
+                        setRecoveryCustomFolderInput(rec.DRIVE_FOLDER_ID);
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-white/15 rounded-lg text-[11px] font-bold text-white"
+                  >
+                    <option value="">-- Pilih Bidang di {selectedDesa} --</option>
+                    {scopedRecords
+                      .filter(r => extractDriveFolderId(r.DRIVE_FOLDER_ID || ''))
+                      .map(r => (
+                        <option key={getRecordUniqueKey(r)} value={getRecordUniqueKey(r)}>
+                          {r.DESA} · {r.SPAN} · No.{r.NOBID} — {r.NAMA || '(Tanpa Nama)'}
+                        </option>
+                      ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={recoveryCustomFolderInput}
+                    disabled={isProcessing}
+                    onChange={(e) => setRecoveryCustomFolderInput(e.target.value)}
+                    placeholder="Atau tempel ID / Link Folder Drive tertentu..."
+                    className="w-full px-2.5 py-1.5 bg-slate-900 border border-white/15 rounded-lg text-[11px] text-white placeholder:text-slate-500 font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={isProcessing || !extractDriveFolderId(recoveryCustomFolderInput)}
+                    onClick={() => handleInspectRecoveryFolders([recoveryCustomFolderInput])}
+                    className="w-full py-2 px-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black text-xs rounded-lg cursor-pointer flex items-center justify-center gap-1.5"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    <span>Periksa Isi Folder Ini</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Hasil Pindai & Penyesuaian Pemisahan */}
+              {recoveryPlans && recoveryPlans.length > 0 && (
+                <div className="space-y-3 pt-2 border-t border-rose-400/20">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/80 border border-white/10 rounded-xl p-3">
+                    <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={renameMovedFilesToTarget}
+                        disabled={isProcessing}
+                        onChange={(e) => setRenameMovedFilesToTarget(e.target.checked)}
+                        className="rounded border-slate-600 text-rose-500 focus:ring-rose-500"
+                      />
+                      <span>
+                        Sesuaikan nama file yang dipindah ke format pemilik tujuan (<code className="text-emerald-300">&lt;TAG&gt;_&lt;DESA&gt;_&lt;SPAN&gt;_&lt;NOBID&gt;_&lt;NAMA&gt;</code>)
+                      </span>
+                    </label>
+
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={handleExecuteRecoverySeparation}
+                      className="px-4 py-2.5 bg-gradient-to-r from-rose-500 to-amber-500 hover:from-rose-400 hover:to-amber-400 disabled:opacity-50 text-white font-black text-xs rounded-xl shadow-lg shadow-rose-500/25 flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                    >
+                      <Scissors className="w-4 h-4 shrink-0" />
+                      <span>Eksekusi Pisah File &amp; Buat ID Baru</span>
+                    </button>
+                  </div>
+
+                  {recoveryPlans.map(plan => {
+                    const primaryRec = plan.candidateRecords.find(c => getRecordUniqueKey(c) === plan.primaryRecordKey);
+                    return (
+                      <div key={plan.folderId} className="bg-slate-950/90 border border-white/15 rounded-xl overflow-hidden">
+                        {/* Plan Header */}
+                        <div className="p-3 bg-slate-900/95 border-b border-white/10 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono font-bold text-xs text-white">{plan.folderName}</span>
+                              {plan.hasDuplicateDbId && (
+                                <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[10px] font-black">
+                                  ID Kembar ({plan.sharingRecords.length} Bidang)
+                                </span>
+                              )}
+                              {plan.foreignFileCount > 0 && (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-black">
+                                  {plan.foreignFileCount} File Tercampur
+                                </span>
+                              )}
+                              <a
+                                href={`https://drive.google.com/drive/folders/${plan.folderId}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[10px] text-sky-300 hover:text-sky-200 underline font-mono"
+                              >
+                                <span>{plan.folderId}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            </div>
+
+                            {plan.sharingRecords.length > 0 && (
+                              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                                <span className="text-slate-400 font-semibold">Pemilik ID Folder Lama ini:</span>
+                                {plan.sharingRecords.map(sr => {
+                                  const sKey = getRecordUniqueKey(sr);
+                                  const isPrimary = sKey === plan.primaryRecordKey;
+                                  return (
+                                    <label
+                                      key={sKey}
+                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer transition-all ${
+                                        isPrimary
+                                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-bold'
+                                          : 'bg-rose-500/10 border-rose-400/30 text-rose-200 hover:border-rose-400'
+                                      }`}
+                                    >
+                                      <input
+                                        type="radio"
+                                        name={`primary_${plan.folderId}`}
+                                        checked={isPrimary}
+                                        disabled={isProcessing}
+                                        onChange={() => updateRecoveryPlanPrimary(plan.folderId, sKey)}
+                                      />
+                                      <span>
+                                        No.{sr.NOBID} {sr.NAMA || '(Tanpa Nama)'}
+                                      </span>
+                                      <span className="text-[9px] uppercase px-1 rounded bg-slate-900/80">
+                                        {isPrimary ? 'Pakai ID Lama' : 'Buat ID Baru'}
+                                      </span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* File Rows */}
+                        {plan.files.length === 0 ? (
+                          <div className="p-4 text-center text-[11px] text-slate-400">
+                            Folder ini kosong (tidak ada file di dalamnya). Jika ID Drive kembar, klik <strong>Eksekusi Pisah</strong> di atas untuk langsung membuatkan folder &amp; ID baru bagi bidang kedua.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                            <table className="w-full text-left text-[11px] border-collapse">
+                              <thead className="sticky top-0 bg-slate-900 text-slate-400 text-[10px] uppercase border-b border-white/10">
+                                <tr>
+                                  <th className="py-2 px-2.5 text-center w-14">Pindah</th>
+                                  <th className="py-2 px-2.5">Nama File &amp; Lokasi Sekarang</th>
+                                  <th className="py-2 px-2.5 text-center w-16">Intip</th>
+                                  <th className="py-2 px-2.5 min-w-[230px]">Bidang Tujuan</th>
+                                  <th className="py-2 px-2.5 min-w-[175px]">Slot / Kategori Berkas</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-white/5">
+                                {plan.files.map(file => {
+                                  const canMoveOut =
+                                    Boolean(file.targetRecordKey) && file.targetRecordKey !== plan.primaryRecordKey;
+                                  return (
+                                    <tr
+                                      key={file.fileId}
+                                      className={`${
+                                        file.shouldMove && canMoveOut
+                                          ? 'bg-amber-500/10'
+                                          : file.matchStatus === 'FOREIGN_PARCEL'
+                                          ? 'bg-rose-500/5'
+                                          : ''
+                                      } hover:bg-white/5`}
+                                    >
+                                      <td className="py-2 px-2.5 text-center">
+                                        <input
+                                          type="checkbox"
+                                          checked={file.shouldMove && canMoveOut}
+                                          disabled={isProcessing || !canMoveOut}
+                                          onChange={(e) =>
+                                            updateRecoveryFileItem(plan.folderId, file.fileId, {
+                                              shouldMove: e.target.checked
+                                            })
+                                          }
+                                          className="rounded border-slate-600 text-amber-500 focus:ring-amber-500 cursor-pointer"
+                                          title={
+                                            canMoveOut
+                                              ? 'Centang untuk memindahkan file ini ke bidang tujuan'
+                                              : 'Pilih Bidang Tujuan selain pemilik lama untuk mengaktifkan pindah file'
+                                          }
+                                        />
+                                      </td>
+                                      <td className="py-2 px-2.5">
+                                        <div className="font-mono font-bold text-slate-100 break-all">{file.name}</div>
+                                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px]">
+                                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-white/10">
+                                            {file.currentSubfolderName}
+                                          </span>
+                                          {file.isArchived && (
+                                            <span className="px-1.5 py-0.5 rounded bg-slate-700 text-amber-200 font-bold">
+                                              Arsip
+                                            </span>
+                                          )}
+                                          <span
+                                            className={`font-semibold ${
+                                              file.matchStatus === 'FOREIGN_PARCEL'
+                                                ? 'text-amber-300'
+                                                : file.matchStatus === 'MATCH_PRIMARY'
+                                                ? 'text-emerald-300'
+                                                : 'text-slate-400'
+                                            }`}
+                                          >
+                                            {file.matchReason}
+                                          </span>
+                                        </div>
+                                      </td>
+                                      <td className="py-2 px-2.5 text-center">
+                                        <button
+                                          type="button"
+                                          disabled={isProcessing}
+                                          onClick={() => handleOpenRecoveryPreview(file)}
+                                          className="px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/40 text-sky-200 border border-sky-400/30 inline-flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                                          title="Intip isi file langsung dari Drive sebelum dipindahkan"
+                                        >
+                                          <Eye className="w-3 h-3" />
+                                          <span>Intip</span>
+                                        </button>
+                                      </td>
+                                      <td className="py-2 px-2.5">
+                                        <select
+                                          value={file.targetRecordKey}
+                                          disabled={isProcessing}
+                                          onChange={(e) => {
+                                            const nextTarget = e.target.value;
+                                            updateRecoveryFileItem(plan.folderId, file.fileId, {
+                                              targetRecordKey: nextTarget,
+                                              shouldMove: Boolean(nextTarget) && nextTarget !== plan.primaryRecordKey
+                                            });
+                                          }}
+                                          className="w-full px-2 py-1.5 bg-slate-900 border border-white/15 rounded-lg text-[11px] font-bold text-white"
+                                        >
+                                          <option value="">-- Pilih Bidang Tujuan --</option>
+                                          {plan.candidateRecords.map(cand => {
+                                            const cKey = getRecordUniqueKey(cand);
+                                            const isPrim = cKey === plan.primaryRecordKey;
+                                            return (
+                                              <option key={cKey} value={cKey}>
+                                                {isPrim ? '✓ [Utama] ' : '➔ '}
+                                                No.{cand.NOBID} — {cand.NAMA || '(Tanpa Nama)'} ({cand.SPAN})
+                                              </option>
+                                            );
+                                          })}
+                                        </select>
+                                        {primaryRec && file.targetRecordKey === plan.primaryRecordKey && (
+                                          <div className="text-[10px] text-emerald-400/80 mt-0.5">
+                                            Tetap di folder No.{primaryRec.NOBID}
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-2.5">
+                                        <select
+                                          value={file.selectedSlot}
+                                          disabled={isProcessing}
+                                          onChange={(e) =>
+                                            updateRecoveryFileItem(plan.folderId, file.fileId, {
+                                              selectedSlot: e.target.value as RecoverySlotField
+                                            })
+                                          }
+                                          className="w-full px-2 py-1.5 bg-slate-900 border border-white/15 rounded-lg text-[11px] text-slate-200"
+                                        >
+                                          <option value="">(Pertahankan subfolder asal)</option>
+                                          <option value="FORM_INVENT">4. Form Invent (PDF Formulir)</option>
+                                          {REVERSE_DRIVE_SLOT_OPTIONS.map(opt => (
+                                            <option key={String(opt.field)} value={String(opt.field)}>
+                                              {opt.shortLabel} ({opt.subfolder.split('.')[0]})
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1442,6 +2139,12 @@ export default function DriveFolderSyncModal({
                             </td>
                             <td className="py-2.5 px-3 text-center whitespace-nowrap">
                               {renderStatusBadge(item)}
+                              {duplicateFolderIdSet.has(extractDriveFolderId(item.dbFolderValue || item.currentDriveFolderId || '')) && (
+                                <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[9px] font-black">
+                                  <KeyRound className="w-2.5 h-2.5" />
+                                  ID Kembar di DB
+                                </div>
+                              )}
                             </td>
                             <td
                               className="py-2.5 px-3 text-right whitespace-nowrap"
@@ -1499,6 +2202,99 @@ export default function DriveFolderSyncModal({
             Tutup Panel
           </button>
         </div>
+
+        {/* Lightbox Intip Berkas saat Recovery */}
+        {recoveryPreviewFile && (
+          <div
+            className="fixed inset-0 z-[130] bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4"
+            onClick={() => setRecoveryPreviewFile(null)}
+          >
+            <div
+              className="bg-slate-900 border border-white/15 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 bg-slate-950 border-b border-white/10 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-black text-white truncate">{recoveryPreviewFile.name}</div>
+                  <div className="text-[10px] text-slate-400">{recoveryPreviewFile.currentSubfolderName}</div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRecoveryPreviewZoom(z => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                    title="Perkecil"
+                  >
+                    <ZoomOut className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecoveryPreviewZoom(z => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                    title="Perbesar"
+                  >
+                    <ZoomIn className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecoveryPreviewRotate(r => (r + 90) % 360)}
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                    title="Putar 90°"
+                  >
+                    <RotateCw className="w-4 h-4" />
+                  </button>
+                  <a
+                    href={recoveryPreviewFile.webViewLink}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 text-[11px] font-bold inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Buka di Drive</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setRecoveryPreviewFile(null)}
+                    className="p-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/40 text-rose-200 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-auto bg-slate-950/80 flex items-center justify-center p-4 min-h-[380px]">
+                {isLoadingRecoveryPreview ? (
+                  <div className="flex flex-col items-center gap-2 text-slate-300 text-xs">
+                    <Loader2 className="w-6 h-6 animate-spin text-amber-400" />
+                    <span>Mengambil pratinjau berkas dari Google Drive...</span>
+                  </div>
+                ) : recoveryPreviewError ? (
+                  <div className="text-center space-y-2 text-xs text-rose-300">
+                    <FileText className="w-8 h-8 mx-auto text-rose-400" />
+                    <p>{recoveryPreviewError}</p>
+                  </div>
+                ) : recoveryPreviewMedia?.isPdf || recoveryPreviewFile.mimeType.includes('pdf') ? (
+                  <iframe
+                    src={recoveryPreviewMedia?.imageUrl}
+                    title={recoveryPreviewFile.name}
+                    className="w-full h-[68vh] rounded-xl bg-white"
+                  />
+                ) : recoveryPreviewMedia?.imageUrl ? (
+                  <img
+                    src={recoveryPreviewMedia.imageUrl}
+                    alt={recoveryPreviewFile.name}
+                    style={{
+                      transform: `scale(${recoveryPreviewZoom}) rotate(${recoveryPreviewRotate}deg)`,
+                      transition: 'transform 0.15s ease'
+                    }}
+                    className="max-h-[68vh] object-contain rounded-lg shadow-xl"
+                  />
+                ) : (
+                  <div className="text-xs text-slate-400">Pratinjau tidak tersedia, gunakan tombol Buka di Drive.</div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

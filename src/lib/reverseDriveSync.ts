@@ -121,7 +121,7 @@ interface RawDriveChild {
   modifiedTime?: string;
 }
 
-async function listDirectChildrenOfDriveFolder(
+export async function listDirectChildrenOfDriveFolder(
   accessToken: string,
   folderId: string
 ): Promise<RawDriveChild[]> {
@@ -564,12 +564,12 @@ export async function scanOrphanDriveFilesForRecords(
 /**
  * Move and/or rename a file in Google Drive in a single PATCH request.
  */
-async function moveAndRenameDriveFile(
+export async function moveAndRenameDriveFile(
   accessToken: string,
   fileId: string,
   currentParentId: string,
   targetFolderId: string,
-  newName: string
+  newName?: string
 ): Promise<boolean> {
   const params = new URLSearchParams({
     supportsAllDrives: 'true',
@@ -590,7 +590,7 @@ async function moveAndRenameDriveFile(
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ name: newName })
+      body: JSON.stringify(newName ? { name: newName } : {})
     },
     25000
   );
