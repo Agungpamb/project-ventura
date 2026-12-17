@@ -1971,7 +1971,7 @@ export default function DaftarNominatifPanel({
                                   <div className="space-y-0.5 leading-snug text-[10.5px]">
                                     {idRows.map((item, iIdx) => (
                                       <div key={iIdx} className="grid grid-cols-[106px_10px_1fr] items-start">
-                                        <span className="text-slate-400 [html.light_&]:!text-slate-700 font-medium whitespace-nowrap select-none">
+                                        <span className="text-slate-400 [html.light_&]:!text-slate-700 font-medium whitespace-nowrap select-text">
                                           {item.label}
                                         </span>
                                         <span
