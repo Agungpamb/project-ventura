@@ -1133,12 +1133,23 @@ export default function App() {
       }
     };
 
-    // Load default deployed files immediately on mount while waiting for Firestore snapshot
+    // Load default deployed files + local cached layers immediately on mount while waiting for Firestore snapshot
     loadDeployedDefaultGeoJSONs().then(defaults => {
-      if (isMounted && defaults.length > 0) {
+      if (!isMounted) return;
+      let localLayers: any[] = [];
+      try {
+        const parsed = JSON.parse(localStorage.getItem('local_geojson_layers') || '[]');
+        if (Array.isArray(parsed)) localLayers = parsed;
+      } catch {}
+      if (defaults.length > 0 || localLayers.length > 0) {
         setLoadedGeoJSONs(prev => {
           const map = new Map<string, any>();
           defaults.forEach(d => map.set(d.id, d));
+          localLayers.forEach(l => {
+            if (l?.id && Array.isArray(l?.data?.features) && l.data.features.length > 0) {
+              map.set(l.id, l);
+            }
+          });
           prev.forEach(p => map.set(p.id, p));
           return Array.from(map.values());
         });
@@ -3961,10 +3972,19 @@ export default function App() {
             updatedAt: nowIso
           };
 
-          syncStage = 'firestore';
-          await saveGeoJSONLayerToFirestore(savedLayer);
+          // Always keep fetched Drive GeoJSON in local cache & memory EVEN IF Firestore write fails/throttles!
           saveLayerToLocalStorage(savedLayer);
           newLayers.push(savedLayer);
+
+          syncStage = 'firestore';
+          try {
+            await saveGeoJSONLayerToFirestore(savedLayer);
+          } catch (fsErr) {
+            console.warn(`GeoJSON "${savedLayer.name}" berhasil dimuat dari Drive tetapi gagal disimpan ke Firestore:`, fsErr);
+            if (!silent) {
+              throw fsErr;
+            }
+          }
 
           // Clean up any legacy timestamp-suffixed duplicate documents for this project+type in Firestore
           for (const oldLayer of prevMatchingLayers) {
@@ -4045,15 +4065,16 @@ export default function App() {
     const syncKey = `${activeProj.id}::${cleanFolderId}`;
     const lastChecked = lastDriveGeoCheckRef.current[syncKey] || 0;
     const COOLDOWN_MS = 60 * 1000; // Check Drive modifiedTime at most once per minute per project+folder
+    const hasNoLayersLoaded = activeProjectGeoJSONs.length === 0;
 
-    if (Date.now() - lastChecked < COOLDOWN_MS) return;
+    if (!hasNoLayersLoaded && Date.now() - lastChecked < COOLDOWN_MS) return;
 
     const timer = setTimeout(() => {
-      void handleSyncDriveGeoJSON(activeProj, cleanFolderId, { silent: true, force: false });
-    }, 800);
+      void handleSyncDriveGeoJSON(activeProj, cleanFolderId, { silent: true, force: hasNoLayersLoaded });
+    }, hasNoLayersLoaded ? 250 : 800);
 
     return () => clearTimeout(timer);
-  }, [activeProjectId, token, projects, firestoreGeoJsonReady]);
+  }, [activeProjectId, token, projects, firestoreGeoJsonReady, activeProjectGeoJSONs.length]);
 
   const [isAutoCreatingSheet, setIsAutoCreatingSheet] = useState(false);
 
@@ -6486,7 +6507,8 @@ export default function App() {
                 )}
 
                 {activeMenu === 'map_span' && (
-                  <PetaBidangTanah 
+                  <PetaBidangTanah
+                    key={activeProjectId}
                     records={scopedRecords} 
                     loadedGeoJSONs={activeProjectGeoJSONs}
                     role={role} 
@@ -6494,6 +6516,13 @@ export default function App() {
                     activeProjectId={activeProjectId}
                     accessToken={token || undefined}
                     userEmail={user?.email || undefined}
+                    isSyncingGeoJSON={isSyncingDriveGeoJSON === activeProjectId}
+                    onSyncGeoJSON={async () => {
+                      const activeProj = projects.find(p => p.id === activeProjectId);
+                      if (activeProj) {
+                        await handleSyncDriveGeoJSON(activeProj, activeProj.geojsonFolderId, { silent: false, force: true });
+                      }
+                    }}
                     onNavigateToInput={canEditLahan ? (rec) => {
                       setSelectedRecordForEdit(rec);
                       setActiveMenu('input');

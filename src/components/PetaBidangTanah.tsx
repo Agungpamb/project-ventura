@@ -50,6 +50,8 @@ interface PetaBidangTanahProps {
   activeProjectId?: string;
   accessToken?: string;
   userEmail?: string;
+  isSyncingGeoJSON?: boolean;
+  onSyncGeoJSON?: () => Promise<void>;
   onNavigateToInput?: (record: LandRecord) => void;
   onDeleteRecord?: (record: LandRecord, adjustNextParcels: boolean) => Promise<void>;
 }
@@ -455,6 +457,8 @@ export default function PetaBidangTanah({
   activeProjectId,
   accessToken,
   userEmail,
+  isSyncingGeoJSON = false,
+  onSyncGeoJSON,
   onNavigateToInput,
   onDeleteRecord
 }: PetaBidangTanahProps) {
@@ -1965,41 +1969,49 @@ export default function PetaBidangTanah({
 
       const nearbyOtherRings = otherDesaBidangRings.filter(ringNearRef);
       const nearbyActiveRings = activeBidangRings.filter(ringNearRef);
-      const corridorLines = buildDissolvedCorridorLines(nearbyOtherRings, nearbyActiveRings);
 
-      if (corridorLines.length > 0) {
-        const corridorGeoJson: any = {
-          type: 'Feature',
-          properties: { kind: 'koridor_row_other_desa' },
-          geometry: {
-            type: 'MultiLineString',
-            coordinates: corridorLines
+      try {
+        const corridorLines =
+          nearbyOtherRings.length > 0 && nearbyOtherRings.length <= 140
+            ? buildDissolvedCorridorLines(nearbyOtherRings, nearbyActiveRings)
+            : nearbyOtherRings.map(ring => (ring.length > 2 ? [...ring, ring[0]] : ring));
+
+        if (corridorLines.length > 0) {
+          const corridorGeoJson: any = {
+            type: 'Feature',
+            properties: { kind: 'koridor_row_other_desa' },
+            geometry: {
+              type: 'MultiLineString',
+              coordinates: corridorLines
+            }
+          };
+
+          const topCorridorLayer = L.geoJSON(corridorGeoJson, {
+            interactive: false,
+            style: () => ({
+              color: '#111827',
+              weight: 1.1,
+              opacity: 0.95
+            })
+          }).addTo(topLayerGroup);
+          if (typeof (topCorridorLayer as any).bringToBack === 'function') {
+            (topCorridorLayer as any).bringToBack();
           }
-        };
 
-        const topCorridorLayer = L.geoJSON(corridorGeoJson, {
-          interactive: false,
-          style: () => ({
-            color: '#111827',
-            weight: 1.1,
-            opacity: 0.95
-          })
-        }).addTo(topLayerGroup);
-        if (typeof (topCorridorLayer as any).bringToBack === 'function') {
-          (topCorridorLayer as any).bringToBack();
+          const bottomCorridorLayer = L.geoJSON(corridorGeoJson, {
+            interactive: false,
+            style: () => ({
+              color: '#e2e8f0',
+              weight: 1.25,
+              opacity: 0.9
+            })
+          }).addTo(bottomLayerGroup);
+          if (typeof (bottomCorridorLayer as any).bringToBack === 'function') {
+            (bottomCorridorLayer as any).bringToBack();
+          }
         }
-
-        const bottomCorridorLayer = L.geoJSON(corridorGeoJson, {
-          interactive: false,
-          style: () => ({
-            color: '#e2e8f0',
-            weight: 1.25,
-            opacity: 0.9
-          })
-        }).addTo(bottomLayerGroup);
-        if (typeof (bottomCorridorLayer as any).bringToBack === 'function') {
-          (bottomCorridorLayer as any).bringToBack();
-        }
+      } catch (corridorErr) {
+        console.warn('Koridor ROW desa sebelah dilewati karena error geometri:', corridorErr);
       }
     }
 
@@ -2553,6 +2565,49 @@ export default function PetaBidangTanah({
             </div>
           </div>
         </div>
+
+        {/* Diagnostic Banner when GeoJSON layers are still loading or missing for this project */}
+        {(isSyncingGeoJSON || loadedGeoJSONs.length === 0) && (
+          <div className="pt-2 border-t border-white/10">
+            <div
+              className={`rounded-xl px-4 py-3 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                isSyncingGeoJSON
+                  ? 'bg-sky-500/15 border-sky-500/35 text-sky-200'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {isSyncingGeoJSON ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0 mt-0.5 text-sky-300" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                )}
+                <div>
+                  <p className="font-extrabold">
+                    {isSyncingGeoJSON
+                      ? 'Sedang memuat & menyinkronkan layer GeoJSON dari Google Drive...'
+                      : 'Layer Peta GeoJSON untuk jalur ini belum termuat (0 layer aktif).'}
+                  </p>
+                  <p className="text-[11px] opacity-85 mt-0.5">
+                    {isSyncingGeoJSON
+                      ? 'Mohon tunggu sebentar, peta bidang & koordinat tower akan otomatis tampil begitu sinkronisasi selesai.'
+                      : 'Poligon bidang & titik tower diambil dari GeoJSON jalur ini. Klik tombol di kanan untuk menarik ulang dari folder GeoJSON Google Drive (atau pastikan Folder GeoJSON sudah diatur di Pengaturan Proyek).'}
+                  </p>
+                </div>
+              </div>
+              {onSyncGeoJSON && !isSyncingGeoJSON && (
+                <button
+                  type="button"
+                  onClick={() => void onSyncGeoJSON()}
+                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Muat / Sync GeoJSON dari Drive</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Kalkulasi Kemiringan Span Otomatis (Konversi WGS 1984 -> Proyeksi Meter UTM & Web Mercator) */}
         {spanSlopeDetails && (
