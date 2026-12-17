@@ -437,16 +437,301 @@ const ensureTopMapSvgHatchDefs = (map: L.Map | null) => {
   svg.insertBefore(defs, svg.firstChild);
 };
 
-const findPropCaseInsensitive = (props: any, keys: string[]) => {
+const findPropCaseInsensitive = (props: any, keys: string[], allowSubstring = false): string => {
   if (!props || typeof props !== 'object') return '';
   const propKeys = Object.keys(props);
   for (const k of keys) {
-    const match = propKeys.find(pk => pk.toLowerCase().trim() === k.toLowerCase());
+    const kLower = k.toLowerCase();
+    const match = propKeys.find(pk => pk.toLowerCase().trim() === kLower);
     if (match && props[match] !== undefined && props[match] !== null) {
-      return String(props[match]).trim();
+      const val = String(props[match]).trim();
+      if (val !== '') return val;
+    }
+  }
+  if (allowSubstring) {
+    for (const k of keys) {
+      const kLower = k.toLowerCase();
+      const match = propKeys.find(pk => pk.toLowerCase().trim().includes(kLower));
+      if (match && props[match] !== undefined && props[match] !== null) {
+        const val = String(props[match]).trim();
+        if (val !== '') return val;
+      }
     }
   }
   return '';
+};
+
+interface ParsedTowerToken {
+  canonicalId: string;
+  displayName: string;
+  sortNum: number;
+  suffix: string;
+}
+
+// Normalize any tower token e.g. "T.02", "T.2", "02", "2", "T.16A", "BP 53", "TOWER BP 53", "T.BP 53", "BP 53 (SUSP)", "GI Jelok"
+const normalizeTowerToken = (raw: any): ParsedTowerToken | null => {
+  if (raw === undefined || raw === null) return null;
+  let str = String(raw).trim();
+  if (!str) return null;
+
+  // Strip trailing parenthetical annotations like "(SUSP)", "(AA)", "(TENSION)"
+  str = str.replace(/\s*\([^)]*\)\s*$/, '').trim();
+  if (!str) return null;
+
+  // Check if Gardu Induk (GI)
+  if (/\bgi\b/i.test(str)) {
+    const cleanGi = str.replace(/\s+/g, ' ').trim();
+    const upperGi = cleanGi.toUpperCase();
+    const isStartGi = /jelok|awal|start/i.test(upperGi);
+    return {
+      canonicalId: 'GI_' + upperGi.replace(/[^A-Z0-9]/g, ''),
+      displayName: cleanGi.toUpperCase(),
+      sortNum: isStartGi ? 0 : 99999,
+      suffix: ''
+    };
+  }
+
+  // Strip leading generic tower words before a secondary prefix like "TOWER BP 53" or "T.BP 53" or "TWR BP-53"
+  const stripped = str.replace(/^(?:tower|twr|tapak|tpk|tiang|t)[\.\-_\s]+(?=[a-zA-Z]{1,5}[\.\-_\s]*\d)/i, '').trim();
+
+  // Match BP 53, BP.53, T.40, T02, Tower 15A, PB 12, or plain number 40
+  const m = stripped.match(/^(?:([a-zA-Z]{1,6})[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+  if (m) {
+    const rawPrefix = (m[1] || '').trim().toUpperCase();
+    // Reject non-tower labels like "DESA 1", "BIDANG 3", "RT 2", "RW 1", "BLOK 4"
+    if (rawPrefix && /^(DESA|KEL|BIDANG|PERSIL|LUAS|BLOK|RT|RW|NO|FID|ID|NOMOR|NOMER|JALAN|SUNGAI|SPAN)$/.test(rawPrefix)) {
+      return null;
+    }
+    const numVal = parseInt(m[2], 10);
+    const numStr = String(isNaN(numVal) ? 0 : numVal);
+    const suffix = (m[3] || '').toUpperCase();
+    const isGenericT = !rawPrefix || /^T(?:OWER|WR|PK|APAK|W)?$/i.test(rawPrefix);
+    const displayName = isGenericT ? `T.${numStr}${suffix}` : `${rawPrefix} ${numStr}${suffix}`;
+    return {
+      canonicalId: `T.${numStr}${suffix}`,
+      displayName,
+      sortNum: numVal,
+      suffix
+    };
+  }
+
+  return null;
+};
+
+// Parse selectedSpan (or compound CODE like "LABOY JAYA_BP 45 - BP 46_1") into [Tower Kecil (Left), Tower Besar (Right)]
+const parseSpanEndpoints = (spanStr: string): ParsedTowerToken[] => {
+  if (!spanStr) return [];
+  let target = String(spanStr).trim().replace(/^span\s+/i, '').trim();
+  if (!target) return [];
+
+  const primarySepRegex = /\s*(?:[-–—]|s\.?\s*\/?\s*d\.?|sampai|\bto\b|\bke\b)\s*/i;
+  if (primarySepRegex.test(target)) {
+    if (target.includes('_') || target.includes('/')) {
+      const segments = target.split(/[\/_]+/).map(s => s.trim()).filter(Boolean);
+      const spanSeg = segments.find(seg => primarySepRegex.test(seg));
+      if (spanSeg) target = spanSeg;
+    }
+    const parts = target.split(primarySepRegex).map(p => p.trim()).filter(Boolean);
+    if (parts.length === 2) {
+      const t1 = normalizeTowerToken(parts[0]);
+      let t2Raw = parts[1];
+      // Support shorthand like "BP 45 - 46" or "T.10 - 1" where right side omits prefix
+      const t2 = normalizeTowerToken(t2Raw);
+      if (t1 && t2 && t1.canonicalId !== t2.canonicalId) {
+        return [t1, t2].sort((a, b) => {
+          if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+          return a.suffix.localeCompare(b.suffix);
+        });
+      }
+    }
+  }
+
+  // Fallback for standalone 2-part span separated by "/" or "_" (e.g. "BP 45 / BP 46" or "BP45_BP46")
+  const altParts = target.split(/\s*[\/_]\s*/).map(p => p.trim()).filter(Boolean);
+  if (altParts.length === 2) {
+    const t1 = normalizeTowerToken(altParts[0]);
+    const t2 = normalizeTowerToken(altParts[1]);
+    if (t1 && t2 && t1.canonicalId !== t2.canonicalId) {
+      return [t1, t2].sort((a, b) => {
+        if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+        return a.suffix.localeCompare(b.suffix);
+      });
+    }
+  }
+
+  return [];
+};
+
+const extractDesaFromProps = (props: any, layer?: LoadedGeoJSON): string => {
+  if (!props || typeof props !== 'object') return '';
+  if (layer?.fieldMapping?.desa && props[layer.fieldMapping.desa] !== undefined && props[layer.fieldMapping.desa] !== null) {
+    const mapped = String(props[layer.fieldMapping.desa]).trim();
+    if (mapped) return mapped;
+  }
+
+  const direct = findPropCaseInsensitive(props, [
+    'desa', 'nama_desa', 'desa_kel', 'kel_desa', 'kelurahan', 'village', 'wadmkd', 'namobj_desa', 'ds'
+  ]);
+  if (direct) return direct;
+
+  // Substring match for keys containing desa/kelurahan/village (excluding batas/status/luas/kades/ttd/cap)
+  const propKeys = Object.keys(props);
+  const subKey = propKeys.find(pk => {
+    const low = pk.toLowerCase().trim();
+    return (low.includes('desa') || low.includes('kelurahan') || low.includes('village')) &&
+      !/batas|status|luas|kades|ttd|cap|link|kode|id/.test(low);
+  });
+  if (subKey && props[subKey] !== undefined && props[subKey] !== null) {
+    const val = String(props[subKey]).trim();
+    if (val) return val;
+  }
+
+  // Fallback: compound code like "LABOY JAYA_BP 45 - BP 46_1"
+  const driven = findPropCaseInsensitive(props, ['driven', 'code', 'id_unik', 'kode', 'ngene', 'key']);
+  if (driven && driven.includes('_')) {
+    const parts = driven.split('_').map(p => p.trim()).filter(Boolean);
+    if (parts.length >= 2 && !/^\d+$/.test(parts[0]) && parseSpanEndpoints(parts[0]).length === 0) {
+      return parts[0];
+    }
+  }
+  return '';
+};
+
+const extractSpanFromProps = (props: any, layer?: LoadedGeoJSON): string => {
+  if (!props || typeof props !== 'object') return '';
+  const candidates: string[] = [];
+  const pushVal = (v: any) => {
+    if (v === undefined || v === null) return;
+    const s = String(v).trim();
+    if (s && !candidates.includes(s)) candidates.push(s);
+  };
+
+  if (layer?.fieldMapping?.span) pushVal(props[layer.fieldMapping.span]);
+
+  const propKeys = Object.keys(props);
+  const directKeys = ['span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas', 'row', 'koridor', 'corridor'];
+  for (const k of directKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase().trim() === k);
+    if (exact) pushVal(props[exact]);
+  }
+  for (const k of directKeys) {
+    const partial = propKeys.find(pk => pk.toLowerCase().trim().includes(k) && !/luas|panjang|jarak|ket/.test(pk.toLowerCase()));
+    if (partial) pushVal(props[partial]);
+  }
+
+  // 1. Prefer any direct span candidate that parses into 2 valid tower endpoints
+  for (const c of candidates) {
+    const eps = parseSpanEndpoints(c);
+    if (eps.length >= 2) {
+      return `${eps[0].displayName} - ${eps[eps.length - 1].displayName}`;
+    }
+  }
+
+  // 2. Check compound fields (driven, code, id_unik, kode, ngene, jalur, tower) for an embedded 2-endpoint span
+  const compoundKeys = ['driven', 'code', 'id_unik', 'kode', 'ngene', 'key', 'jalur', 'tower'];
+  for (const k of compoundKeys) {
+    const matchKey = propKeys.find(pk => pk.toLowerCase().trim() === k || pk.toLowerCase().trim().includes(k));
+    if (!matchKey) continue;
+    const raw = String(props[matchKey] || '').trim();
+    if (!raw) continue;
+    const directEps = parseSpanEndpoints(raw);
+    if (directEps.length >= 2) {
+      return `${directEps[0].displayName} - ${directEps[directEps.length - 1].displayName}`;
+    }
+    const m = raw.match(/((?:[A-Za-z]{1,6}[\.\s]*)?\d+[A-Za-z]?\s*(?:[-–—]|s\.?d\.?|to|ke)\s*(?:[A-Za-z]{1,6}[\.\s]*)?\d+[A-Za-z]?)/i);
+    if (m?.[1]) {
+      const embEps = parseSpanEndpoints(m[1]);
+      if (embEps.length >= 2) {
+        return `${embEps[0].displayName} - ${embEps[embEps.length - 1].displayName}`;
+      }
+    }
+  }
+
+  // 3. Fallback: return first direct non-empty span candidate if any (avoiding long corridor names like "SUTT 150 KV...")
+  const nonCorridor = candidates.find(c => !/^sutt\b|^sutet\b|^kompensasi\b/i.test(c));
+  return nonCorridor || '';
+};
+
+const extractNobidFromProps = (props: any, layer?: LoadedGeoJSON): string => {
+  if (!props || typeof props !== 'object') return '';
+  if (layer?.fieldMapping?.nobid && props[layer.fieldMapping.nobid] !== undefined && props[layer.fieldMapping.nobid] !== null) {
+    const mapped = String(props[layer.fieldMapping.nobid]).trim();
+    if (mapped) return mapped;
+  }
+  const direct = findPropCaseInsensitive(props, [
+    'nobiddc', 'nobiddis', 'nobidis', 'nobid', 'no_bidang', 'no_persil', 'no_bid', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer'
+  ]);
+  if (direct) return direct;
+
+  const driven = findPropCaseInsensitive(props, ['driven', 'code', 'id_unik', 'kode']);
+  if (driven && driven.includes('_')) {
+    const parts = driven.split('_').map(p => p.trim()).filter(Boolean);
+    if (parts.length >= 3) return parts[parts.length - 1];
+  }
+  return '';
+};
+
+const extractTowerCandidates = (props: any, layer?: LoadedGeoJSON): string[] => {
+  if (!props || typeof props !== 'object') return [];
+  const candidates: string[] = [];
+  const pushVal = (v: any) => {
+    if (v === undefined || v === null) return;
+    const s = String(v).trim();
+    if (s && !candidates.includes(s)) candidates.push(s);
+  };
+
+  if (layer?.fieldMapping?.tower) {
+    pushVal(props[layer.fieldMapping.tower]);
+  }
+
+  const propKeys = Object.keys(props);
+  const explicitKeys = [
+    'towernumb', 'tower_numb', 'no_tower', 'tower_no', 'notower', 'id_tower',
+    'nomor_tower', 'kode_tower', 'tower_id', 'tower_name', 'nama_tower',
+    'no_twr', 'kode_twr', 'tower', 'twr'
+  ];
+  for (const k of explicitKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase().trim() === k);
+    if (exact) pushVal(props[exact]);
+  }
+  for (const k of explicitKeys) {
+    const partial = propKeys.find(
+      pk => pk.toLowerCase().trim().includes(k) && !/luas|tapak|jarak|tinggi|desa|kec|kab|span/i.test(pk)
+    );
+    if (partial) pushVal(props[partial]);
+  }
+
+  const secondaryKeys = [
+    'nomer', 'nomor', 'no', 'kode', 'code', 'label', 'titik', 'point', 'namobj', 'name', 'nama', 'keterangan', 'remark'
+  ];
+  for (const k of secondaryKeys) {
+    const exact = propKeys.find(pk => pk.toLowerCase().trim() === k);
+    if (exact) pushVal(props[exact]);
+  }
+
+  return candidates;
+};
+
+const getFeatureCentroidLngLat = (geom: any): { lng: number; lat: number } | null => {
+  if (!geom?.coordinates) return null;
+  let sumLng = 0;
+  let sumLat = 0;
+  let count = 0;
+  const walk = (c: any) => {
+    if (Array.isArray(c) && typeof c[0] === 'number' && typeof c[1] === 'number') {
+      const lng = Number(c[0]);
+      const lat = Number(c[1]);
+      if (Number.isFinite(lng) && Number.isFinite(lat)) {
+        sumLng += lng;
+        sumLat += lat;
+        count++;
+      }
+    } else if (Array.isArray(c)) {
+      for (let i = 0; i < c.length; i++) walk(c[i]);
+    }
+  };
+  walk(geom.coordinates);
+  return count > 0 ? { lng: sumLng / count, lat: sumLat / count } : null;
 };
 
 export default function PetaBidangTanah({
@@ -502,6 +787,12 @@ export default function PetaBidangTanah({
   const [currentScaleText, setCurrentScaleText] = useState<string>('1:700');
   const [isExportingPNG, setIsExportingPNG] = useState<boolean>(false);
   const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
+  const [renderMatchStats, setRenderMatchStats] = useState<{
+    matchedSpanCount: number;
+    matchedDesaCount: number;
+    totalFeatures: number;
+    cameraTier: 'span' | 'desa' | 'any_span' | 'all_geojson' | 'cog' | 'none';
+  }>({ matchedSpanCount: 0, matchedDesaCount: 0, totalFeatures: 0, cameraTier: 'none' });
 
   // Selected polygon / feature for navigation to Google Maps & details
   const [selectedFeature, setSelectedFeature] = useState<{
@@ -544,10 +835,8 @@ export default function PetaBidangTanah({
       if (!layer.data?.features) return;
       layer.data.features.forEach((f: any) => {
         const props = f.properties || {};
-        const d = layer.fieldMapping?.desa 
-          ? props[layer.fieldMapping.desa] 
-          : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan']);
-        if (d && String(d).trim()) set.add(String(d).trim().toUpperCase());
+        const d = extractDesaFromProps(props, layer);
+        if (d && isValidDesaName(d)) set.add(d.trim().toUpperCase());
       });
     });
     return Array.from(set).sort();
@@ -576,13 +865,9 @@ export default function PetaBidangTanah({
       if (!layer.data?.features) return;
       layer.data.features.forEach((f: any) => {
         const props = f.properties || {};
-        const d = layer.fieldMapping?.desa 
-          ? props[layer.fieldMapping.desa] 
-          : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan']);
+        const d = extractDesaFromProps(props, layer);
         if (normalizeDesa(d) === normSelDesa) {
-          const s = layer.fieldMapping?.span 
-            ? props[layer.fieldMapping.span] 
-            : findPropCaseInsensitive(props, ['span', 'section', 'jalur']);
+          const s = extractSpanFromProps(props, layer);
           if (s && String(s).trim()) set.add(String(s).trim().toUpperCase());
         }
       });
@@ -700,67 +985,106 @@ export default function PetaBidangTanah({
     return { x, y };
   };
 
-  // Normalize any tower token e.g. "T.02", "T.2", "02", "2", "T.16A", "GI Jelok", "GI Sanggarahan"
-  const normalizeTowerToken = (raw: any): { canonicalId: string; displayName: string; sortNum: number; suffix: string } | null => {
-    if (raw === undefined || raw === null) return null;
-    const str = String(raw).trim();
-    if (!str) return null;
+  // Build normalized CODE / ID_UNIK lookup for records in the currently active Desa + Span
+  const filteredRecordCodeSet = useMemo(() => {
+    const set = new Set<string>();
+    filteredRecords.forEach(r => {
+      const c1 = normalizeNoSpaces(r.CODE);
+      const c2 = normalizeNoSpaces(r.ID_UNIK);
+      if (c1) set.add(c1);
+      if (c2) set.add(c2);
+    });
+    return set;
+  }, [filteredRecords]);
 
-    // Check if Gardu Induk (GI)
-    if (/\bgi\b/i.test(str)) {
-      const cleanGi = str.replace(/\s+/g, ' ').trim();
-      const upperGi = cleanGi.toUpperCase();
-      // GI Jelok is at the start (Tower 0), GI Sanggarahan is at the end (Tower 9999)
-      const isStartGi = /jelok|awal|start/i.test(upperGi);
-      return {
-        canonicalId: 'GI_' + upperGi.replace(/[^A-Z0-9]/g, ''),
-        displayName: cleanGi.toUpperCase(),
-        sortNum: isStartGi ? 0 : 99999,
-        suffix: ''
-      };
-    }
+  // Build ordered consecutive tower segments from all loaded tower features so parcels without a SPAN column
+  // can still be matched geometrically to the active span (identical to ParcelInputPreviewMap)
+  const orderedTowerSegments = useMemo(() => {
+    const byId = new Map<
+      string,
+      { canonicalId: string; displayName: string; sortNum: number; suffix: string; merc: { x: number; y: number } }
+    >();
 
-    // Match BP 53, BP.53, T.40, T02, Tower 15A, PB 12, or plain number 40
-    const m = str.match(/^(?:(t(?:ower|wr|pk|apak)?|[a-zA-Z]{1,4})[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
-    if (m) {
-      const rawPrefix = (m[1] || '').trim().toUpperCase();
-      const numVal = parseInt(m[2], 10);
-      const numStr = String(isNaN(numVal) ? 0 : numVal);
-      const suffix = (m[3] || '').toUpperCase();
-      const isGenericT = !rawPrefix || /^T(?:OWER|WR|PK|APAK)?$/i.test(rawPrefix);
-      const displayName = isGenericT ? `T.${numStr}${suffix}` : `${rawPrefix} ${numStr}${suffix}`;
-      return {
-        canonicalId: `T.${numStr}${suffix}`,
-        displayName,
-        sortNum: numVal,
-        suffix
-      };
-    }
+    loadedGeoJSONs.forEach(layer => {
+      if (!layer?.data?.features) return;
+      const layerNameLower = (layer.name || '').toLowerCase();
+      const isLineTapakTower = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layerNameLower);
+      if (isLineTapakTower) return;
+      const isTowerLayer =
+        layer.type === 'tower' ||
+        /tower|tapak|tiang|titik|tw/i.test(layerNameLower) ||
+        /tower|tapak|tw/i.test(layer.id || '');
+      if (!isTowerLayer || (layer.type === 'bidang' && !isTowerLayer)) return;
 
-    return null;
-  };
+      layer.data.features.forEach((f: any) => {
+        const gType = f?.geometry?.type || '';
+        if (gType === 'LineString' || gType === 'MultiLineString') return;
+        const center = getFeatureCentroidLngLat(f.geometry);
+        if (!center) return;
+        const candidates = extractTowerCandidates(f.properties || {}, layer);
+        for (const rawVal of candidates) {
+          const tok = normalizeTowerToken(rawVal);
+          if (tok && !byId.has(tok.canonicalId)) {
+            byId.set(tok.canonicalId, {
+              ...tok,
+              merc: wgs84ToWebMercator(center.lat, center.lng)
+            });
+            break;
+          }
+        }
+      });
+    });
 
-  // Parse selectedSpan into [Tower Kecil (Left), Tower Besar (Right)]
-  const parseSpanEndpoints = (spanStr: string) => {
-    if (!spanStr) return [];
-    const cleaned = spanStr.replace(/^span\s+/i, '').trim();
-    const parts = cleaned
-      .split(/\s*(?:[-–—/]|s\/d|sampai|to)\s*/i)
-      .map(p => p.trim())
-      .filter(Boolean);
+    const sorted = Array.from(byId.values()).sort((a, b) => {
+      if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
+      return a.suffix.localeCompare(b.suffix);
+    });
 
-    const parsed = parts
-      .map(p => normalizeTowerToken(p))
-      .filter((item): item is NonNullable<ReturnType<typeof normalizeTowerToken>> => item !== null);
-
-    // Handle shorthand like "T.40-41" or "T.10-1"
-    if (parsed.length === 2) {
-      parsed.sort((a, b) => {
-        if (a.sortNum !== b.sortNum) return a.sortNum - b.sortNum;
-        return a.suffix.localeCompare(b.suffix);
+    const segments: Array<{
+      p1: { x: number; y: number };
+      p2: { x: number; y: number };
+      lenM: number;
+      normSpanKey: string;
+    }> = [];
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      const lenM = Math.hypot(b.merc.x - a.merc.x, b.merc.y - a.merc.y);
+      if (lenM < 15 || lenM > 5000) continue;
+      segments.push({
+        p1: a.merc,
+        p2: b.merc,
+        lenM,
+        normSpanKey: normalizeSpan(`${a.displayName} - ${b.displayName}`)
       });
     }
-    return parsed;
+    return segments;
+  }, [loadedGeoJSONs]);
+
+  const inferNormSpanFromGeometry = (geom: any): string => {
+    if (orderedTowerSegments.length === 0) return '';
+    const center = getFeatureCentroidLngLat(geom);
+    if (!center) return '';
+    const m = wgs84ToWebMercator(center.lat, center.lng);
+    let best: { score: number; normSpanKey: string } | null = null;
+    for (const seg of orderedTowerSegments) {
+      const dx = seg.p2.x - seg.p1.x;
+      const dy = seg.p2.y - seg.p1.y;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq < 1) continue;
+      const tRaw = ((m.x - seg.p1.x) * dx + (m.y - seg.p1.y) * dy) / lenSq;
+      if (tRaw < -0.15 || tRaw > 1.15) continue;
+      const t = Math.max(0, Math.min(1, tRaw));
+      const perpDistM = Math.hypot(m.x - (seg.p1.x + t * dx), m.y - (seg.p1.y + t * dy));
+      if (perpDistM > 350) continue;
+      const overshootPenalty =
+        tRaw < 0 ? Math.abs(tRaw) * seg.lenM * 2 : tRaw > 1 ? (tRaw - 1) * seg.lenM * 2 : 0;
+      const score = perpDistM + overshootPenalty;
+      if (!best || score < best.score) {
+        best = { score, normSpanKey: seg.normSpanKey };
+      }
+    }
+    return best?.normSpanKey || '';
   };
 
   // Base GeoJSON Rotation detection from GeoJSON features in selected Desa/Span
@@ -775,15 +1099,12 @@ export default function PetaBidangTanah({
       if (!layer.data?.features) continue;
       for (const f of layer.data.features) {
         const props = f.properties || {};
-        const d = layer.fieldMapping?.desa 
-          ? props[layer.fieldMapping.desa] 
-          : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan']);
-        const s = layer.fieldMapping?.span 
-          ? props[layer.fieldMapping.span] 
-          : findPropCaseInsensitive(props, ['span', 'section', 'jalur']);
+        const d = extractDesaFromProps(props, layer);
+        const s = extractSpanFromProps(props, layer);
+        const normS = normalizeSpan(s) || inferNormSpanFromGeometry(f.geometry);
 
-        if (normalizeDesa(d) === normSelDesa && (!normSelSpan || normalizeSpan(s) === normSelSpan)) {
-          const rotKey = layer.fieldMapping?.rotasi 
+        if (normalizeDesa(d) === normSelDesa && (!normSelSpan || normS === normSelSpan)) {
+          const rotKey = layer.fieldMapping?.rotasi
             ? props[layer.fieldMapping.rotasi]
             : findPropCaseInsensitive(props, ['rotasi', 'rotate', 'rotation', 'angle', 'sudut']);
           const rotNum = Number(rotKey);
@@ -794,29 +1115,17 @@ export default function PetaBidangTanah({
       }
     }
     return 0;
-  }, [loadedGeoJSONs, selectedDesa, selectedSpan]);
+  }, [loadedGeoJSONs, selectedDesa, selectedSpan, orderedTowerSegments]);
 
-  // Helper to extract clean Tower Name e.g. "T.70", "T.11A"
+  // Helper to extract clean Tower Name e.g. "T.70", "T.11A", "BP 53"
   const featPropsTower = (props: any, layer?: LoadedGeoJSON) => {
     if (!props) return 'Tower';
-    if (layer?.fieldMapping?.tower && props[layer.fieldMapping.tower]) {
-      const tok = normalizeTowerToken(props[layer.fieldMapping.tower]);
+    const candidates = extractTowerCandidates(props, layer);
+    for (const rawVal of candidates) {
+      const tok = normalizeTowerToken(rawVal);
       if (tok) return tok.displayName;
     }
-    const primaryVal = findPropCaseInsensitive(props, [
-      'towernumb', 'tower_numb', 'tower', 'no_tower', 'id_tower', 'nomor_tower', 'tower_no', 'nama', 'namobj', 'name', 'label'
-    ]);
-    if (primaryVal) {
-      const tok = normalizeTowerToken(primaryVal);
-      if (tok) return tok.displayName;
-      return String(primaryVal).trim();
-    }
-    const nomerVal = findPropCaseInsensitive(props, ['nomer', 'nomor', 'no']);
-    if (nomerVal) {
-      const tok = normalizeTowerToken(nomerVal);
-      if (tok) return tok.displayName;
-    }
-    return 'Tower';
+    return candidates[0] || 'Tower';
   };
 
   // Extract Tower Coordinates (WGS84 Lng/Lat + UTM Easting X / Northing Y) strictly for towers in current active span,
@@ -837,20 +1146,7 @@ export default function PetaBidangTanah({
         return { lng: Number(coords[0]), lat: Number(coords[1]) };
       }
       if ((geomType === 'Polygon' || geomType === 'MultiPolygon') && Array.isArray(coords)) {
-        const pts: number[][] = geomType === 'Polygon' ? (coords[0] || []) : (coords[0]?.[0] || []);
-        if (pts.length > 0) {
-          let sumLng = 0, sumLat = 0, count = 0;
-          pts.forEach((p: any) => {
-            if (Array.isArray(p) && p.length >= 2) {
-              sumLng += Number(p[0]);
-              sumLat += Number(p[1]);
-              count++;
-            }
-          });
-          if (count > 0) {
-            return { lng: sumLng / count, lat: sumLat / count };
-          }
-        }
+        return getFeatureCentroidLngLat(feat.geometry);
       }
       return null;
     };
@@ -859,7 +1155,11 @@ export default function PetaBidangTanah({
 
     loadedGeoJSONs.forEach(layer => {
       if (!layer.data?.features) return;
-      const isTowerLayer = layer.type === 'tower' || /tower|tapak|tw/i.test(layer.name || '') || /tower|tapak|tw/i.test(layer.id || '');
+      const layerNameLower = (layer.name || '').toLowerCase();
+      const isLineTapakTower = layer.type === 'jalur' && /tower|tapak|tiang/i.test(layerNameLower);
+      const isTowerLayer =
+        layer.type === 'tower' ||
+        (!isLineTapakTower && (/tower|tapak|tiang|titik|tw/i.test(layerNameLower) || /tower|tapak|tw/i.test(layer.id || '')));
       // Do not extract point towers from parcel (bidang) polygons
       if (layer.type === 'bidang' && !isTowerLayer) return;
 
@@ -868,21 +1168,8 @@ export default function PetaBidangTanah({
         const coords = getFeatureCoords(f);
         if (!coords || isNaN(coords.lat) || isNaN(coords.lng)) return;
 
-        // Strictly check tower name / number attributes (NEVER FID, OBJECTID, TAPAK foundation size, or luas!)
-        const candidateRawValues: any[] = [];
-        if (layer.fieldMapping?.tower && props[layer.fieldMapping.tower] !== undefined) {
-          candidateRawValues.push(props[layer.fieldMapping.tower]);
-        }
-        const explicitTowerName = findPropCaseInsensitive(props, [
-          'towernumb', 'tower_numb', 'tower', 'no_tower', 'id_tower', 'nomor_tower', 'tower_no', 'nama', 'namobj', 'name', 'label'
-        ]);
-        if (explicitTowerName) candidateRawValues.push(explicitTowerName);
-
-        // Only use 'NOMER' if explicitTowerName is absent or doesn't parse
-        if (candidateRawValues.length === 0 && isTowerLayer) {
-          const nomerProp = findPropCaseInsensitive(props, ['nomer', 'nomor']);
-          if (nomerProp) candidateRawValues.push(nomerProp);
-        }
+        // Collect ALL tower candidates across explicit + secondary keys so a village name in NAMA never blocks NOMER/LABEL/TOWER
+        const candidateRawValues = extractTowerCandidates(props, layer);
 
         for (const rawVal of candidateRawValues) {
           const tok = normalizeTowerToken(rawVal);
@@ -923,9 +1210,12 @@ export default function PetaBidangTanah({
         if (!layer.data?.features || layer.type !== 'bidang') return;
         layer.data.features.forEach((f: any) => {
           const props = f.properties || {};
-          const s = layer.fieldMapping?.span ? props[layer.fieldMapping.span] : findPropCaseInsensitive(props, ['span', 'section', 'jalur']);
-          const d = layer.fieldMapping?.desa ? props[layer.fieldMapping.desa] : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan']);
-          if (normalizeSpan(s) === normSelSpan && (!normSelDesa || normalizeDesa(d) === normSelDesa)) {
+          const s = extractSpanFromProps(props, layer);
+          const d = extractDesaFromProps(props, layer);
+          const normS = normalizeSpan(s) || inferNormSpanFromGeometry(f.geometry);
+          const featCodeNorm = normalizeNoSpaces(findPropCaseInsensitive(props, ['code', 'id_unik', 'driven', 'kode']));
+          const matchesCode = Boolean(featCodeNorm && filteredRecordCodeSet.has(featCodeNorm));
+          if (matchesCode || (normS === normSelSpan && (!normSelDesa || normalizeDesa(d) === normSelDesa))) {
             const collect = (c: any) => {
               if (typeof c?.[0] === 'number' && typeof c?.[1] === 'number') {
                 spanBidangPts.push({ lng: Number(c[0]), lat: Number(c[1]) });
@@ -1030,7 +1320,7 @@ export default function PetaBidangTanah({
     });
 
     return result;
-  }, [loadedGeoJSONs, selectedSpan, selectedDesa]);
+  }, [loadedGeoJSONs, selectedSpan, selectedDesa, orderedTowerSegments, filteredRecordCodeSet]);
 
   // ============================================================================
   // AUTOMATIC HORIZONTAL SPAN SLOPE CALCULATION (TOWER KECIL DI KIRI -> TOWER BESAR DI KANAN)
@@ -1091,9 +1381,12 @@ export default function PetaBidangTanah({
       if (!layer?.data?.features) return;
       layer.data.features.forEach((f: any) => {
         const props = f.properties || {};
-        const s = layer.fieldMapping?.span ? props[layer.fieldMapping.span] : findPropCaseInsensitive(props, ['span', 'section', 'jalur']);
-        const d = layer.fieldMapping?.desa ? props[layer.fieldMapping.desa] : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan']);
-        if (normSelSpan && normalizeSpan(s) === normSelSpan && (!normSelDesa || normalizeDesa(d) === normSelDesa)) {
+        const s = extractSpanFromProps(props, layer);
+        const d = extractDesaFromProps(props, layer);
+        const normS = normalizeSpan(s) || inferNormSpanFromGeometry(f.geometry);
+        const featCodeNorm = normalizeNoSpaces(findPropCaseInsensitive(props, ['code', 'id_unik', 'driven', 'kode']));
+        const matchesCode = Boolean(featCodeNorm && filteredRecordCodeSet.has(featCodeNorm));
+        if (matchesCode || (normSelSpan && normS === normSelSpan && (!normSelDesa || normalizeDesa(d) === normSelDesa))) {
           const collect = (c: any) => {
             if (typeof c?.[0] === 'number' && typeof c?.[1] === 'number') {
               const lng = Number(c[0]);
@@ -1163,7 +1456,7 @@ export default function PetaBidangTanah({
     }
 
     return null;
-  }, [towerPoints, loadedGeoJSONs, selectedSpan, selectedDesa, baseGeojsonRotasi]);
+  }, [towerPoints, loadedGeoJSONs, selectedSpan, selectedDesa, baseGeojsonRotasi, orderedTowerSegments, filteredRecordCodeSet]);
 
   const towerCalculatedRotasi = useMemo(() => {
     return spanSlopeDetails ? spanSlopeDetails.webClockwiseDeg : null;
@@ -1552,10 +1845,16 @@ export default function PetaBidangTanah({
 
     const spanBidangBounds: L.LatLngBounds[] = [];
     const spanOtherBounds: L.LatLngBounds[] = [];
+    const desaBidangBounds: L.LatLngBounds[] = [];
+    const anySpanBounds: L.LatLngBounds[] = [];
+    const allLoadedBounds: L.LatLngBounds[] = [];
     const activeBidangRings: LngLatRing[] = [];
     const otherDesaBidangRings: LngLatRing[] = [];
 
     let parcelColorSeq = 0;
+    let totalFeaturesCount = 0;
+    let matchedSpanCount = 0;
+    let matchedDesaCount = 0;
 
     // Iterate through loaded GeoJSON layers
     loadedGeoJSONs.forEach(layer => {
@@ -1569,35 +1868,59 @@ export default function PetaBidangTanah({
       const isBuildingLayer = /bangunan|building|rumah/i.test(layerNameLower);
 
       layer.data.features.forEach((feature: any) => {
+        if (!feature || !feature.geometry) return;
+        totalFeaturesCount++;
+
         const props = feature.properties || {};
-        const featDesa = layer.fieldMapping?.desa 
-          ? props[layer.fieldMapping.desa] 
-          : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan']);
-        const featSpan = layer.fieldMapping?.span 
-          ? props[layer.fieldMapping.span] 
-          : findPropCaseInsensitive(props, ['span', 'section', 'jalur']);
-        const featNobid = layer.fieldMapping?.nobid 
-          ? props[layer.fieldMapping.nobid] 
-          : findPropCaseInsensitive(props, ['nobiddc', 'nobiddis', 'nobid', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'nib']);
+        const featDesa = extractDesaFromProps(props, layer);
+        const featSpan = extractSpanFromProps(props, layer);
+        const featNobid = extractNobidFromProps(props, layer);
+        const featCodeNorm = normalizeNoSpaces(findPropCaseInsensitive(props, ['code', 'id_unik', 'driven', 'kode']));
+        const matchesFilteredCode = Boolean(featCodeNorm && filteredRecordCodeSet.has(featCodeNorm));
 
         const normFeatDesa = normalizeDesa(featDesa);
-        const isSameDesa = !normSelDesa || normFeatDesa === normSelDesa;
-        const isSameSpan = normSelSpan && normalizeSpan(featSpan) === normSelSpan;
-        const isFeatureTower = isTowerLayer || Boolean(
-          findPropCaseInsensitive(props, [
-            'towernumb', 'tower_numb', 'tower', 'no_tower', 'id_tower', 'nomor_tower', 
-            'no_tapak', 'tapak', 'tapaktower', 'tapak_tower', 'id_tapak', 'tower_no'
-          ]) ||
-          (props.type && String(props.type).toLowerCase().includes('tower')) ||
-          (props.layer && String(props.layer).toLowerCase().includes('tower')) ||
-          (props.layer && String(props.layer).toLowerCase().includes('tapak'))
+        const normFeatSpan = normalizeSpan(featSpan) || (!isJalurLayer && !isTowerLayer ? inferNormSpanFromGeometry(feature.geometry) : '');
+        const isSameSpan = Boolean(matchesFilteredCode || (normSelSpan && normFeatSpan === normSelSpan));
+        const isSameDesa = Boolean(
+          matchesFilteredCode ||
+          !normSelDesa ||
+          normFeatDesa === normSelDesa ||
+          (!normFeatDesa && isSameSpan)
         );
+        const isPointGeom = feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint';
+        const isFeatureTower = isTowerLayer || (
+          layer.type !== 'bidang' &&
+          !isJalurLayer &&
+          (
+            isPointGeom ||
+            Boolean(
+              findPropCaseInsensitive(props, [
+                'towernumb', 'tower_numb', 'tower', 'no_tower', 'id_tower', 'nomor_tower',
+                'no_tapak', 'tapak', 'tapaktower', 'tapak_tower', 'id_tapak', 'tower_no'
+              ]) ||
+              (props.type && String(props.type).toLowerCase().includes('tower')) ||
+              (props.layer && String(props.layer).toLowerCase().includes('tower')) ||
+              (props.layer && String(props.layer).toLowerCase().includes('tapak'))
+            )
+          )
+        );
+
+        // Track loose geometry bounds for fallback so the camera NEVER stays stranded in Central Java
+        if (allLoadedBounds.length < 400) {
+          const c = getFeatureCentroidLngLat(feature.geometry);
+          if (c && Math.abs(c.lat) <= 90 && Math.abs(c.lng) <= 180) {
+            const ptBound = L.latLngBounds([c.lat, c.lng], [c.lat, c.lng]);
+            allLoadedBounds.push(ptBound);
+            if (isSameSpan) anySpanBounds.push(ptBound);
+          }
+        }
 
         // Collect neighboring-village parcel polygons (non-null DESA !== selectedDesa) to render empty Koridor ROW lines
         const isOtherDesaBidang =
           Boolean(normSelDesa) &&
           isValidDesaName(featDesa) &&
           normFeatDesa !== normSelDesa &&
+          !matchesFilteredCode &&
           !isJalurLayer &&
           !isFeatureTower &&
           !isBatasDesaLayer &&
@@ -1611,7 +1934,7 @@ export default function PetaBidangTanah({
         }
 
         // Render all features in selectedDesa (plus continuous jalur/towers/batas desa across the span frame)
-        if (isSameDesa || isJalurLayer || isFeatureTower || isBatasDesaLayer || isBuildingLayer) {
+        if (isSameDesa || isSameSpan || isJalurLayer || isFeatureTower || isBatasDesaLayer || isBuildingLayer) {
           if (
             isSameDesa &&
             !isJalurLayer &&
@@ -1786,146 +2109,159 @@ export default function PetaBidangTanah({
               </div>
             `;
 
-          // Render on Top Map
-          const topGeoLayer = L.geoJSON(feature, {
-            style: () => topStyle,
-            pointToLayer: (feat, latlng) => {
-              if (isFeatureTower) {
-                const icon = L.divIcon({
-                  className: 'custom-tower-marker-top',
-                  html: buildTowerMarkerHtml(),
-                  iconSize: [48, 18],
-                  iconAnchor: [24, 9]
-                });
-                return L.marker(latlng, { icon });
-              }
-              return L.circleMarker(latlng, { radius: 3, color: '#2563eb' });
-            },
-            onEachFeature: (feat, l) => {
-              if (isLineTapakTower || isJalurLayer || isBatasDesa) {
-                // No redundant label on corridor/tapak line segments
-              } else if (isFeatureTower) {
-                if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
-                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
-                  l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
+          // Render on Top & Bottom Maps (wrapped in try/catch so one malformed geometry never aborts the span render)
+          let topGeoLayer: L.GeoJSON | null = null;
+          try {
+            topGeoLayer = L.geoJSON(feature, {
+              style: () => topStyle,
+              pointToLayer: (feat, latlng) => {
+                if (isFeatureTower) {
+                  const icon = L.divIcon({
+                    className: 'custom-tower-marker-top',
+                    html: buildTowerMarkerHtml(),
+                    iconSize: [48, 18],
+                    iconAnchor: [24, 9]
+                  });
+                  return L.marker(latlng, { icon });
                 }
-              } else if (displayLabel && !isBuilding1 && !isBuilding2) {
-                const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;">${displayLabel}</div>`;
-                l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-nobid-tooltip-top' });
-              }
-
-              // Interactive click selection to inspect and navigate to Google Maps
-              l.on('click', (e: any) => {
-                if (e.originalEvent) {
-                  e.originalEvent.stopPropagation();
-                }
-                let coords: { lat: number; lng: number } | null = null;
-                if (e.latlng) {
-                  coords = { lat: e.latlng.lat, lng: e.latlng.lng };
-                } else if ((l as any).getLatLng) {
-                  const ll = (l as any).getLatLng();
-                  coords = { lat: ll.lat, lng: ll.lng };
-                } else if ((l as any).getBounds) {
-                  const b = (l as any).getBounds();
-                  if (b && b.isValid()) {
-                    const c = b.getCenter();
-                    coords = { lat: c.lat, lng: c.lng };
+                return L.circleMarker(latlng, { radius: 3, color: '#2563eb' });
+              },
+              onEachFeature: (feat, l) => {
+                if (isLineTapakTower || isJalurLayer || isBatasDesa) {
+                  // No redundant label on corridor/tapak line segments
+                } else if (isFeatureTower) {
+                  if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
+                    const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
+                    l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                   }
+                } else if (displayLabel && !isBuilding1 && !isBuilding2) {
+                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;">${displayLabel}</div>`;
+                  l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-nobid-tooltip-top' });
                 }
 
-                let matchedRecord: LandRecord | null = null;
-                if (featNobid) {
-                  matchedRecord = records.find(r => 
-                    (normalizeClean(r.NOBID) === normalizeClean(featNobid) || r.NOBID === featNobid) &&
-                    (!selectedDesa || normalizeClean(r.DESA) === normalizeClean(selectedDesa))
-                  ) || records.find(r => normalizeClean(r.NOBID) === normalizeClean(featNobid)) || null;
-                }
-
-                setSelectedFeature({
-                  props: feat.properties || {},
-                  coordinates: coords,
-                  record: matchedRecord,
-                  displayLabel,
-                  towerLabel,
-                  isTower: isFeatureTower
-                });
-              });
-            }
-          }).addTo(topLayerGroup);
-
-          // Render on Bottom Map
-          const bottomGeoLayer = L.geoJSON(feature, {
-            style: () => bottomStyle,
-            pointToLayer: (feat, latlng) => {
-              if (isFeatureTower) {
-                const icon = L.divIcon({
-                  className: 'custom-tower-marker-bottom',
-                  html: buildTowerMarkerHtml(),
-                  iconSize: [48, 18],
-                  iconAnchor: [24, 9]
-                });
-                return L.marker(latlng, { icon });
-              }
-              return L.circleMarker(latlng, { radius: 3, color: '#38bdf8' });
-            },
-            onEachFeature: (feat, l) => {
-              if (isLineTapakTower || isJalurLayer || isBatasDesa) {
-                // Label comes cleanly from the Point As Tower layer
-              } else if (isFeatureTower) {
-                if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
-                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
-                  l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
-                }
-              } else if (displayLabel && !isBuilding1 && !isBuilding2) {
-                const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;">${displayLabel}</div>`;
-                l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-nobid-tooltip-bottom' });
-              }
-
-              // Interactive click selection to inspect and navigate to Google Maps
-              l.on('click', (e: any) => {
-                if (e.originalEvent) {
-                  e.originalEvent.stopPropagation();
-                }
-                let coords: { lat: number; lng: number } | null = null;
-                if (e.latlng) {
-                  coords = { lat: e.latlng.lat, lng: e.latlng.lng };
-                } else if ((l as any).getLatLng) {
-                  const ll = (l as any).getLatLng();
-                  coords = { lat: ll.lat, lng: ll.lng };
-                } else if ((l as any).getBounds) {
-                  const b = (l as any).getBounds();
-                  if (b && b.isValid()) {
-                    const c = b.getCenter();
-                    coords = { lat: c.lat, lng: c.lng };
+                // Interactive click selection to inspect and navigate to Google Maps
+                l.on('click', (e: any) => {
+                  if (e.originalEvent) {
+                    e.originalEvent.stopPropagation();
                   }
-                }
+                  let coords: { lat: number; lng: number } | null = null;
+                  if (e.latlng) {
+                    coords = { lat: e.latlng.lat, lng: e.latlng.lng };
+                  } else if ((l as any).getLatLng) {
+                    const ll = (l as any).getLatLng();
+                    coords = { lat: ll.lat, lng: ll.lng };
+                  } else if ((l as any).getBounds) {
+                    const b = (l as any).getBounds();
+                    if (b && b.isValid()) {
+                      const c = b.getCenter();
+                      coords = { lat: c.lat, lng: c.lng };
+                    }
+                  }
 
-                let matchedRecord: LandRecord | null = null;
-                if (featNobid) {
-                  matchedRecord = records.find(r => 
-                    (normalizeClean(r.NOBID) === normalizeClean(featNobid) || r.NOBID === featNobid) &&
-                    (!selectedDesa || normalizeClean(r.DESA) === normalizeClean(selectedDesa))
-                  ) || records.find(r => normalizeClean(r.NOBID) === normalizeClean(featNobid)) || null;
-                }
+                  let matchedRecord: LandRecord | null = null;
+                  if (featNobid) {
+                    matchedRecord = records.find(r =>
+                      (normalizeClean(r.NOBID) === normalizeClean(featNobid) || r.NOBID === featNobid) &&
+                      (!selectedDesa || normalizeClean(r.DESA) === normalizeClean(selectedDesa))
+                    ) || records.find(r => normalizeClean(r.NOBID) === normalizeClean(featNobid)) || null;
+                  }
 
-                setSelectedFeature({
-                  props: feat.properties || {},
-                  coordinates: coords,
-                  record: matchedRecord,
-                  displayLabel,
-                  towerLabel,
-                  isTower: isFeatureTower
+                  setSelectedFeature({
+                    props: feat.properties || {},
+                    coordinates: coords,
+                    record: matchedRecord,
+                    displayLabel,
+                    towerLabel,
+                    isTower: isFeatureTower
+                  });
                 });
-              });
-            }
-          }).addTo(bottomLayerGroup);
+              }
+            }).addTo(topLayerGroup);
 
-          // Collect bounds for camera fit - prioritize bidang layer
-          if (isSameSpan && topGeoLayer.getBounds().isValid()) {
-            if (layer.type === 'bidang') {
-              spanBidangBounds.push(topGeoLayer.getBounds());
-            } else {
-              spanOtherBounds.push(topGeoLayer.getBounds());
+            // Render on Bottom Map
+            L.geoJSON(feature, {
+              style: () => bottomStyle,
+              pointToLayer: (feat, latlng) => {
+                if (isFeatureTower) {
+                  const icon = L.divIcon({
+                    className: 'custom-tower-marker-bottom',
+                    html: buildTowerMarkerHtml(),
+                    iconSize: [48, 18],
+                    iconAnchor: [24, 9]
+                  });
+                  return L.marker(latlng, { icon });
+                }
+                return L.circleMarker(latlng, { radius: 3, color: '#38bdf8' });
+              },
+              onEachFeature: (feat, l) => {
+                if (isLineTapakTower || isJalurLayer || isBatasDesa) {
+                  // Label comes cleanly from the Point As Tower layer
+                } else if (isFeatureTower) {
+                  if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
+                    const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
+                    l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
+                  }
+                } else if (displayLabel && !isBuilding1 && !isBuilding2) {
+                  const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;">${displayLabel}</div>`;
+                  l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-nobid-tooltip-bottom' });
+                }
+
+                // Interactive click selection to inspect and navigate to Google Maps
+                l.on('click', (e: any) => {
+                  if (e.originalEvent) {
+                    e.originalEvent.stopPropagation();
+                  }
+                  let coords: { lat: number; lng: number } | null = null;
+                  if (e.latlng) {
+                    coords = { lat: e.latlng.lat, lng: e.latlng.lng };
+                  } else if ((l as any).getLatLng) {
+                    const ll = (l as any).getLatLng();
+                    coords = { lat: ll.lat, lng: ll.lng };
+                  } else if ((l as any).getBounds) {
+                    const b = (l as any).getBounds();
+                    if (b && b.isValid()) {
+                      const c = b.getCenter();
+                      coords = { lat: c.lat, lng: c.lng };
+                    }
+                  }
+
+                  let matchedRecord: LandRecord | null = null;
+                  if (featNobid) {
+                    matchedRecord = records.find(r =>
+                      (normalizeClean(r.NOBID) === normalizeClean(featNobid) || r.NOBID === featNobid) &&
+                      (!selectedDesa || normalizeClean(r.DESA) === normalizeClean(selectedDesa))
+                    ) || records.find(r => normalizeClean(r.NOBID) === normalizeClean(featNobid)) || null;
+                  }
+
+                  setSelectedFeature({
+                    props: feat.properties || {},
+                    coordinates: coords,
+                    record: matchedRecord,
+                    displayLabel,
+                    towerLabel,
+                    isTower: isFeatureTower
+                  });
+                });
+              }
+            }).addTo(bottomLayerGroup);
+          } catch (featErr) {
+            console.warn('Melewati fitur GeoJSON bermasalah di Peta Bidang Tanah:', featErr);
+          }
+
+          // Collect bounds for camera fit - prioritize bidang layer in active span, then same desa
+          const featBounds = topGeoLayer ? topGeoLayer.getBounds() : null;
+          if (featBounds && featBounds.isValid()) {
+            if (isSameDesa && !isJalurLayer && !isFeatureTower) {
+              matchedDesaCount++;
+              desaBidangBounds.push(featBounds);
+            }
+            if (isSameSpan) {
+              matchedSpanCount++;
+              if (layer.type === 'bidang') {
+                spanBidangBounds.push(featBounds);
+              } else {
+                spanOtherBounds.push(featBounds);
+              }
             }
           }
         }
@@ -2019,8 +2355,31 @@ export default function PetaBidangTanah({
     ensureTopMapSvgHatchDefs(topMap);
 
     // Fit camera view tightly to the rotated span (including both span parcels and endpoint towers)
-    // inside the actual visible viewport (clientWidth x 320px) rather than the 350%x500% oversized canvas
-    const boundsToFit = spanBidangBounds.length > 0 ? spanBidangBounds : spanOtherBounds;
+    // with multi-tier fallback so maps NEVER stay stranded at Central Java default when project GeoJSON/COG exists
+    let cameraTier: 'span' | 'desa' | 'any_span' | 'all_geojson' | 'cog' | 'none' = 'none';
+    let boundsToFit: L.LatLngBounds[] = [];
+    if (spanBidangBounds.length > 0) {
+      boundsToFit = spanBidangBounds;
+      cameraTier = 'span';
+    } else if (spanOtherBounds.length > 0) {
+      boundsToFit = spanOtherBounds;
+      cameraTier = 'span';
+    } else if (towerPoints.length > 0) {
+      cameraTier = 'span';
+    } else if (desaBidangBounds.length > 0) {
+      boundsToFit = desaBidangBounds;
+      cameraTier = 'desa';
+    } else if (anySpanBounds.length > 0) {
+      boundsToFit = anySpanBounds;
+      cameraTier = 'any_span';
+    } else if (allLoadedBounds.length > 0) {
+      boundsToFit = allLoadedBounds;
+      cameraTier = 'all_geojson';
+    } else if (cogMeta?.boundsLatLng?.isValid()) {
+      boundsToFit = [cogMeta.boundsLatLng];
+      cameraTier = 'cog';
+    }
+
     const samplePoints: Array<{ lat: number; lng: number }> = [];
 
     boundsToFit.forEach(b => {
@@ -2045,6 +2404,14 @@ export default function PetaBidangTanah({
       }
     });
 
+    setRenderMatchStats({
+      matchedSpanCount,
+      matchedDesaCount,
+      totalFeatures: totalFeaturesCount,
+      cameraTier
+    });
+
+    let rafId = 0;
     if (samplePoints.length > 0) {
       const refLat = samplePoints.reduce((acc, p) => acc + p.lat, 0) / samplePoints.length;
       const refLng = samplePoints.reduce((acc, p) => acc + p.lng, 0) / samplePoints.length;
@@ -2091,27 +2458,39 @@ export default function PetaBidangTanah({
         spanHeightMeters / (visibleHeightPx * 0.80)
       );
       const rawZoom = Math.log2((156543.03392 * cosLat) / reqMetersPerPx);
-      const idealZoom = Math.max(14.5, Math.min(19.5, Math.floor(rawZoom * 10) / 10));
+      const minAllowedZoom = cameraTier === 'span' ? 14.5 : 11;
+      const idealZoom = Math.max(minAllowedZoom, Math.min(19.5, Math.floor(rawZoom * 10) / 10));
 
-      if ((topMap as any)._mapPane) {
-        topMap.invalidateSize();
-        topMap.setView([centerLat, centerLng], idealZoom, { animate: false });
-        ensureTopMapSvgHatchDefs(topMap);
-      }
-      if ((bottomMap as any)._mapPane) {
-        bottomMap.invalidateSize();
-        bottomMap.setView([centerLat, centerLng], idealZoom, { animate: false });
-      }
+      const applyView = () => {
+        if ((topMap as any)._mapPane) {
+          topMap.invalidateSize();
+          topMap.setView([centerLat, centerLng], idealZoom, { animate: false });
+          ensureTopMapSvgHatchDefs(topMap);
+        }
+        if ((bottomMap as any)._mapPane) {
+          bottomMap.invalidateSize();
+          bottomMap.setView([centerLat, centerLng], idealZoom, { animate: false });
+        }
+      };
+      applyView();
+      rafId = requestAnimationFrame(applyView);
     } else {
       if ((topMap as any)._mapPane) topMap.invalidateSize();
       if ((bottomMap as any)._mapPane) bottomMap.invalidateSize();
     }
 
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       topLayerGroup.clearLayers();
       bottomLayerGroup.clearLayers();
+      try {
+        if ((topMap as any)._mapPane && topMap.hasLayer(topLayerGroup)) topMap.removeLayer(topLayerGroup);
+      } catch {}
+      try {
+        if ((bottomMap as any)._mapPane && bottomMap.hasLayer(bottomLayerGroup)) bottomMap.removeLayer(bottomLayerGroup);
+      } catch {}
     };
-  }, [loadedGeoJSONs, selectedDesa, selectedSpan, effectiveRotationAngle, towerPoints]);
+  }, [loadedGeoJSONs, selectedDesa, selectedSpan, effectiveRotationAngle, towerPoints, orderedTowerSegments, filteredRecordCodeSet, cogMeta?.boundsLatLng]);
 
   // Invalidate map size when rotation changes to ensure tiles fill oversized canvas
   useEffect(() => {
@@ -2603,6 +2982,43 @@ export default function PetaBidangTanah({
                 >
                   <Layers className="w-3.5 h-3.5" />
                   <span>Muat / Sync GeoJSON dari Drive</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Diagnostic Banner when GeoJSON layers are loaded, yet 0 features/towers matched the active Desa & Span */}
+        {!isSyncingGeoJSON && loadedGeoJSONs.length > 0 && selectedDesa && selectedSpan && renderMatchStats.matchedSpanCount === 0 && towerPoints.length === 0 && (
+          <div className="pt-2 border-t border-white/10">
+            <div className="rounded-xl px-4 py-3 border bg-amber-500/15 border-amber-500/40 text-amber-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                <div className="min-w-0">
+                  <p className="font-extrabold">
+                    GeoJSON termuat ({loadedGeoJSONs.length} layer, {renderMatchStats.totalFeatures} fitur), namun belum ada poligon/tower yang cocok dengan <span className="font-mono text-amber-300">{selectedDesa} / {selectedSpan}</span>.
+                  </p>
+                  <p className="text-[11px] opacity-90 mt-0.5 break-words">
+                    Layer aktif:{' '}
+                    {loadedGeoJSONs
+                      .map((l) => {
+                        const cnt = Array.isArray(l.data?.features) ? l.data.features.length : 0;
+                        const sampleProps = l.data?.features?.[0]?.properties;
+                        const sampleKeys = sampleProps ? Object.keys(sampleProps).slice(0, 6).join(', ') : '-';
+                        return `${l.name || l.id} [${l.type}, ${cnt} fitur; kolom: ${sampleKeys}]`;
+                      })
+                      .join(' · ')}
+                  </p>
+                </div>
+              </div>
+              {onSyncGeoJSON && (
+                <button
+                  type="button"
+                  onClick={() => void onSyncGeoJSON()}
+                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer shadow-sm"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Sync Ulang GeoJSON</span>
                 </button>
               )}
             </div>
