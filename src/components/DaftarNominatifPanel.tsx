@@ -1962,7 +1962,7 @@ export default function DaftarNominatifPanel({
                                 <td
                                   rowSpan={totalParcelRows}
                                   style={getFreezeStyle(FREEZE_COLS_BK.identitas)}
-                                  className={`py-2 px-2.5 border-b border-slate-500/40 [html.light_&]:!border-slate-900 align-top select-text ${
+                                  className={`py-2 px-2.5 border-b border-slate-500/40 [html.light_&]:!border-slate-900 align-top ${
                                     freezeColumns
                                       ? `${frozenCellClass} border-r-2 border-r-sky-400/60 [html.light_&]:!border-r-slate-900 shadow-[4px_0_10px_-2px_rgba(0,0,0,0.45)]`
                                       : 'border-r border-slate-500/40 [html.light_&]:!border-slate-900'
@@ -1971,11 +1971,14 @@ export default function DaftarNominatifPanel({
                                   <div className="space-y-0.5 leading-snug text-[10.5px]">
                                     {idRows.map((item, iIdx) => (
                                       <div key={iIdx} className="grid grid-cols-[106px_10px_1fr] items-start">
-                                        <span className="text-slate-400 [html.light_&]:!text-slate-700 font-medium whitespace-nowrap">
+                                        <span className="text-slate-400 [html.light_&]:!text-slate-700 font-medium whitespace-nowrap select-none">
                                           {item.label}
                                         </span>
-                                        <span className="text-slate-500 [html.light_&]:!text-slate-700 text-center">:</span>
-                                        <span className={`break-words ${
+                                        <span
+                                          aria-hidden="true"
+                                          className="text-slate-500 [html.light_&]:!text-slate-700 text-center select-none before:content-[':']"
+                                        />
+                                        <span className={`break-words select-text ${
                                           iIdx === 0
                                             ? 'font-bold text-white [html.light_&]:!text-slate-950'
                                             : 'text-slate-200 [html.light_&]:!text-slate-900 font-medium'
