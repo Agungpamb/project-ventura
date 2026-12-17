@@ -70,9 +70,53 @@ const normalizeDesa = (val: any): string => {
     .replace(/[^a-z0-9]/g, '');
 };
 
+const isWithinEditDist1 = (a: string, b: string): boolean => {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      edits++;
+      if (edits > 1) return false;
+      if (a.length > b.length) i++;
+      else if (b.length > a.length) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  if (i < a.length || j < b.length) edits++;
+  return edits <= 1;
+};
+
+// Handles minor spelling variants between Daftar Nominatif and GeoJSON (e.g. LABOY JAYA <-> LABOI JAYA, PETAPAHAN <-> PATAPAHAN)
+const isSameDesaName = (a: any, b: any): boolean => {
+  const na = normalizeDesa(a);
+  const nb = normalizeDesa(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const pa = na.replace(/y/g, 'i');
+  const pb = nb.replace(/y/g, 'i');
+  if (pa === pb) return true;
+  if (pa.length >= 7 && pb.length >= 7 && isWithinEditDist1(pa, pb)) return true;
+  return false;
+};
+
 const isValidDesaName = (val: any): boolean => {
   const norm = normalizeDesa(val);
-  return Boolean(norm && norm !== 'null' && norm !== 'undefined' && norm !== 'kosong' && norm !== 'none' && norm !== 'na');
+  if (!norm || norm === 'null' || norm === 'undefined' || norm === 'kosong' || norm === 'none' || norm === 'na') {
+    return false;
+  }
+  // Reject tower span patterns accidentally stored in CODE/DESA columns (e.g. "BP 10 - BP 10 A")
+  if (parseSpanEndpoints(String(val || '')).length >= 2) {
+    return false;
+  }
+  return true;
 };
 
 type LngLatRing = [number, number][];
@@ -494,8 +538,8 @@ const normalizeTowerToken = (raw: any): ParsedTowerToken | null => {
   // Strip leading generic tower words before a secondary prefix like "TOWER BP 53" or "T.BP 53" or "TWR BP-53"
   const stripped = str.replace(/^(?:tower|twr|tapak|tpk|tiang|t)[\.\-_\s]+(?=[a-zA-Z]{1,5}[\.\-_\s]*\d)/i, '').trim();
 
-  // Match BP 53, BP.53, T.40, T02, Tower 15A, PB 12, or plain number 40
-  const m = stripped.match(/^(?:([a-zA-Z]{1,6})[\.\-_\s]*)?0*(\d+)([a-zA-Z]?)$/i);
+  // Match BP 53, BP.53, BP 10 A, T.40, T02, Tower 15A, PB 12, or plain number 40
+  const m = stripped.match(/^(?:([a-zA-Z]{1,6})[\.\-_\s]*)?0*(\d+)\s*([a-zA-Z]?)$/i);
   if (m) {
     const rawPrefix = (m[1] || '').trim().toUpperCase();
     // Reject non-tower labels like "DESA 1", "BIDANG 3", "RT 2", "RW 1", "BLOK 4"
@@ -702,7 +746,7 @@ const extractTowerCandidates = (props: any, layer?: LoadedGeoJSON): string[] => 
   }
 
   const secondaryKeys = [
-    'nomer', 'nomor', 'no', 'kode', 'code', 'label', 'titik', 'point', 'namobj', 'name', 'nama', 'keterangan', 'remark'
+    'label', 'titik', 'point', 'namobj', 'name', 'nama', 'kode', 'code', 'keterangan', 'remark'
   ];
   for (const k of secondaryKeys) {
     const exact = propKeys.find(pk => pk.toLowerCase().trim() === k);
@@ -710,6 +754,36 @@ const extractTowerCandidates = (props: any, layer?: LoadedGeoJSON): string[] => 
   }
 
   return candidates;
+};
+
+// Extracts the SINGLE primary tower identity of a feature (never falls through to row-index NO/NOMOR when an explicit tower name already parsed!)
+const extractPrimaryTowerToken = (
+  props: any,
+  layer?: LoadedGeoJSON,
+  allowNumericFallback = false
+): ParsedTowerToken | null => {
+  if (!props || typeof props !== 'object') return null;
+
+  // 1. Mapped column or explicit/label keys (in strict priority order)
+  const primaryCandidates = extractTowerCandidates(props, layer);
+  for (const rawVal of primaryCandidates) {
+    const tok = normalizeTowerToken(rawVal);
+    if (tok) return tok;
+  }
+
+  // 2. Last-resort numeric index keys ONLY for genuine tower layers with no explicit name/label
+  if (allowNumericFallback) {
+    const propKeys = Object.keys(props);
+    for (const k of ['nomer', 'nomor', 'no']) {
+      const exact = propKeys.find(pk => pk.toLowerCase().trim() === k);
+      if (exact && props[exact] !== undefined && props[exact] !== null) {
+        const tok = normalizeTowerToken(props[exact]);
+        if (tok) return tok;
+      }
+    }
+  }
+
+  return null;
 };
 
 const getFeatureCentroidLngLat = (geom: any): { lng: number; lat: number } | null => {
@@ -787,6 +861,7 @@ export default function PetaBidangTanah({
   const [currentScaleText, setCurrentScaleText] = useState<string>('1:700');
   const [isExportingPNG, setIsExportingPNG] = useState<boolean>(false);
   const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
+  const [fitSpanTrigger, setFitSpanTrigger] = useState<number>(0);
   const [renderMatchStats, setRenderMatchStats] = useState<{
     matchedSpanCount: number;
     matchedDesaCount: number;
@@ -825,55 +900,79 @@ export default function PetaBidangTanah({
     return null;
   }, [selectedFeature]);
 
-  // Extract distinct Desa & Span list from both spreadsheet records & GeoJSON layers
+  // Extract distinct Desa list strictly from Daftar Nominatif (records) when available,
+  // falling back to GeoJSON bidang layers only when records is empty (avoids messy GeoJSON codes/typos in dropdown)
   const desaOptions = useMemo(() => {
-    const set = new Set<string>();
+    const recordDesaMap = new Map<string, string>();
     records.forEach(r => {
-      if (r.DESA && r.DESA.trim()) set.add(r.DESA.trim().toUpperCase());
+      if (r.DESA && r.DESA.trim() && isValidDesaName(r.DESA)) {
+        const clean = r.DESA.trim().toUpperCase();
+        const key = normalizeDesa(clean);
+        if (key && !recordDesaMap.has(key)) {
+          recordDesaMap.set(key, clean);
+        }
+      }
     });
+    if (recordDesaMap.size > 0) {
+      return Array.from(recordDesaMap.values()).sort((a, b) => a.localeCompare(b, 'id-ID'));
+    }
+
+    const geoSet = new Set<string>();
     loadedGeoJSONs.forEach(layer => {
-      if (!layer.data?.features) return;
+      if (!layer.data?.features || layer.type !== 'bidang') return;
       layer.data.features.forEach((f: any) => {
         const props = f.properties || {};
         const d = extractDesaFromProps(props, layer);
-        if (d && isValidDesaName(d)) set.add(d.trim().toUpperCase());
+        if (d && isValidDesaName(d)) geoSet.add(d.trim().toUpperCase());
       });
     });
-    return Array.from(set).sort();
+    return Array.from(geoSet).sort((a, b) => a.localeCompare(b, 'id-ID'));
   }, [records, loadedGeoJSONs]);
 
-  // Set default Desa when options load
+  // Keep selectedDesa valid when desaOptions updates
   useEffect(() => {
-    if (!selectedDesa && desaOptions.length > 0) {
+    if (desaOptions.length > 0 && (!selectedDesa || !desaOptions.includes(selectedDesa))) {
       setSelectedDesa(desaOptions[0]);
     }
   }, [desaOptions, selectedDesa]);
 
-  // Extract available Spans for selected Desa
+  // Extract available Spans for selected Desa (prioritizing Daftar Nominatif records)
   const spanOptions = useMemo(() => {
     if (!selectedDesa) return [];
-    const set = new Set<string>();
-    const normSelDesa = normalizeDesa(selectedDesa);
+    const recordSpanMap = new Map<string, string>();
 
     records.forEach(r => {
-      if (normalizeDesa(r.DESA) === normSelDesa && r.SPAN && r.SPAN.trim()) {
-        set.add(r.SPAN.trim().toUpperCase());
+      if (isSameDesaName(r.DESA, selectedDesa) && r.SPAN && r.SPAN.trim()) {
+        const clean = r.SPAN.trim().toUpperCase();
+        const key = normalizeSpan(clean) || clean;
+        if (!recordSpanMap.has(key)) {
+          recordSpanMap.set(key, clean);
+        }
       }
     });
 
+    if (recordSpanMap.size > 0) {
+      return Array.from(recordSpanMap.values()).sort((a, b) =>
+        a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+      );
+    }
+
+    const geoSet = new Set<string>();
     loadedGeoJSONs.forEach(layer => {
-      if (!layer.data?.features) return;
+      if (!layer.data?.features || layer.type !== 'bidang') return;
       layer.data.features.forEach((f: any) => {
         const props = f.properties || {};
         const d = extractDesaFromProps(props, layer);
-        if (normalizeDesa(d) === normSelDesa) {
+        if (isSameDesaName(d, selectedDesa)) {
           const s = extractSpanFromProps(props, layer);
-          if (s && String(s).trim()) set.add(String(s).trim().toUpperCase());
+          if (s && String(s).trim()) geoSet.add(String(s).trim().toUpperCase());
         }
       });
     });
 
-    return Array.from(set).sort();
+    return Array.from(geoSet).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+    );
   }, [records, loadedGeoJSONs, selectedDesa]);
 
   // Set default Span when span options update
@@ -896,11 +995,10 @@ export default function PetaBidangTanah({
   // Filter Spreadsheet Records matching selected Desa + Span
   const filteredRecords = useMemo(() => {
     if (!selectedDesa || !selectedSpan) return [];
-    const normSelDesa = normalizeDesa(selectedDesa);
     const normSelSpan = normalizeSpan(selectedSpan);
 
     return records.filter(r => {
-      const matchDesa = normalizeDesa(r.DESA) === normSelDesa;
+      const matchDesa = isSameDesaName(r.DESA, selectedDesa);
       const matchSpan = normalizeSpan(r.SPAN) === normSelSpan;
       return matchDesa && matchSpan;
     }).sort((a, b) => (Number(a.NOBID) || 0) - (Number(b.NOBID) || 0));
@@ -1021,16 +1119,12 @@ export default function PetaBidangTanah({
         if (gType === 'LineString' || gType === 'MultiLineString') return;
         const center = getFeatureCentroidLngLat(f.geometry);
         if (!center) return;
-        const candidates = extractTowerCandidates(f.properties || {}, layer);
-        for (const rawVal of candidates) {
-          const tok = normalizeTowerToken(rawVal);
-          if (tok && !byId.has(tok.canonicalId)) {
-            byId.set(tok.canonicalId, {
-              ...tok,
-              merc: wgs84ToWebMercator(center.lat, center.lng)
-            });
-            break;
-          }
+        const tok = extractPrimaryTowerToken(f.properties || {}, layer, layer.type !== 'bidang');
+        if (tok && !byId.has(tok.canonicalId)) {
+          byId.set(tok.canonicalId, {
+            ...tok,
+            merc: wgs84ToWebMercator(center.lat, center.lng)
+          });
         }
       });
     });
@@ -1092,7 +1186,6 @@ export default function PetaBidangTanah({
   // whereas CSS transform rotate() is Clockwise (CW) -> CSS Angle = (360 - ROTATE) % 360
   const baseGeojsonRotasi = useMemo(() => {
     if (!selectedDesa) return 0;
-    const normSelDesa = normalizeDesa(selectedDesa);
     const normSelSpan = normalizeSpan(selectedSpan);
 
     for (const layer of loadedGeoJSONs) {
@@ -1103,7 +1196,7 @@ export default function PetaBidangTanah({
         const s = extractSpanFromProps(props, layer);
         const normS = normalizeSpan(s) || inferNormSpanFromGeometry(f.geometry);
 
-        if (normalizeDesa(d) === normSelDesa && (!normSelSpan || normS === normSelSpan)) {
+        if (isSameDesaName(d, selectedDesa) && (!normSelSpan || normS === normSelSpan)) {
           const rotKey = layer.fieldMapping?.rotasi
             ? props[layer.fieldMapping.rotasi]
             : findPropCaseInsensitive(props, ['rotasi', 'rotate', 'rotation', 'angle', 'sudut']);
@@ -1120,11 +1213,9 @@ export default function PetaBidangTanah({
   // Helper to extract clean Tower Name e.g. "T.70", "T.11A", "BP 53"
   const featPropsTower = (props: any, layer?: LoadedGeoJSON) => {
     if (!props) return 'Tower';
+    const tok = extractPrimaryTowerToken(props, layer, layer?.type !== 'bidang');
+    if (tok) return tok.displayName;
     const candidates = extractTowerCandidates(props, layer);
-    for (const rawVal of candidates) {
-      const tok = normalizeTowerToken(rawVal);
-      if (tok) return tok.displayName;
-    }
     return candidates[0] || 'Tower';
   };
 
@@ -1168,32 +1259,28 @@ export default function PetaBidangTanah({
         const coords = getFeatureCoords(f);
         if (!coords || isNaN(coords.lat) || isNaN(coords.lng)) return;
 
-        // Collect ALL tower candidates across explicit + secondary keys so a village name in NAMA never blocks NOMER/LABEL/TOWER
-        const candidateRawValues = extractTowerCandidates(props, layer);
+        // Strictly resolve the feature's primary tower identity so sequential row-index fields (NO=55 on BP 51)
+        // NEVER impersonate another tower number (T.55)
+        const tok = extractPrimaryTowerToken(props, layer, isTowerLayer && layer.type !== 'bidang');
+        if (!tok) return;
 
-        for (const rawVal of candidateRawValues) {
-          const tok = normalizeTowerToken(rawVal);
-          if (!tok) continue;
+        if (targetIds.has(tok.canonicalId) && !foundTowersMap.has(tok.canonicalId)) {
+          const utmCalc = wgs84ToUtm(coords.lat, coords.lng);
+          const propX = Number(findPropCaseInsensitive(props, ['x', 'easting', 'utm_x']));
+          const propY = Number(findPropCaseInsensitive(props, ['y', 'northing', 'utm_y']));
+          // Use property X/Y if valid UTM meters (supports equatorial North e.g. Riau Y ~ 51,000 m as well as Southern Hemisphere Y > 1,000,000 m)
+          const hasValidUtmProps = !isNaN(propX) && !isNaN(propY) && propX > 100000 && propX < 900000 && propY > 1000;
 
-          if (targetIds.has(tok.canonicalId) && !foundTowersMap.has(tok.canonicalId)) {
-            const utmCalc = wgs84ToUtm(coords.lat, coords.lng);
-            const propX = Number(findPropCaseInsensitive(props, ['x', 'easting', 'utm_x']));
-            const propY = Number(findPropCaseInsensitive(props, ['y', 'northing', 'utm_y']));
-            // Use property X/Y if valid UTM meters (supports equatorial North e.g. Riau Y ~ 51,000 m as well as Southern Hemisphere Y > 1,000,000 m)
-            const hasValidUtmProps = !isNaN(propX) && !isNaN(propY) && propX > 100000 && propX < 900000 && propY > 1000;
-
-            foundTowersMap.set(tok.canonicalId, {
-              name: tok.displayName,
-              canonicalId: tok.canonicalId,
-              sortNum: tok.sortNum,
-              lng: coords.lng,
-              lat: coords.lat,
-              utmX: hasValidUtmProps ? propX : utmCalc.x,
-              utmY: hasValidUtmProps ? propY : utmCalc.y,
-              utmZone: `${utmCalc.zone}${utmCalc.hemisphere}`
-            });
-            break;
-          }
+          foundTowersMap.set(tok.canonicalId, {
+            name: tok.displayName,
+            canonicalId: tok.canonicalId,
+            sortNum: tok.sortNum,
+            lng: coords.lng,
+            lat: coords.lat,
+            utmX: hasValidUtmProps ? propX : utmCalc.x,
+            utmY: hasValidUtmProps ? propY : utmCalc.y,
+            utmZone: `${utmCalc.zone}${utmCalc.hemisphere}`
+          });
         }
       });
     });
@@ -1203,7 +1290,6 @@ export default function PetaBidangTanah({
       const [epSmall, epLarge] = targetEndpoints;
       // Collect active span parcel points to locate the exact segment on As Tower (jalur)
       const normSelSpan = normalizeSpan(selectedSpan);
-      const normSelDesa = normalizeDesa(selectedDesa);
       const spanBidangPts: { lng: number; lat: number }[] = [];
 
       loadedGeoJSONs.forEach(layer => {
@@ -1215,7 +1301,7 @@ export default function PetaBidangTanah({
           const normS = normalizeSpan(s) || inferNormSpanFromGeometry(f.geometry);
           const featCodeNorm = normalizeNoSpaces(findPropCaseInsensitive(props, ['code', 'id_unik', 'driven', 'kode']));
           const matchesCode = Boolean(featCodeNorm && filteredRecordCodeSet.has(featCodeNorm));
-          if (matchesCode || (normS === normSelSpan && (!normSelDesa || normalizeDesa(d) === normSelDesa))) {
+          if (matchesCode || (normS === normSelSpan && (!selectedDesa || isSameDesaName(d, selectedDesa)))) {
             const collect = (c: any) => {
               if (typeof c?.[0] === 'number' && typeof c?.[1] === 'number') {
                 spanBidangPts.push({ lng: Number(c[0]), lat: Number(c[1]) });
@@ -1231,6 +1317,7 @@ export default function PetaBidangTanah({
       if (spanBidangPts.length > 0) {
         const centroidLng = spanBidangPts.reduce((acc, p) => acc + p.lng, 0) / spanBidangPts.length;
         const centroidLat = spanBidangPts.reduce((acc, p) => acc + p.lat, 0) / spanBidangPts.length;
+        const cosLat = Math.cos((centroidLat * Math.PI) / 180);
 
         let bestSeg: { p1: { lng: number; lat: number }; p2: { lng: number; lat: number }; distSq: number } | null = null;
 
@@ -1256,9 +1343,6 @@ export default function PetaBidangTanah({
                 const a = lineCoords[i];
                 const b = lineCoords[i + 1];
                 if (!a || !b || a.length < 2 || b.length < 2) continue;
-                const midLng = (Number(a[0]) + Number(b[0])) / 2;
-                const midLat = (Number(a[1]) + Number(b[1])) / 2;
-                // Project point-to-segment distance from span parcel centroid
                 const dx = Number(b[0]) - Number(a[0]);
                 const dy = Number(b[1]) - Number(a[1]);
                 const lenSq = dx * dx + dy * dy;
@@ -1282,31 +1366,56 @@ export default function PetaBidangTanah({
 
         if (bestSeg) {
           const seg = bestSeg as { p1: { lng: number; lat: number }; p2: { lng: number; lat: number }; distSq: number };
-          const utm1 = wgs84ToUtm(seg.p1.lat, seg.p1.lng);
-          const utm2 = wgs84ToUtm(seg.p2.lat, seg.p2.lng);
-          if (!foundTowersMap.has(epSmall.canonicalId)) {
-            foundTowersMap.set(epSmall.canonicalId, {
-              name: epSmall.displayName,
-              canonicalId: epSmall.canonicalId,
-              sortNum: epSmall.sortNum,
-              lng: seg.p1.lng,
-              lat: seg.p1.lat,
-              utmX: utm1.x,
-              utmY: utm1.y,
-              utmZone: `${utm1.zone}${utm1.hemisphere}`
-            });
-          }
-          if (!foundTowersMap.has(epLarge.canonicalId)) {
-            foundTowersMap.set(epLarge.canonicalId, {
-              name: epLarge.displayName,
-              canonicalId: epLarge.canonicalId,
-              sortNum: epLarge.sortNum,
-              lng: seg.p2.lng,
-              lat: seg.p2.lat,
-              utmX: utm2.x,
-              utmY: utm2.y,
-              utmZone: `${utm2.zone}${utm2.hemisphere}`
-            });
+          const segLenM = Math.hypot((seg.p2.lng - seg.p1.lng) * 111412.84 * cosLat, (seg.p2.lat - seg.p1.lat) * 111132.92);
+          const distCenterM = Math.sqrt(seg.distSq) * 111320;
+          // Guard: only treat line vertices as single-span towers if segment length is realistic (25..1200 m) and nearby
+          if (segLenM >= 25 && segLenM <= 1200 && distCenterM <= 1200) {
+            let ptSmall = seg.p1;
+            let ptLarge = seg.p2;
+            const knownSmall = foundTowersMap.get(epSmall.canonicalId);
+            const knownLarge = foundTowersMap.get(epLarge.canonicalId);
+            if (knownSmall) {
+              const d1 = Math.hypot(seg.p1.lng - knownSmall.lng, seg.p1.lat - knownSmall.lat);
+              const d2 = Math.hypot(seg.p2.lng - knownSmall.lng, seg.p2.lat - knownSmall.lat);
+              if (d2 < d1) {
+                ptSmall = seg.p2;
+                ptLarge = seg.p1;
+              }
+            } else if (knownLarge) {
+              const d1 = Math.hypot(seg.p1.lng - knownLarge.lng, seg.p1.lat - knownLarge.lat);
+              const d2 = Math.hypot(seg.p2.lng - knownLarge.lng, seg.p2.lat - knownLarge.lat);
+              if (d1 < d2) {
+                ptSmall = seg.p2;
+                ptLarge = seg.p1;
+              }
+            }
+
+            const utm1 = wgs84ToUtm(ptSmall.lat, ptSmall.lng);
+            const utm2 = wgs84ToUtm(ptLarge.lat, ptLarge.lng);
+            if (!foundTowersMap.has(epSmall.canonicalId)) {
+              foundTowersMap.set(epSmall.canonicalId, {
+                name: epSmall.displayName,
+                canonicalId: epSmall.canonicalId,
+                sortNum: epSmall.sortNum,
+                lng: ptSmall.lng,
+                lat: ptSmall.lat,
+                utmX: utm1.x,
+                utmY: utm1.y,
+                utmZone: `${utm1.zone}${utm1.hemisphere}`
+              });
+            }
+            if (!foundTowersMap.has(epLarge.canonicalId)) {
+              foundTowersMap.set(epLarge.canonicalId, {
+                name: epLarge.displayName,
+                canonicalId: epLarge.canonicalId,
+                sortNum: epLarge.sortNum,
+                lng: ptLarge.lng,
+                lat: ptLarge.lat,
+                utmX: utm2.x,
+                utmY: utm2.y,
+                utmZone: `${utm2.zone}${utm2.hemisphere}`
+              });
+            }
           }
         }
       }
@@ -1386,7 +1495,7 @@ export default function PetaBidangTanah({
         const normS = normalizeSpan(s) || inferNormSpanFromGeometry(f.geometry);
         const featCodeNorm = normalizeNoSpaces(findPropCaseInsensitive(props, ['code', 'id_unik', 'driven', 'kode']));
         const matchesCode = Boolean(featCodeNorm && filteredRecordCodeSet.has(featCodeNorm));
-        if (matchesCode || (normSelSpan && normS === normSelSpan && (!normSelDesa || normalizeDesa(d) === normSelDesa))) {
+        if (matchesCode || (normSelSpan && normS === normSelSpan && (!selectedDesa || isSameDesaName(d, selectedDesa)))) {
           const collect = (c: any) => {
             if (typeof c?.[0] === 'number' && typeof c?.[1] === 'number') {
               const lng = Number(c[0]);
@@ -1878,14 +1987,15 @@ export default function PetaBidangTanah({
         const featCodeNorm = normalizeNoSpaces(findPropCaseInsensitive(props, ['code', 'id_unik', 'driven', 'kode']));
         const matchesFilteredCode = Boolean(featCodeNorm && filteredRecordCodeSet.has(featCodeNorm));
 
-        const normFeatDesa = normalizeDesa(featDesa);
-        const normFeatSpan = normalizeSpan(featSpan) || (!isJalurLayer && !isTowerLayer ? inferNormSpanFromGeometry(feature.geometry) : '');
-        const isSameSpan = Boolean(matchesFilteredCode || (normSelSpan && normFeatSpan === normSelSpan));
+        const normFeatSpan = isJalurLayer
+          ? ''
+          : normalizeSpan(featSpan) || (!isTowerLayer ? inferNormSpanFromGeometry(feature.geometry) : '');
+        const isSameSpan = Boolean(!isJalurLayer && (matchesFilteredCode || (normSelSpan && normFeatSpan === normSelSpan)));
         const isSameDesa = Boolean(
           matchesFilteredCode ||
-          !normSelDesa ||
-          normFeatDesa === normSelDesa ||
-          (!normFeatDesa && isSameSpan)
+          !selectedDesa ||
+          isSameDesaName(featDesa, selectedDesa) ||
+          (!normalizeDesa(featDesa) && isSameSpan)
         );
         const isPointGeom = feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint';
         const isFeatureTower = isTowerLayer || (
@@ -1917,9 +2027,9 @@ export default function PetaBidangTanah({
 
         // Collect neighboring-village parcel polygons (non-null DESA !== selectedDesa) to render empty Koridor ROW lines
         const isOtherDesaBidang =
-          Boolean(normSelDesa) &&
+          Boolean(selectedDesa) &&
           isValidDesaName(featDesa) &&
-          normFeatDesa !== normSelDesa &&
+          !isSameDesaName(featDesa, selectedDesa) &&
           !matchesFilteredCode &&
           !isJalurLayer &&
           !isFeatureTower &&
@@ -2354,7 +2464,7 @@ export default function PetaBidangTanah({
     // Inject SVG diagonal hatch & wavy water pattern definitions into Top Map's SVG container
     ensureTopMapSvgHatchDefs(topMap);
 
-    // Fit camera view tightly to the rotated span (including both span parcels and endpoint towers)
+    // Fit camera view tightly to the rotated span (including both span parcels and nearby endpoint towers)
     // with multi-tier fallback so maps NEVER stay stranded at Central Java default when project GeoJSON/COG exists
     let cameraTier: 'span' | 'desa' | 'any_span' | 'all_geojson' | 'cog' | 'none' = 'none';
     let boundsToFit: L.LatLngBounds[] = [];
@@ -2397,11 +2507,18 @@ export default function PetaBidangTanah({
       }
     });
 
-    // Always include the active span's endpoint towers so Tower Kecil (Left) and Tower Besar (Right) are framed
+    // Include active span endpoint towers ONLY if they are within 2.5 km of the span's parcels (prevents stray outliers from zooming out)
+    const parcelRefLat = samplePoints.length > 0 ? samplePoints.reduce((s, p) => s + p.lat, 0) / samplePoints.length : null;
+    const parcelRefLng = samplePoints.length > 0 ? samplePoints.reduce((s, p) => s + p.lng, 0) / samplePoints.length : null;
+    const parcelCosLat = parcelRefLat !== null ? Math.cos((parcelRefLat * Math.PI) / 180) : 1;
+
     towerPoints.forEach(tw => {
-      if (Number.isFinite(tw.lat) && Number.isFinite(tw.lng)) {
-        samplePoints.push({ lat: tw.lat, lng: tw.lng });
+      if (!Number.isFinite(tw.lat) || !Number.isFinite(tw.lng)) return;
+      if (parcelRefLat !== null && parcelRefLng !== null && (spanBidangBounds.length > 0 || spanOtherBounds.length > 0)) {
+        const distM = Math.hypot((tw.lng - parcelRefLng) * 111412.84 * parcelCosLat, (tw.lat - parcelRefLat) * 111132.92);
+        if (distM > 2500) return;
       }
+      samplePoints.push({ lat: tw.lat, lng: tw.lng });
     });
 
     setRenderMatchStats({
@@ -2447,15 +2564,15 @@ export default function PetaBidangTanah({
       const centerLng = refLng + midDE / metersPerDegLng;
 
       const spanWidthMeters = Math.max(maxScreenX - minScreenX, 60);
-      const spanHeightMeters = Math.max(maxScreenY - minScreenY, 35);
+      const spanHeightMeters = Math.max(maxScreenY - minScreenY, 30);
 
       const visibleViewport = topMapContainerRef.current?.parentElement?.parentElement;
       const visibleWidthPx = visibleViewport?.clientWidth || 1200;
       const visibleHeightPx = visibleViewport?.clientHeight || 135;
 
       const reqMetersPerPx = Math.max(
-        spanWidthMeters / (visibleWidthPx * 0.85),
-        spanHeightMeters / (visibleHeightPx * 0.80)
+        spanWidthMeters / (visibleWidthPx * 0.88),
+        spanHeightMeters / (visibleHeightPx * 0.84)
       );
       const rawZoom = Math.log2((156543.03392 * cosLat) / reqMetersPerPx);
       const minAllowedZoom = cameraTier === 'span' ? 14.5 : 11;
@@ -2490,7 +2607,7 @@ export default function PetaBidangTanah({
         if ((bottomMap as any)._mapPane && bottomMap.hasLayer(bottomLayerGroup)) bottomMap.removeLayer(bottomLayerGroup);
       } catch {}
     };
-  }, [loadedGeoJSONs, selectedDesa, selectedSpan, effectiveRotationAngle, towerPoints, orderedTowerSegments, filteredRecordCodeSet, cogMeta?.boundsLatLng]);
+  }, [loadedGeoJSONs, selectedDesa, selectedSpan, effectiveRotationAngle, towerPoints, orderedTowerSegments, filteredRecordCodeSet, cogMeta?.boundsLatLng, fitSpanTrigger]);
 
   // Invalidate map size when rotation changes to ensure tiles fill oversized canvas
   useEffect(() => {
@@ -2771,6 +2888,15 @@ export default function PetaBidangTanah({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setFitSpanTrigger(prev => prev + 1)}
+              className="px-3 py-2.5 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/40 text-xs font-bold rounded-xl transition flex items-center gap-1.5 shadow cursor-pointer"
+              title="Paskan tampilan & zoom kedua peta tepat ke Span aktif saat ini"
+            >
+              <Crosshair className="w-4 h-4" />
+              <span>Zoom per Span</span>
+            </button>
             <button
               onClick={() => setCogPanelOpen(prev => !prev)}
               className={`px-3.5 py-2.5 text-xs font-bold rounded-xl transition flex items-center gap-2 shadow cursor-pointer border ${
