@@ -77,30 +77,52 @@ export function parseBangkinangOwnerIdentity(r: LandRecord): BangkinangIdentityR
 }
 
 /**
- * Formats "Jenis Bukti Kepemilikan" lines centered per parcel block, e.g.:
- *   SPH
- *   NOMOR : 352/SPH/KTI/2011
- *   APH
+ * Formats "Jenis Bukti Kepemilikan" lines per parcel block (matching standard jalur completeness):
+ *   1. JENIS_ALAS_HAK (e.g. SHM / SPH / SKT / SURAT KETERANGAN)
+ *   2. NOMER_HAK (e.g. NOMOR : 352/SPH/KTI/2011)
+ *   3. NAMA_ALAS_HAK (nama pemilik pada alas hak)
+ *   4. LUAS_YANG_ADA_PADA_ALAS_HAK (e.g. 12500 M²)
+ *   5. KETERANGAN_ALAS_HAK (catatan / tahun / keterangan tambahan)
  */
 export function getBangkinangBuktiLines(r: LandRecord): string[] {
   const lines: string[] = [];
+  const pushClean = (val: string) => {
+    String(val || '')
+      .split(/\r?\n/)
+      .map(s => s.trim())
+      .filter(s => s && s !== '-')
+      .forEach(s => lines.push(s.toUpperCase()));
+  };
+
   const jenis = (r.JENIS_ALAS_HAK || '').trim();
   const nomor = (r.NOMER_HAK || '').trim();
+  const namaHak = (r.NAMA_ALAS_HAK || '').trim();
+  const luasHakRaw = (r.LUAS_YANG_ADA_PADA_ALAS_HAK || '').toString().trim();
+  const luasHakFormatted =
+    luasHakRaw && luasHakRaw !== '-' && luasHakRaw !== '0'
+      ? (/m²|m2/i.test(luasHakRaw) ? luasHakRaw : `${luasHakRaw} M²`)
+      : '';
   const ket = (r.KETERANGAN_ALAS_HAK || '').trim();
 
   if (jenis && jenis !== '-') {
-    lines.push(jenis.toUpperCase());
+    pushClean(jenis);
   }
   if (nomor && nomor !== '-') {
     const upperNo = nomor.toUpperCase();
     if (/^(NOMOR|NO\.?)\b/.test(upperNo)) {
-      lines.push(upperNo);
+      pushClean(upperNo);
     } else {
-      lines.push(`NOMOR : ${upperNo}`);
+      pushClean(`NOMOR : ${upperNo}`);
     }
   }
+  if (namaHak && namaHak !== '-') {
+    pushClean(namaHak);
+  }
+  if (luasHakFormatted) {
+    pushClean(luasHakFormatted);
+  }
   if (ket && ket !== '-') {
-    lines.push(ket.toUpperCase());
+    pushClean(ket);
   }
 
   return lines.length > 0 ? lines : ['-'];

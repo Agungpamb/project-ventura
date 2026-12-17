@@ -2017,8 +2017,10 @@ export default function DaftarNominatifPanel({
                                         key={bIdx}
                                         className={
                                           bIdx === 0
-                                            ? 'font-bold text-amber-300 [html.light_&]:!text-slate-950 text-[11px]'
-                                            : 'text-[10.5px] text-slate-200 [html.light_&]:!text-slate-900 font-mono'
+                                            ? 'font-bold text-amber-300 [html.light_&]:!text-slate-950 text-[11px] break-words'
+                                            : bIdx === 1
+                                            ? 'text-[10.5px] text-slate-200 [html.light_&]:!text-slate-900 font-mono font-semibold break-words'
+                                            : 'text-[10.5px] text-slate-300 [html.light_&]:!text-slate-800 font-medium break-words'
                                         }
                                       >
                                         {line}
