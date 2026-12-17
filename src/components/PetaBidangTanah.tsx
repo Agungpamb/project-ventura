@@ -3502,7 +3502,7 @@ export default function PetaBidangTanah({
               className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-white border-b border-black"
             >
               <div
-                className="w-[360%] h-[750%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center bg-white"
+                className="w-[155%] h-[1600%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center bg-white"
                 style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
               >
                 <div ref={topMapContainerRef} className="w-full h-full z-0 bg-white" />
@@ -3515,7 +3515,7 @@ export default function PetaBidangTanah({
             {/* BAND 2: MUKA PETA 2 — FOTO CITRA DRONE / SATELIT (23% height) */}
             <div className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-slate-900 border-y border-black">
               <div
-                className="w-[360%] h-[750%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
+                className="w-[155%] h-[1600%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
                 style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
               >
                 <div ref={bottomMapContainerRef} className="w-full h-full z-0" />
