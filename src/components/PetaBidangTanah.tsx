@@ -437,7 +437,7 @@ const ensureTopMapSvgHatchDefs = (map: L.Map | null) => {
     bg.setAttribute('width', String(spacing));
     bg.setAttribute('height', String(spacing));
     bg.setAttribute('fill', '#ffffff');
-    bg.setAttribute('fill-opacity', '0.88');
+    bg.setAttribute('fill-opacity', '0');
     pat.appendChild(bg);
 
     const line = document.createElementNS(svgNS, 'line');
@@ -806,6 +806,28 @@ const getFeatureCentroidLngLat = (geom: any): { lng: number; lat: number } | nul
   };
   walk(geom.coordinates);
   return count > 0 ? { lng: sumLng / count, lat: sumLat / count } : null;
+};
+
+const extractSampleVertices = (geom: any, maxPoints = 60): Array<{ lat: number; lng: number }> => {
+  const pts: Array<{ lat: number; lng: number }> = [];
+  if (!geom?.coordinates) return pts;
+  const walk = (c: any) => {
+    if (Array.isArray(c) && typeof c[0] === 'number' && typeof c[1] === 'number') {
+      const lng = Number(c[0]);
+      const lat = Number(c[1]);
+      if (Number.isFinite(lng) && Number.isFinite(lat) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+        pts.push({ lat, lng });
+      }
+    } else if (Array.isArray(c)) {
+      for (let i = 0; i < c.length; i++) walk(c[i]);
+    }
+  };
+  walk(geom.coordinates);
+  if (pts.length <= maxPoints) return pts;
+  const step = Math.ceil(pts.length / maxPoints);
+  const sampled: Array<{ lat: number; lng: number }> = [];
+  for (let i = 0; i < pts.length; i += step) sampled.push(pts[i]);
+  return sampled;
 };
 
 export default function PetaBidangTanah({
@@ -1954,11 +1976,14 @@ export default function PetaBidangTanah({
 
     const spanBidangBounds: L.LatLngBounds[] = [];
     const spanOtherBounds: L.LatLngBounds[] = [];
-    const desaBidangBounds: L.LatLngBounds[] = [];
-    const anySpanBounds: L.LatLngBounds[] = [];
-    const allLoadedBounds: L.LatLngBounds[] = [];
+    const spanBidangVertices: Array<{ lat: number; lng: number }> = [];
+    const spanOtherVertices: Array<{ lat: number; lng: number }> = [];
+    const desaVertices: Array<{ lat: number; lng: number }> = [];
+    const anySpanVertices: Array<{ lat: number; lng: number }> = [];
+    const allLoadedVertices: Array<{ lat: number; lng: number }> = [];
     const activeBidangRings: LngLatRing[] = [];
     const otherDesaBidangRings: LngLatRing[] = [];
+    const foregroundStrokeLayers: Array<L.GeoJSON> = [];
 
     let parcelColorSeq = 0;
     let totalFeaturesCount = 0;
@@ -2015,13 +2040,12 @@ export default function PetaBidangTanah({
           )
         );
 
-        // Track loose geometry bounds for fallback so the camera NEVER stays stranded in Central Java
-        if (allLoadedBounds.length < 400) {
+        // Track actual geometry vertices for fallback so the camera NEVER stays stranded in Central Java
+        if (allLoadedVertices.length < 800) {
           const c = getFeatureCentroidLngLat(feature.geometry);
           if (c && Math.abs(c.lat) <= 90 && Math.abs(c.lng) <= 180) {
-            const ptBound = L.latLngBounds([c.lat, c.lng], [c.lat, c.lng]);
-            allLoadedBounds.push(ptBound);
-            if (isSameSpan) anySpanBounds.push(ptBound);
+            allLoadedVertices.push(c);
+            if (isSameSpan) anySpanVertices.push(c);
           }
         }
 
@@ -2209,11 +2233,14 @@ export default function PetaBidangTanah({
 
           const towerLabel = featPropsTower(feature.properties, layer);
 
-          // Tapak Tower Point marker: only render the clean yellow label box (#FEF9C3) without synthetic red box
-          // (user's GeoJSON already provides the Tapak Tower square/cross geometry)
-          const buildTowerMarkerHtml = () => `
+          // Pure text tower label (no background/border wrapper box so Tapak Tower geometry underneath remains unobstructed)
+          const buildTowerMarkerHtml = (isBottomMap = false) => `
               <div class="relative flex items-center justify-center pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
-                <span class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 whitespace-nowrap leading-tight shadow-xs">
+                <span style="${
+                  isBottomMap
+                    ? 'color: #ffffff; text-shadow: -1px -1px 0 rgba(0,0,0,0.95), 1px -1px 0 rgba(0,0,0,0.95), -1px 1px 0 rgba(0,0,0,0.95), 1px 1px 0 rgba(0,0,0,0.95), 0 1px 3px rgba(0,0,0,0.9);'
+                    : 'color: #0f172a; text-shadow: -1px -1px 0 rgba(255,255,255,0.92), 1px -1px 0 rgba(255,255,255,0.92), -1px 1px 0 rgba(255,255,255,0.92), 1px 1px 0 rgba(255,255,255,0.92);'
+                }" class="font-extrabold text-[9.5px] whitespace-nowrap leading-none tracking-tight">
                   ${towerLabel}
                 </span>
               </div>
@@ -2221,6 +2248,7 @@ export default function PetaBidangTanah({
 
           // Render on Top & Bottom Maps (wrapped in try/catch so one malformed geometry never aborts the span render)
           let topGeoLayer: L.GeoJSON | null = null;
+          let bottomGeoLayer: L.GeoJSON | null = null;
           try {
             topGeoLayer = L.geoJSON(feature, {
               style: () => topStyle,
@@ -2228,9 +2256,9 @@ export default function PetaBidangTanah({
                 if (isFeatureTower) {
                   const icon = L.divIcon({
                     className: 'custom-tower-marker-top',
-                    html: buildTowerMarkerHtml(),
-                    iconSize: [48, 18],
-                    iconAnchor: [24, 9]
+                    html: buildTowerMarkerHtml(false),
+                    iconSize: [48, 16],
+                    iconAnchor: [24, 8]
                   });
                   return L.marker(latlng, { icon });
                 }
@@ -2241,7 +2269,7 @@ export default function PetaBidangTanah({
                   // No redundant label on corridor/tapak line segments
                 } else if (isFeatureTower) {
                   if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
-                    const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
+                    const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; color: #0f172a; text-shadow: -1px -1px 0 rgba(255,255,255,0.92), 1px -1px 0 rgba(255,255,255,0.92), -1px 1px 0 rgba(255,255,255,0.92), 1px 1px 0 rgba(255,255,255,0.92);" class="font-extrabold text-[9.5px] leading-none tracking-tight pointer-events-none">${towerLabel}</div>`;
                     l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                   }
                 } else if (displayLabel && !isBuilding1 && !isBuilding2) {
@@ -2289,15 +2317,15 @@ export default function PetaBidangTanah({
             }).addTo(topLayerGroup);
 
             // Render on Bottom Map
-            L.geoJSON(feature, {
+            bottomGeoLayer = L.geoJSON(feature, {
               style: () => bottomStyle,
               pointToLayer: (feat, latlng) => {
                 if (isFeatureTower) {
                   const icon = L.divIcon({
                     className: 'custom-tower-marker-bottom',
-                    html: buildTowerMarkerHtml(),
-                    iconSize: [48, 18],
-                    iconAnchor: [24, 9]
+                    html: buildTowerMarkerHtml(true),
+                    iconSize: [48, 16],
+                    iconAnchor: [24, 8]
                   });
                   return L.marker(latlng, { icon });
                 }
@@ -2308,7 +2336,7 @@ export default function PetaBidangTanah({
                   // Label comes cleanly from the Point As Tower layer
                 } else if (isFeatureTower) {
                   if (feat.geometry?.type !== 'Point' && feat.geometry?.type !== 'LineString' && feat.geometry?.type !== 'MultiLineString') {
-                    const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap;" class="bg-[#FEF9C3] text-slate-950 font-bold text-[9.5px] px-1.5 py-[1px] border border-slate-700/80 leading-tight">${towerLabel}</div>`;
+                    const labelHtml = `<div style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center; display: inline-block; white-space: nowrap; color: #ffffff; text-shadow: -1px -1px 0 rgba(0,0,0,0.95), 1px -1px 0 rgba(0,0,0,0.95), -1px 1px 0 rgba(0,0,0,0.95), 1px 1px 0 rgba(0,0,0,0.95), 0 1px 3px rgba(0,0,0,0.9);" class="font-extrabold text-[9.5px] leading-none tracking-tight pointer-events-none">${towerLabel}</div>`;
                     l.bindTooltip(labelHtml, { permanent: true, direction: 'center', className: 'map-tower-tooltip' });
                   }
                 } else if (displayLabel && !isBuilding1 && !isBuilding2) {
@@ -2358,19 +2386,29 @@ export default function PetaBidangTanah({
             console.warn('Melewati fitur GeoJSON bermasalah di Peta Bidang Tanah:', featErr);
           }
 
-          // Collect bounds for camera fit - prioritize bidang layer in active span, then same desa
+          if (isJalurLayer || isLineTapakTower || isBatasDesa) {
+            if (topGeoLayer) foregroundStrokeLayers.push(topGeoLayer);
+            if (bottomGeoLayer) foregroundStrokeLayers.push(bottomGeoLayer);
+          }
+
+          // Collect actual vertices (instead of unrotated bbox corners) & bounds for tight rotated span fitting
           const featBounds = topGeoLayer ? topGeoLayer.getBounds() : null;
           if (featBounds && featBounds.isValid()) {
             if (isSameDesa && !isJalurLayer && !isFeatureTower) {
               matchedDesaCount++;
-              desaBidangBounds.push(featBounds);
+              if (desaVertices.length < 1500) {
+                desaVertices.push(...extractSampleVertices(feature.geometry, 24));
+              }
             }
             if (isSameSpan) {
               matchedSpanCount++;
+              const verts = extractSampleVertices(feature.geometry, 60);
               if (layer.type === 'bidang') {
                 spanBidangBounds.push(featBounds);
+                spanBidangVertices.push(...verts);
               } else {
                 spanOtherBounds.push(featBounds);
+                spanOtherVertices.push(...verts);
               }
             }
           }
@@ -2461,60 +2499,56 @@ export default function PetaBidangTanah({
       }
     }
 
+    // Ensure Koridor ROW, Tapak Tower line geometry, and Batas Desa strokes sit cleanly above parcel fills
+    foregroundStrokeLayers.forEach(fgLayer => {
+      try {
+        if (typeof (fgLayer as any).bringToFront === 'function') {
+          (fgLayer as any).bringToFront();
+        }
+      } catch {}
+    });
+
     // Inject SVG diagonal hatch & wavy water pattern definitions into Top Map's SVG container
     ensureTopMapSvgHatchDefs(topMap);
 
-    // Fit camera view tightly to the rotated span (including both span parcels and nearby endpoint towers)
-    // with multi-tier fallback so maps NEVER stay stranded at Central Java default when project GeoJSON/COG exists
+    // Fit camera view tightly to the rotated span (almost 1 full span per map face, capped at max scale 1:2000)
+    // using actual polygon vertices instead of unrotated axis-aligned bounding box corners
     let cameraTier: 'span' | 'desa' | 'any_span' | 'all_geojson' | 'cog' | 'none' = 'none';
-    let boundsToFit: L.LatLngBounds[] = [];
-    if (spanBidangBounds.length > 0) {
-      boundsToFit = spanBidangBounds;
+    const samplePoints: Array<{ lat: number; lng: number }> = [];
+
+    if (spanBidangVertices.length > 0) {
+      samplePoints.push(...spanBidangVertices);
       cameraTier = 'span';
-    } else if (spanOtherBounds.length > 0) {
-      boundsToFit = spanOtherBounds;
+    } else if (spanOtherVertices.length > 0) {
+      samplePoints.push(...spanOtherVertices);
       cameraTier = 'span';
     } else if (towerPoints.length > 0) {
       cameraTier = 'span';
-    } else if (desaBidangBounds.length > 0) {
-      boundsToFit = desaBidangBounds;
+    } else if (desaVertices.length > 0) {
+      samplePoints.push(...desaVertices);
       cameraTier = 'desa';
-    } else if (anySpanBounds.length > 0) {
-      boundsToFit = anySpanBounds;
+    } else if (anySpanVertices.length > 0) {
+      samplePoints.push(...anySpanVertices);
       cameraTier = 'any_span';
-    } else if (allLoadedBounds.length > 0) {
-      boundsToFit = allLoadedBounds;
+    } else if (allLoadedVertices.length > 0) {
+      samplePoints.push(...allLoadedVertices);
       cameraTier = 'all_geojson';
     } else if (cogMeta?.boundsLatLng?.isValid()) {
-      boundsToFit = [cogMeta.boundsLatLng];
+      const b = cogMeta.boundsLatLng;
+      const sw = b.getSouthWest();
+      const ne = b.getNorthEast();
+      samplePoints.push({ lat: sw.lat, lng: sw.lng }, { lat: ne.lat, lng: ne.lng });
       cameraTier = 'cog';
     }
 
-    const samplePoints: Array<{ lat: number; lng: number }> = [];
-
-    boundsToFit.forEach(b => {
-      if (b.isValid()) {
-        const sw = b.getSouthWest();
-        const ne = b.getNorthEast();
-        const nw = b.getNorthWest();
-        const se = b.getSouthEast();
-        samplePoints.push(
-          { lat: sw.lat, lng: sw.lng },
-          { lat: ne.lat, lng: ne.lng },
-          { lat: nw.lat, lng: nw.lng },
-          { lat: se.lat, lng: se.lng }
-        );
-      }
-    });
-
-    // Include active span endpoint towers ONLY if they are within 2.5 km of the span's parcels (prevents stray outliers from zooming out)
+    // Include active span endpoint towers ONLY if within 2.5 km of parcel cluster (prevents stray outliers from zooming out)
     const parcelRefLat = samplePoints.length > 0 ? samplePoints.reduce((s, p) => s + p.lat, 0) / samplePoints.length : null;
     const parcelRefLng = samplePoints.length > 0 ? samplePoints.reduce((s, p) => s + p.lng, 0) / samplePoints.length : null;
     const parcelCosLat = parcelRefLat !== null ? Math.cos((parcelRefLat * Math.PI) / 180) : 1;
 
     towerPoints.forEach(tw => {
       if (!Number.isFinite(tw.lat) || !Number.isFinite(tw.lng)) return;
-      if (parcelRefLat !== null && parcelRefLng !== null && (spanBidangBounds.length > 0 || spanOtherBounds.length > 0)) {
+      if (parcelRefLat !== null && parcelRefLng !== null && (spanBidangVertices.length > 0 || spanOtherVertices.length > 0)) {
         const distM = Math.hypot((tw.lng - parcelRefLng) * 111412.84 * parcelCosLat, (tw.lat - parcelRefLat) * 111132.92);
         if (distM > 2500) return;
       }
@@ -2564,21 +2598,28 @@ export default function PetaBidangTanah({
       const centerLng = refLng + midDE / metersPerDegLng;
 
       const spanWidthMeters = Math.max(maxScreenX - minScreenX, 60);
-      const spanHeightMeters = Math.max(maxScreenY - minScreenY, 30);
-
-      const visibleViewport = topMapContainerRef.current?.parentElement?.parentElement;
-      const visibleWidthPx = visibleViewport?.clientWidth || 1200;
-      const visibleHeightPx = visibleViewport?.clientHeight || 135;
-
-      const reqMetersPerPx = Math.max(
-        spanWidthMeters / (visibleWidthPx * 0.88),
-        spanHeightMeters / (visibleHeightPx * 0.84)
-      );
-      const rawZoom = Math.log2((156543.03392 * cosLat) / reqMetersPerPx);
-      const minAllowedZoom = cameraTier === 'span' ? 14.5 : 11;
-      const idealZoom = Math.max(minAllowedZoom, Math.min(19.5, Math.floor(rawZoom * 10) / 10));
+      const spanHeightMeters = Math.max(maxScreenY - minScreenY, 24);
 
       const applyView = () => {
+        const visibleViewport = topMapContainerRef.current?.parentElement?.parentElement;
+        const visibleWidthPx = Math.max(visibleViewport?.clientWidth || 1180, 600);
+        const visibleHeightPx = Math.max(visibleViewport?.clientHeight || 115, 70);
+
+        const reqMetersPerPx = Math.max(
+          spanWidthMeters / (visibleWidthPx * 0.90),
+          spanHeightMeters / (visibleHeightPx * 0.82)
+        );
+        const rawZoom = Math.log2((156543.03392 * cosLat) / reqMetersPerPx);
+
+        // Enforce maximum scale rule <= 1:2000 on span sheets (never zoomed out to 1:2300 / 1:4400)
+        const maxMetersPerPxFor2000 = (1950 * 0.526) / visibleWidthPx;
+        const minZoomForScale2000 = Math.log2((156543.03392 * cosLat) / maxMetersPerPxFor2000);
+        const minAllowedZoom =
+          cameraTier === 'span'
+            ? Math.max(14.5, Math.ceil(minZoomForScale2000 * 10) / 10)
+            : 11;
+        const idealZoom = Math.max(minAllowedZoom, Math.min(19.5, Math.floor(rawZoom * 10) / 10));
+
         if ((topMap as any)._mapPane) {
           topMap.invalidateSize();
           topMap.setView([centerLat, centerLng], idealZoom, { animate: false });
@@ -3453,12 +3494,12 @@ export default function PetaBidangTanah({
           }}
         >
           {/* INNER NEATLINE OUTER FRAME (526 mm × 219 mm proportional box) */}
-          <div className="flex-1 min-h-0 border-[1.8px] border-black bg-white flex flex-col overflow-hidden">
+          <div className="flex-1 min-h-0 border-[2px] border-black bg-white flex flex-col overflow-hidden">
 
             {/* BAND 1: MUKA PETA 1 — SKETSA VEKTOR PUTIH (23% height) */}
             <div
               id="pbt-top-map-root"
-              className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-white border-b-[1.4px] border-black"
+              className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-white border-b border-black"
             >
               <div
                 className="w-[360%] h-[750%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center bg-white"
@@ -3472,7 +3513,7 @@ export default function PetaBidangTanah({
             <div className="h-[2.3%] shrink-0 bg-white" />
 
             {/* BAND 2: MUKA PETA 2 — FOTO CITRA DRONE / SATELIT (23% height) */}
-            <div className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-slate-900 border-y-[1.4px] border-black">
+            <div className="relative w-full h-[23%] shrink-0 overflow-hidden flex items-center justify-center bg-slate-900 border-y border-black">
               <div
                 className="w-[360%] h-[750%] shrink-0 transition-transform duration-300 origin-center flex items-center justify-center"
                 style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
@@ -3485,10 +3526,10 @@ export default function PetaBidangTanah({
             <div className="h-[1.6%] shrink-0 bg-white" />
 
             {/* BAND 3: UNIFIED CARTOGRAPHIC INFO BAR (LEGENDA | UTARA & SKALA | KOORDINAT TOWER) */}
-            <div className="h-[13.8%] shrink-0 border-y-[1.4px] border-black grid grid-cols-[40.5%_30.5%_29%] bg-white text-black">
+            <div className="h-[13.8%] shrink-0 border-y border-black grid grid-cols-[40.5%_30.5%_29%] bg-white text-black">
 
               {/* COL 1: LEGENDA */}
-              <div className="border-r-[1.3px] border-black px-2.5 py-1 flex items-center gap-2 overflow-hidden">
+              <div className="border-r border-black px-2.5 py-1 flex items-center gap-2 overflow-hidden">
                 <div className="self-start pt-0.5 text-[9.5px] font-semibold tracking-tight whitespace-nowrap shrink-0">
                   LEGENDA :
                 </div>
@@ -3574,16 +3615,16 @@ export default function PetaBidangTanah({
               </div>
 
               {/* COL 2: NORTH ARROW + SKALA + GRAPHIC SCALE BAR */}
-              <div className="border-r-[1.3px] border-black flex flex-col justify-between bg-white">
+              <div className="border-r border-black flex flex-col justify-between bg-white">
                 {/* Top Sub-Row: Rotated North Arrow (Left) | Skala Text (Right) */}
-                <div className="grid grid-cols-[44%_56%] flex-1 min-h-0">
+                <div className="grid grid-cols-[44%_56%] flex-1 min-h-0 border-b border-black">
                   <div className="flex items-center justify-center py-0.5">
                     <div
                       className="flex items-center justify-center transition-transform duration-300"
                       style={{ transform: `rotate(${effectiveRotationAngle}deg)` }}
                       title={`Arah Utara (Rotasi Web: ${effectiveRotationAngle.toFixed(1)}°)`}
                     >
-                      <svg viewBox="0 0 36 44" className="w-7 h-8">
+                      <svg viewBox="0 0 36 44" className="w-6 h-7">
                         <text
                           x="18"
                           y="10"
@@ -3601,7 +3642,7 @@ export default function PetaBidangTanah({
                       </svg>
                     </div>
                   </div>
-                  <div className="border-l-[1.2px] border-black flex items-center justify-center px-2">
+                  <div className="border-l border-black flex items-center justify-center px-2">
                     <span className="text-[11px] font-semibold tracking-tight text-black">
                       Skala: {currentScaleText}
                     </span>
@@ -3650,9 +3691,9 @@ export default function PetaBidangTanah({
               <div className="bg-white overflow-hidden">
                 <table className="w-full h-full border-collapse text-center text-[10px] text-black">
                   <thead>
-                    <tr className="border-b-[1.2px] border-black font-semibold">
-                      <th className="py-1 px-1.5 border-r-[1.2px] border-black w-[24%]">TOWER</th>
-                      <th className="py-1 px-1.5 border-r-[1.2px] border-black w-[38%]">X</th>
+                    <tr className="border-b border-black font-semibold">
+                      <th className="py-1 px-1.5 border-r border-black w-[24%]">TOWER</th>
+                      <th className="py-1 px-1.5 border-r border-black w-[38%]">X</th>
                       <th className="py-1 px-1.5 w-[38%]">Y</th>
                     </tr>
                   </thead>
@@ -3660,10 +3701,10 @@ export default function PetaBidangTanah({
                     {towerPoints.length > 0 ? (
                       towerPoints.slice(0, 3).map((tw, idx) => (
                         <tr key={idx} className={idx < Math.min(towerPoints.length, 3) - 1 ? 'border-b border-black' : ''}>
-                          <td className="py-0.5 px-1.5 border-r-[1.2px] border-black font-semibold whitespace-nowrap">
+                          <td className="py-0.5 px-1.5 border-r border-black font-semibold whitespace-nowrap">
                             {tw.name}
                           </td>
-                          <td className="py-0.5 px-1.5 border-r-[1.2px] border-black font-normal tabular-nums">
+                          <td className="py-0.5 px-1.5 border-r border-black font-normal tabular-nums">
                             {Number(Number(tw.utmX ?? tw.lng ?? 0).toFixed(3))}
                           </td>
                           <td className="py-0.5 px-1.5 font-normal tabular-nums">
@@ -3688,7 +3729,7 @@ export default function PetaBidangTanah({
               {parcelTableBlocks.map((blockRows, blockIdx) => (
                 <table
                   key={blockIdx}
-                  className="border-collapse text-[8.5px] text-black shrink-0"
+                  className={`border-collapse text-[8.5px] text-black shrink-0 ${blockIdx > 0 ? 'border-l border-black' : ''}`}
                   style={{ width: '21.5%', minWidth: '245px' }}
                 >
                   <thead>
