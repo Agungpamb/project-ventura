@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState, useMemo } from 'react';
 import L from 'leaflet';
 import { toPng } from 'html-to-image';
 import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
 import { 
   Map as MapIcon, Layers, Compass, RotateCw, Printer, Search, 
   ChevronDown, Info, Shield, CheckCircle2, FileText, ArrowUp, Download, Image as ImageIcon, Loader2,
-  Edit3, ExternalLink, Trash2, MapPin, Navigation, X, Link2, Eye, EyeOff, Crosshair, AlertCircle
+  Edit3, ExternalLink, Trash2, MapPin, Navigation, X, Link2, Eye, EyeOff, Crosshair, AlertCircle,
+  Package, CheckSquare, Square
 } from 'lucide-react';
 import DeleteParcelModal from "./DeleteParcelModal";
 import type { LandRecord } from '../types';
@@ -863,6 +865,8 @@ export default function PetaBidangTanah({
   const [cogMeta, setCogMeta] = useState<CogLayerMetadata | null>(null);
   const [cogError, setCogError] = useState<string | null>(null);
   const [cogActiveTiles, setCogActiveTiles] = useState<number>(0);
+  const cogActiveTilesRef = useRef<number>(0);
+  cogActiveTilesRef.current = cogActiveTiles;
   const [customDriveApiKey, setCustomDriveApiKey] = useState<string>(() => getLocalCustomDriveApiKey());
   const isGuestRole = (role || '').toLowerCase() === 'tamu' || (role || '').toLowerCase() === 'guest';
 
@@ -883,6 +887,17 @@ export default function PetaBidangTanah({
   const [currentScaleText, setCurrentScaleText] = useState<string>('1:700');
   const [isExportingPNG, setIsExportingPNG] = useState<boolean>(false);
   const [isExportingPDF, setIsExportingPDF] = useState<boolean>(false);
+  const [isBatchModalOpen, setIsBatchModalOpen] = useState<boolean>(false);
+  const [batchScopeMode, setBatchScopeMode] = useState<'PER_DESA' | 'CUSTOM_SPANS'>('PER_DESA');
+  const [batchFormat, setBatchFormat] = useState<'PDF_ZIP' | 'COMBINED_PDF' | 'PNG_ZIP' | 'BOTH_ZIP'>('PDF_ZIP');
+  const [batchSelectedDesas, setBatchSelectedDesas] = useState<Set<string>>(new Set());
+  const [batchSelectedSpanKeys, setBatchSelectedSpanKeys] = useState<Set<string>>(new Set());
+  const [batchDesaFilter, setBatchDesaFilter] = useState<string>('ALL');
+  const [batchSearchQuery, setBatchSearchQuery] = useState<string>('');
+  const [isBatchRunning, setIsBatchRunning] = useState<boolean>(false);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number; label: string } | null>(null);
+  const [batchStatusMsg, setBatchStatusMsg] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
+  const batchCancelRef = useRef<boolean>(false);
   const [fitSpanTrigger, setFitSpanTrigger] = useState<number>(0);
   const [renderMatchStats, setRenderMatchStats] = useState<{
     matchedSpanCount: number;
@@ -2507,10 +2522,13 @@ export default function PetaBidangTanah({
         }
 
         // Render subtle upright village name labels inside inactive-village ROW corridor segments
+        // Anchored tightly to the active span's midpoint so labels never drift outside the zoomed map viewport
         const nearbyCorridorEntries = otherDesaCorridorEntries.filter(e => ringNearRef(e.ring));
         if (nearbyCorridorEntries.length > 0) {
-          const LABEL_PAD_DEG = 0.01; // Prefer corridor pieces directly inside/adjacent to active span frame
+          const LABEL_PAD_DEG = 0.015;
           const byOtherDesa = new Map<string, { label: string; ringCentroids: Array<{ lat: number; lng: number }> }>();
+          const spanCenterLat = hasRefBox ? (refMinLat + refMaxLat) / 2 : 0;
+          const spanCenterLng = hasRefBox ? (refMinLng + refMaxLng) / 2 : 0;
 
           nearbyCorridorEntries.forEach(entry => {
             const bb = computeRingBBox(entry.ring);
@@ -2531,17 +2549,17 @@ export default function PetaBidangTanah({
 
           byOtherDesa.forEach(group => {
             if (group.ringCentroids.length === 0) return;
-            const meanLat = group.ringCentroids.reduce((s, p) => s + p.lat, 0) / group.ringCentroids.length;
-            const meanLng = group.ringCentroids.reduce((s, p) => s + p.lng, 0) / group.ringCentroids.length;
 
-            // Anchor to the actual corridor ring centroid closest to the mean so the label always sits INSIDE the ROW corridor
+            // Anchor inside the inactive Desa corridor ring closest to the active span midpoint (guarantees visibility inside the frame)
             let anchor = group.ringCentroids[0];
-            let bestDist = Infinity;
-            for (const pt of group.ringCentroids) {
-              const d2 = (pt.lat - meanLat) ** 2 + (pt.lng - meanLng) ** 2;
-              if (d2 < bestDist) {
-                bestDist = d2;
-                anchor = pt;
+            if (hasRefBox) {
+              let bestDist = Infinity;
+              for (const pt of group.ringCentroids) {
+                const d2 = (pt.lat - spanCenterLat) ** 2 + (pt.lng - spanCenterLng) ** 2;
+                if (d2 < bestDist) {
+                  bestDist = d2;
+                  anchor = pt;
+                }
               }
             }
 
@@ -2806,14 +2824,110 @@ export default function PetaBidangTanah({
       });
     });
 
-    const ROWS_PER_COL = 11;
     if (allRows.length === 0) return [allRows];
+    // Pack into balanced columns based on estimated wrapped line count so multi-line rows never overflow Band 4 height
+    const MAX_VISUAL_LINES_PER_COL = 12;
     const blocks: typeof allRows[] = [];
-    for (let i = 0; i < allRows.length; i += ROWS_PER_COL) {
-      blocks.push(allRows.slice(i, i + ROWS_PER_COL));
+    let currentCol: typeof allRows = [];
+    let currentLineLoad = 0;
+
+    for (const row of allRows) {
+      const pihakLines = Math.max(1, Math.ceil((row.pihak.length || 1) / 17));
+      const obyekLines = Math.max(1, Math.ceil((row.obyek.length || 1) / 12));
+      const estLines = Math.max(pihakLines, obyekLines);
+
+      if (currentCol.length > 0 && currentLineLoad + estLines > MAX_VISUAL_LINES_PER_COL) {
+        blocks.push(currentCol);
+        currentCol = [];
+        currentLineLoad = 0;
+      }
+      currentCol.push(row);
+      currentLineLoad += estLines;
+    }
+    if (currentCol.length > 0) {
+      blocks.push(currentCol);
     }
     return blocks;
   }, [filteredRecords]);
+
+  // All available (Desa, Span) combinations across project for Batch Export
+  const allBatchSpanPairs = useMemo(() => {
+    const map = new Map<string, { key: string; desa: string; span: string; parcelCount: number }>();
+    records.forEach(r => {
+      if (!r.DESA || !r.DESA.trim() || !isValidDesaName(r.DESA)) return;
+      if (!r.SPAN || !r.SPAN.trim()) return;
+      const desa = r.DESA.trim().toUpperCase();
+      const span = r.SPAN.trim().toUpperCase();
+      const normKey = `${normalizeDesa(desa)}|||${normalizeSpan(span) || span}`;
+      const existing = map.get(normKey);
+      if (existing) {
+        existing.parcelCount += 1;
+      } else {
+        map.set(normKey, { key: `${desa}|||${span}`, desa, span, parcelCount: 1 });
+      }
+    });
+
+    if (map.size === 0) {
+      loadedGeoJSONs.forEach(layer => {
+        if (!layer.data?.features || layer.type !== 'bidang') return;
+        layer.data.features.forEach((f: any) => {
+          const props = f.properties || {};
+          const d = extractDesaFromProps(props, layer);
+          const s = extractSpanFromProps(props, layer);
+          if (d && s && isValidDesaName(d)) {
+            const desa = d.trim().toUpperCase();
+            const span = s.trim().toUpperCase();
+            const normKey = `${normalizeDesa(desa)}|||${normalizeSpan(span) || span}`;
+            const existing = map.get(normKey);
+            if (existing) {
+              existing.parcelCount += 1;
+            } else {
+              map.set(normKey, { key: `${desa}|||${span}`, desa, span, parcelCount: 1 });
+            }
+          }
+        });
+      });
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      const dc = a.desa.localeCompare(b.desa, 'id-ID');
+      if (dc !== 0) return dc;
+      return a.span.localeCompare(b.span, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }, [records, loadedGeoJSONs]);
+
+  const openBatchExportModal = () => {
+    setBatchStatusMsg(null);
+    if (selectedDesa) {
+      setBatchSelectedDesas(new Set([selectedDesa]));
+      const activeDesaPairs = allBatchSpanPairs
+        .filter(p => isSameDesaName(p.desa, selectedDesa))
+        .map(p => p.key);
+      setBatchSelectedSpanKeys(new Set(activeDesaPairs));
+      setBatchDesaFilter(selectedDesa);
+    } else if (desaOptions.length > 0) {
+      setBatchSelectedDesas(new Set([desaOptions[0]]));
+      setBatchSelectedSpanKeys(new Set());
+      setBatchDesaFilter('ALL');
+    }
+    setIsBatchModalOpen(true);
+  };
+
+  const batchTargetsToExport = useMemo(() => {
+    if (batchScopeMode === 'PER_DESA') {
+      return allBatchSpanPairs.filter(p => batchSelectedDesas.has(p.desa));
+    }
+    return allBatchSpanPairs.filter(p => batchSelectedSpanKeys.has(p.key));
+  }, [allBatchSpanPairs, batchScopeMode, batchSelectedDesas, batchSelectedSpanKeys]);
+
+  const filteredBatchSpanOptions = useMemo(() => {
+    const q = batchSearchQuery.trim().toLowerCase();
+    return allBatchSpanPairs.filter(p => {
+      if (batchDesaFilter !== 'ALL' && p.desa !== batchDesaFilter) return false;
+      if (q && !p.desa.toLowerCase().includes(q) && !p.span.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allBatchSpanPairs, batchDesaFilter, batchSearchQuery]);
 
   // Quick rotation offset controls
   const handleQuickRotate = (delta: number) => {
@@ -2893,6 +3007,149 @@ export default function PetaBidangTanah({
       alert('Gagal mengunduh PDF 550×234 mm. Silakan coba lagi.');
     } finally {
       setIsExportingPDF(false);
+    }
+  };
+
+  // Batch Export Peta Bidang (Per Desa or Selected Spans -> ZIP of PDF/PNG or Single Combined Multi-Page PDF)
+  const handleRunBatchExport = async () => {
+    if (batchTargetsToExport.length === 0) {
+      setBatchStatusMsg({
+        type: 'warning',
+        text: 'Pilih minimal 1 Desa atau 1 Span untuk diekspor.'
+      });
+      return;
+    }
+
+    const origDesa = selectedDesa;
+    const origSpan = selectedSpan;
+    batchCancelRef.current = false;
+    setIsBatchRunning(true);
+    setBatchStatusMsg(null);
+
+    const waitMs = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const waitForSettledSpanCapture = async () => {
+      // Allow React state -> Leaflet layer effect -> RAF camera fit -> tile paint to run cleanly
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await waitMs(480);
+
+      // Wait briefly if COG / Satellite tiles are actively loading (capped safely so batch never hangs)
+      const deadline = Date.now() + 3600;
+      while (cogActiveTilesRef.current > 0 && Date.now() < deadline && !batchCancelRef.current) {
+        await waitMs(160);
+      }
+      await waitMs(280);
+    };
+
+    try {
+      const zip = batchFormat !== 'COMBINED_PDF' ? new JSZip() : null;
+      const combinedPdf =
+        batchFormat === 'COMBINED_PDF'
+          ? new jsPDF({ orientation: 'landscape', unit: 'mm', format: [550, 234], compress: true })
+          : null;
+
+      let exportedCount = 0;
+
+      for (let i = 0; i < batchTargetsToExport.length; i++) {
+        if (batchCancelRef.current) break;
+        const target = batchTargetsToExport[i];
+        setBatchProgress({
+          current: i + 1,
+          total: batchTargetsToExport.length,
+          label: `Merender Desa ${target.desa} · Span ${target.span} (${i + 1}/${batchTargetsToExport.length})...`
+        });
+
+        setSelectedDesa(target.desa);
+        setSelectedSpan(target.span);
+        await waitForSettledSpanCapture();
+        if (batchCancelRef.current) break;
+
+        const sheetPng = await captureExactSheetDataUrl(3248);
+        const safeDesa = target.desa.replace(/[^A-Za-z0-9_-]+/g, '_');
+        const safeSpan = target.span.replace(/[^A-Za-z0-9_-]+/g, '_');
+        const baseName = `PETA_BIDANG_${safeDesa}_${safeSpan}_550x234mm`;
+
+        if (combinedPdf) {
+          if (exportedCount > 0) {
+            combinedPdf.addPage([550, 234], 'landscape');
+          }
+          combinedPdf.addImage(sheetPng, 'PNG', 0, 0, 550, 234, undefined, 'FAST');
+        }
+
+        if (zip) {
+          const folderRef = zip.folder(safeDesa) || zip;
+          if (batchFormat === 'PDF_ZIP' || batchFormat === 'BOTH_ZIP') {
+            const singlePdf = new jsPDF({
+              orientation: 'landscape',
+              unit: 'mm',
+              format: [550, 234],
+              compress: true
+            });
+            singlePdf.addImage(sheetPng, 'PNG', 0, 0, 550, 234, undefined, 'FAST');
+            const pdfBlob = singlePdf.output('blob');
+            folderRef.file(`${baseName}.pdf`, pdfBlob);
+          }
+          if (batchFormat === 'PNG_ZIP' || batchFormat === 'BOTH_ZIP') {
+            const base64Data = sheetPng.split(',')[1] || '';
+            folderRef.file(`${baseName}.png`, base64Data, { base64: true });
+          }
+        }
+
+        exportedCount++;
+      }
+
+      if (batchCancelRef.current) {
+        setBatchStatusMsg({
+          type: 'warning',
+          text: `Ekspor batch dibatalkan setelah memproses ${exportedCount} dari ${batchTargetsToExport.length} span.`
+        });
+        return;
+      }
+
+      const scopeTag =
+        batchScopeMode === 'PER_DESA' && batchSelectedDesas.size === 1
+          ? String(Array.from(batchSelectedDesas)[0] || 'DESA').replace(/[^A-Za-z0-9_-]+/g, '_')
+          : `${exportedCount}_SPAN`;
+
+      if (combinedPdf) {
+        setBatchProgress({
+          current: exportedCount,
+          total: exportedCount,
+          label: `Menyusun file PDF gabungan (${exportedCount} halaman)...`
+        });
+        combinedPdf.save(`PETA_BIDANG_BATCH_${scopeTag}_550x234mm.pdf`);
+      } else if (zip) {
+        setBatchProgress({
+          current: exportedCount,
+          total: exportedCount,
+          label: `Mengemas ${exportedCount} peta ke dalam arsip ZIP...`
+        });
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        const url = URL.createObjectURL(zipBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `PETA_BIDANG_BATCH_${scopeTag}.zip`;
+        a.click();
+        setTimeout(() => {
+          try { URL.revokeObjectURL(url); } catch {}
+        }, 3000);
+      }
+
+      setBatchStatusMsg({
+        type: 'success',
+        text: `Berhasil mengekspor ${exportedCount} lembar Peta Bidang (550×234 mm)!`
+      });
+    } catch (err: any) {
+      console.error('Batch export Peta Bidang error:', err);
+      setBatchStatusMsg({
+        type: 'error',
+        text: err?.message || 'Gagal menjalankan ekspor batch Peta Bidang.'
+      });
+    } finally {
+      if (origDesa) setSelectedDesa(origDesa);
+      if (origSpan) setSelectedSpan(origSpan);
+      setIsBatchRunning(false);
+      setBatchProgress(null);
+      batchCancelRef.current = false;
     }
   };
 
@@ -3062,7 +3319,7 @@ export default function PetaBidangTanah({
             </button>
             <button
               onClick={handleExportPNG}
-              disabled={isExportingPNG || isExportingPDF}
+              disabled={isExportingPNG || isExportingPDF || isBatchRunning}
               className="px-3.5 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition flex items-center gap-2 shadow cursor-pointer"
               title="Unduh gambar PNG beresolusi tinggi dengan rasio presisi 550 mm × 234 mm"
             >
@@ -3077,6 +3334,16 @@ export default function PetaBidangTanah({
                   Unduh PNG
                 </>
               )}
+            </button>
+            <button
+              type="button"
+              onClick={openBatchExportModal}
+              disabled={isExportingPDF || isExportingPNG || isBatchRunning || allBatchSpanPairs.length === 0}
+              className="px-3.5 py-2.5 bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-500 hover:to-sky-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition flex items-center gap-2 shadow-lg cursor-pointer"
+              title="Ekspor banyak Peta Bidang sekaligus per Desa atau Span-Span tertentu (ZIP / PDF Gabungan)"
+            >
+              <Package className="w-4 h-4" />
+              <span>Ekspor Batch</span>
             </button>
             <button
               onClick={handlePrint}
@@ -3813,7 +4080,7 @@ export default function PetaBidangTanah({
               {parcelTableBlocks.map((blockRows, blockIdx) => (
                 <table
                   key={blockIdx}
-                  className={`border-collapse table-fixed text-[8px] leading-[1.15] text-black shrink-0 ${blockIdx > 0 ? 'border-l border-black' : ''}`}
+                  className={`border-collapse table-fixed text-[7.5px] leading-[1.12] text-black shrink-0 ${blockIdx > 0 ? 'border-l border-black' : ''}`}
                   style={{ width: '24%', minWidth: '256px' }}
                 >
                   <thead>
@@ -3874,6 +4141,329 @@ export default function PetaBidangTanah({
           </div>
         </div>
       </div>
+
+      {/* Modal Ekspor Batch Peta Bidang (Per Desa atau Span-Span Tertentu) */}
+      {isBatchModalOpen && (
+        <div
+          className="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4 no-print"
+          onClick={() => !isBatchRunning && setIsBatchModalOpen(false)}
+        >
+          <div
+            className="bg-slate-900 border border-white/15 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="px-5 py-4 bg-gradient-to-r from-indigo-950/80 to-slate-900 border-b border-white/10 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300 shrink-0">
+                  <Package className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white">Ekspor Batch Peta Bidang Tanah (550×234 mm)</h3>
+                  <p className="text-[11px] text-slate-300">
+                    Pilih ekspor otomatis seluruh Span pada <strong>Per Desa</strong> atau centang <strong>Span-Span Tertentu</strong>.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isBatchRunning}
+                onClick={() => setIsBatchModalOpen(false)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-5 overflow-y-auto space-y-4 text-xs text-slate-200">
+              {batchStatusMsg && (
+                <div
+                  className={`p-3 rounded-xl border flex items-center gap-2 text-xs font-semibold ${
+                    batchStatusMsg.type === 'success'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                      : batchStatusMsg.type === 'warning'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                      : 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                  }`}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{batchStatusMsg.text}</span>
+                </div>
+              )}
+
+              {/* Mode Scope & Output Format */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3 space-y-2">
+                  <div className="text-[10px] font-black text-indigo-300 uppercase tracking-wider">1. Mode Pemilihan Cakupan</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={isBatchRunning}
+                      onClick={() => setBatchScopeMode('PER_DESA')}
+                      className={`py-2 px-3 rounded-lg border font-bold text-xs cursor-pointer transition ${
+                        batchScopeMode === 'PER_DESA'
+                          ? 'bg-indigo-500 text-white border-indigo-300'
+                          : 'bg-slate-900 text-slate-300 border-white/10 hover:border-white/25'
+                      }`}
+                    >
+                      Per Desa ({desaOptions.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBatchRunning}
+                      onClick={() => setBatchScopeMode('CUSTOM_SPANS')}
+                      className={`py-2 px-3 rounded-lg border font-bold text-xs cursor-pointer transition ${
+                        batchScopeMode === 'CUSTOM_SPANS'
+                          ? 'bg-emerald-600 text-white border-emerald-400'
+                          : 'bg-slate-900 text-slate-300 border-white/10 hover:border-white/25'
+                      }`}
+                    >
+                      Span Tertentu ({allBatchSpanPairs.length})
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3 space-y-2">
+                  <div className="text-[10px] font-black text-amber-300 uppercase tracking-wider">2. Format Hasil Unduhan</div>
+                  <select
+                    value={batchFormat}
+                    disabled={isBatchRunning}
+                    onChange={(e) => setBatchFormat(e.target.value as any)}
+                    className="w-full px-3 py-2 bg-slate-900 border border-white/15 rounded-lg text-xs font-bold text-white"
+                  >
+                    <option value="PDF_ZIP">ZIP — Berisi File PDF per Span (550×234 mm)</option>
+                    <option value="COMBINED_PDF">1 File PDF Gabungan Multi-Halaman (550×234 mm)</option>
+                    <option value="PNG_ZIP">ZIP — Berisi Gambar PNG Resolusi Tinggi per Span</option>
+                    <option value="BOTH_ZIP">ZIP — File PDF + PNG Lengkap per Span</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Scope Picker Area */}
+              {batchScopeMode === 'PER_DESA' ? (
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-200">Pilih Desa yang akan diekspor seluruh Span-nya:</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isBatchRunning}
+                        onClick={() => setBatchSelectedDesas(new Set(desaOptions))}
+                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-emerald-300 rounded-lg text-[11px] font-bold cursor-pointer"
+                      >
+                        Pilih Semua Desa
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBatchRunning}
+                        onClick={() => setBatchSelectedDesas(new Set())}
+                        className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-bold cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
+                    {desaOptions.map(desa => {
+                      const spansInDesa = allBatchSpanPairs.filter(p => p.desa === desa);
+                      const checked = batchSelectedDesas.has(desa);
+                      return (
+                        <button
+                          key={desa}
+                          type="button"
+                          disabled={isBatchRunning}
+                          onClick={() => {
+                            setBatchSelectedDesas(prev => {
+                              const next = new Set(prev);
+                              if (next.has(desa)) next.delete(desa);
+                              else next.add(desa);
+                              return next;
+                            });
+                          }}
+                          className={`p-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                            checked
+                              ? 'bg-indigo-500/20 border-indigo-400 text-white'
+                              : 'bg-slate-900/70 border-white/10 text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {checked ? (
+                              <CheckSquare className="w-4 h-4 text-indigo-300 shrink-0" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <span className="font-bold truncate">DESA {desa}</span>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-950/80 text-[10px] font-mono text-amber-300 shrink-0">
+                            {spansInDesa.length} Span
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-slate-950/70 border border-white/10 rounded-xl p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={batchDesaFilter}
+                      disabled={isBatchRunning}
+                      onChange={(e) => setBatchDesaFilter(e.target.value)}
+                      className="px-2.5 py-1.5 bg-slate-900 border border-white/15 rounded-lg text-[11px] font-bold text-white"
+                    >
+                      <option value="ALL">Semua Desa ({allBatchSpanPairs.length} Span)</option>
+                      {desaOptions.map(d => (
+                        <option key={d} value={d}>Desa {d}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={batchSearchQuery}
+                      disabled={isBatchRunning}
+                      onChange={(e) => setBatchSearchQuery(e.target.value)}
+                      placeholder="Cari span atau desa..."
+                      className="flex-1 min-w-[160px] px-2.5 py-1.5 bg-slate-900 border border-white/15 rounded-lg text-[11px] text-white placeholder:text-slate-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={isBatchRunning}
+                      onClick={() => {
+                        setBatchSelectedSpanKeys(prev => {
+                          const next = new Set(prev);
+                          filteredBatchSpanOptions.forEach(p => next.add(p.key));
+                          return next;
+                        });
+                      }}
+                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 rounded-lg text-[11px] font-bold cursor-pointer"
+                    >
+                      Centang Terlihat ({filteredBatchSpanOptions.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBatchRunning}
+                      onClick={() => setBatchSelectedSpanKeys(new Set())}
+                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[11px] font-bold cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
+                    {filteredBatchSpanOptions.map(item => {
+                      const checked = batchSelectedSpanKeys.has(item.key);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          disabled={isBatchRunning}
+                          onClick={() => {
+                            setBatchSelectedSpanKeys(prev => {
+                              const next = new Set(prev);
+                              if (next.has(item.key)) next.delete(item.key);
+                              else next.add(item.key);
+                              return next;
+                            });
+                          }}
+                          className={`p-2 rounded-xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                            checked
+                              ? 'bg-emerald-500/20 border-emerald-400 text-white'
+                              : 'bg-slate-900/70 border-white/10 text-slate-300 hover:border-white/25'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {checked ? (
+                              <CheckSquare className="w-4 h-4 text-emerald-300 shrink-0" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-500 shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-mono font-bold text-[11px] truncate">{item.span}</div>
+                              <div className="text-[10px] text-slate-400 truncate">Desa {item.desa}</div>
+                            </div>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-950/80 text-[10px] font-mono text-sky-300 shrink-0">
+                            {item.parcelCount} bid
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Live Batch Progress */}
+              {isBatchRunning && batchProgress && (
+                <div className="p-3.5 bg-slate-950 border border-indigo-400/40 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between text-xs font-bold">
+                    <span className="text-indigo-200 flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                      {batchProgress.label}
+                    </span>
+                    <span className="font-mono text-amber-300">
+                      {Math.round((batchProgress.current / Math.max(1, batchProgress.total)) * 100)}%
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all duration-200"
+                      style={{
+                        width: `${Math.min(100, Math.round((batchProgress.current / Math.max(1, batchProgress.total)) * 100))}%`
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-5 py-3.5 bg-slate-950/90 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-400">
+                Total akan diekspor: <strong className="text-amber-300 font-mono">{batchTargetsToExport.length} Span</strong> (Layout 550×234 mm)
+              </div>
+              <div className="flex items-center gap-2">
+                {isBatchRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      batchCancelRef.current = true;
+                    }}
+                    className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs rounded-xl cursor-pointer"
+                  >
+                    Batalkan Proses
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsBatchModalOpen(false)}
+                    className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl cursor-pointer"
+                  >
+                    Tutup
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isBatchRunning || batchTargetsToExport.length === 0}
+                  onClick={handleRunBatchExport}
+                  className="px-5 py-2 bg-gradient-to-r from-indigo-500 to-emerald-500 hover:from-indigo-400 hover:to-emerald-400 disabled:opacity-45 text-white font-black text-xs rounded-xl shadow-lg flex items-center gap-2 cursor-pointer"
+                >
+                  {isBatchRunning ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Memproses Batch...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4" />
+                      <span>Mulai Ekspor ({batchTargetsToExport.length} Peta)</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Hapus Bidang untuk Admin */}
       {recordToDelete && (
