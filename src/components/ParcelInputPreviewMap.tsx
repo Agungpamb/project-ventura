@@ -252,6 +252,35 @@ function canonicalizeSpanKey(spanStr: string): string {
  * Extracts a genuine Span string from GeoJSON parcel properties without being fooled
  * by corridor name fields (like JALUR = "SUTT 150 kV ...") or single tower fields.
  */
+function parseCompoundCodeParts(raw: string): { desa: string; spanRaw: string; spanKey: string; nobid: string } | null {
+  const s = String(raw || '').trim();
+  if (!s || (!s.includes('_') && !s.includes('/'))) return null;
+  const segments = s.split(/[\/_]+/).map(seg => seg.trim()).filter(Boolean);
+  if (segments.length < 3) return null;
+
+  const spanIdx = segments.findIndex(seg => parseSpanEndpoints(seg).length === 2);
+  if (spanIdx > 0 && spanIdx < segments.length - 1) {
+    const desa = segments.slice(0, spanIdx).join(' ');
+    const spanSeg = segments[spanIdx];
+    const spanEps = parseSpanEndpoints(spanSeg);
+    const nobid = segments[segments.length - 1];
+    return {
+      desa,
+      spanRaw: `${spanEps[0].displayName} - ${spanEps[1].displayName}`,
+      spanKey: `${spanEps[0].canonicalId}__${spanEps[1].canonicalId}`,
+      nobid
+    };
+  }
+  return null;
+}
+
+function buildCanonicalTripleKey(desa: string, spanKey: string, nobid: string): string {
+  const d = normalizeDesa(desa);
+  const n = normalizeNobid(nobid);
+  if (!d || !spanKey || !n) return '';
+  return `${d}__${spanKey}__${n}`;
+}
+
 function extractValidSpanFromFeatureProps(props: any, fm?: any): { spanRaw: string; spanKey: string } {
   if (!props || typeof props !== 'object') return { spanRaw: '', spanKey: '' };
 
@@ -668,10 +697,18 @@ export default function ParcelInputPreviewMap({
   const activeDesaNorm = useMemo(() => normalizeDesa(activeRecord.DESA || ''), [activeRecord.DESA]);
   const activeSpanNorm = useMemo(() => canonicalizeSpanKey(activeRecord.SPAN || ''), [activeRecord.SPAN]);
   const activeNobidNorm = useMemo(() => normalizeNobid(activeRecord.NOBID || ''), [activeRecord.NOBID]);
+  const activeCodeTrimmedUpper = useMemo(() => String(activeRecord.CODE || '').trim().toUpperCase(), [activeRecord.CODE]);
   const activeCodeNorm = useMemo(
     () => String(activeRecord.CODE || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, ''),
     [activeRecord.CODE]
   );
+  const activeTripleKey = useMemo(() => {
+    const parsed = parseCompoundCodeParts(activeRecord.CODE || '');
+    if (parsed) {
+      return buildCanonicalTripleKey(parsed.desa, parsed.spanKey, parsed.nobid);
+    }
+    return buildCanonicalTripleKey(activeRecord.DESA || '', activeSpanNorm, activeRecord.NOBID || '');
+  }, [activeRecord.CODE, activeRecord.DESA, activeSpanNorm, activeRecord.NOBID]);
 
   // Extract all tower features once (shared by geometric span inference & horizontal rotation!)
   const allTowerFeatures = useMemo(() => {
@@ -805,6 +842,8 @@ export default function ParcelInputPreviewMap({
       spanDisplay: string;
       nobidRaw: string;
       codeRaw: string;
+      codeUpper: string;
+      drivenTripleKey: string;
       desaNorm: string;
       spanNorm: string;
       nobidNorm: string;
@@ -827,13 +866,29 @@ export default function ParcelInputPreviewMap({
         if (!bbox) return;
 
         const props = feat.properties || {};
-        const desaRaw = fm.desa ? String(props[fm.desa] || '').trim() : findPropCaseInsensitive(props, ['desa', 'village', 'kelurahan', 'ds']);
-        const extractedSpan = extractValidSpanFromFeatureProps(props, fm);
-        const spanRaw = extractedSpan.spanRaw;
-        const nobidRaw = fm.nobid ? String(props[fm.nobid] || '').trim() : findPropCaseInsensitive(props, ['nobid', 'no_bidang', 'no_persil', 'no_bid', 'nomor', 'no', 'bidang', 'fid', 'id']);
-        const codeRaw = fm.code ? String(props[fm.code] || '').trim() : findPropCaseInsensitive(props, ['code', 'kode', 'id_unik']);
+        const codeRaw = fm.code
+          ? String(props[fm.code] || '').trim()
+          : findPropCaseInsensitive(props, ['driven', 'code', 'kode', 'id_unik', 'kode_bidang', 'ngene', 'key', 'id_bidang']);
+        const parsedCompound = parseCompoundCodeParts(codeRaw);
 
-        const explicitSpanKey = extractedSpan.spanKey;
+        let desaRaw = fm.desa
+          ? String(props[fm.desa] || '').trim()
+          : findPropCaseInsensitive(props, ['desa', 'nama_desa', 'kel_desa', 'desa_kel', 'village', 'kelurahan', 'ds']);
+        if (!desaRaw && parsedCompound?.desa) {
+          desaRaw = parsedCompound.desa;
+        }
+
+        const extractedSpan = extractValidSpanFromFeatureProps(props, fm);
+        const spanRaw = extractedSpan.spanRaw || parsedCompound?.spanRaw || '';
+
+        let nobidRaw = fm.nobid
+          ? String(props[fm.nobid] || '').trim()
+          : findPropCaseInsensitive(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_persil', 'no_bid', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer', 'no', 'bidang']);
+        if (!nobidRaw && parsedCompound?.nobid) {
+          nobidRaw = parsedCompound.nobid;
+        }
+
+        const explicitSpanKey = extractedSpan.spanKey || parsedCompound?.spanKey || '';
         const inferred = !explicitSpanKey ? inferSpanFromTowers(bbox.centroid.lat, bbox.centroid.lng) : null;
         const resolvedSpanKey = explicitSpanKey || inferred?.spanKey || '';
         const resolvedSpanDisplay = spanRaw || inferred?.spanDisplay || '';
@@ -851,6 +906,12 @@ export default function ParcelInputPreviewMap({
         if (!displayLabel && isRoad) displayLabel = 'JALAN';
         if (!displayLabel && isWater) displayLabel = 'SUNGAI';
 
+        const desaNormVal = normalizeDesa(desaRaw);
+        const nobidNormVal = normalizeNobid(nobidRaw);
+        const drivenTripleKey = parsedCompound
+          ? buildCanonicalTripleKey(parsedCompound.desa, parsedCompound.spanKey, parsedCompound.nobid)
+          : buildCanonicalTripleKey(desaRaw, resolvedSpanKey, nobidRaw);
+
         list.push({
           uid: `${layer.id}_${lIdx}_${fIdx}`,
           feature: feat,
@@ -860,9 +921,11 @@ export default function ParcelInputPreviewMap({
           spanDisplay: resolvedSpanDisplay,
           nobidRaw,
           codeRaw,
-          desaNorm: normalizeDesa(desaRaw),
+          codeUpper: codeRaw.trim().toUpperCase(),
+          drivenTripleKey,
+          desaNorm: desaNormVal,
           spanNorm: resolvedSpanKey,
-          nobidNorm: normalizeNobid(nobidRaw),
+          nobidNorm: nobidNormVal,
           codeNorm: codeRaw.toUpperCase().replace(/[^A-Z0-9]/g, ''),
           isRoad,
           isWater,
@@ -932,15 +995,35 @@ export default function ParcelInputPreviewMap({
     };
   }, [activeSpanNorm, activeRecord.SPAN, orderedTowerSegments, allTowerFeatures]);
 
-  // Match the currently edited/selected parcel in FormInput (strictly respecting canonical Span + tower-segment proximity!)
+  // Match the currently edited/selected parcel in FormInput (strictly respecting DRIVEN/CODE, canonical Desa+Span, & tower-segment proximity)
   const matchedActiveEntry = useMemo(() => {
     if (!activeDesaNorm && !activeSpanNorm && !activeNobidNorm && !activeCodeNorm) return null;
     if (indexedBidangFeatures.length === 0) return null;
 
-    // 1. Exact CODE match
+    // 1A. Exact DRIVEN / CODE string match
+    if (activeCodeTrimmedUpper) {
+      const mExactCode = indexedBidangFeatures.find(
+        item => item.codeUpper && item.codeUpper === activeCodeTrimmedUpper
+      );
+      if (mExactCode) return mExactCode;
+    }
+
+    // 1B. Canonical DRIVEN / CODE triple key match (DESA__CANONICAL_SPAN__NOBID)
+    if (activeTripleKey) {
+      const mTriple = indexedBidangFeatures.find(
+        item => item.drivenTripleKey && item.drivenTripleKey === activeTripleKey
+      );
+      if (mTriple) return mTriple;
+    }
+
+    // 1C. Stripped alphanumeric CODE match ONLY when Desa & Span do not conflict
     if (activeCodeNorm) {
       const mCode = indexedBidangFeatures.find(
-        item => item.codeNorm && item.codeNorm === activeCodeNorm && (!activeSpanNorm || !item.spanNorm || item.spanNorm === activeSpanNorm)
+        item =>
+          item.codeNorm &&
+          item.codeNorm === activeCodeNorm &&
+          (!activeDesaNorm || !item.desaNorm || item.desaNorm === activeDesaNorm) &&
+          (!activeSpanNorm || !item.spanNorm || item.spanNorm === activeSpanNorm)
       );
       if (mCode) return mCode;
     }
@@ -956,30 +1039,35 @@ export default function ParcelInputPreviewMap({
       if (mExact) return mExact;
     }
 
-    // 3. Canonical SPAN + NOBID match
+    // 3. Canonical SPAN + NOBID match (only when Desa is missing on one side or matches; never cross different villages!)
     if (activeSpanNorm && activeNobidNorm) {
       const mSpanNobid = indexedBidangFeatures.find(
-        item => item.spanNorm === activeSpanNorm && item.nobidNorm === activeNobidNorm
+        item =>
+          item.spanNorm === activeSpanNorm &&
+          item.nobidNorm === activeNobidNorm &&
+          (!activeDesaNorm || !item.desaNorm || item.desaNorm === activeDesaNorm)
       );
       if (mSpanNobid) return mSpanNobid;
     }
 
-    // 4. Tower-segment proximity match: among polygons with matching NOBID, pick the one lying closest to active span towers!
+    // 4. Tower-segment proximity match: among same-Desa (or unlabelled) polygons with matching NOBID & compatible Span, pick the one closest to active span towers!
     if (activeSpanTowerSegment && activeNobidNorm) {
-      const sameDesaCandidates = indexedBidangFeatures.filter(
-        item => item.nobidNorm === activeNobidNorm && (!activeDesaNorm || !item.desaNorm || item.desaNorm === activeDesaNorm)
+      const compatibleCandidates = indexedBidangFeatures.filter(
+        item =>
+          item.nobidNorm === activeNobidNorm &&
+          (!activeSpanNorm || !item.spanNorm || item.spanNorm === activeSpanNorm)
       );
-      const allNobidCandidates =
-        sameDesaCandidates.length > 0
-          ? sameDesaCandidates
-          : indexedBidangFeatures.filter(item => item.nobidNorm === activeNobidNorm);
+      const sameDesaCandidates = compatibleCandidates.filter(
+        item => !activeDesaNorm || !item.desaNorm || item.desaNorm === activeDesaNorm
+      );
+      const pool = sameDesaCandidates.length > 0 ? sameDesaCandidates : compatibleCandidates;
       let best: { item: (typeof indexedBidangFeatures)[0]; distM: number } | null = null;
       const seg = activeSpanTowerSegment;
       const dx = seg.p2.x - seg.p1.x;
       const dy = seg.p2.y - seg.p1.y;
       const lenSq = Math.max(1, dx * dx + dy * dy);
 
-      for (const item of allNobidCandidates) {
+      for (const item of pool) {
         const m = wgs84ToWebMercator(item.bbox.centroid.lat, item.bbox.centroid.lng);
         const t = Math.max(0, Math.min(1, ((m.x - seg.p1.x) * dx + (m.y - seg.p1.y) * dy) / lenSq));
         const distM = Math.hypot(m.x - (seg.p1.x + t * dx), m.y - (seg.p1.y + t * dy));
@@ -1002,7 +1090,7 @@ export default function ParcelInputPreviewMap({
     }
 
     return null;
-  }, [indexedBidangFeatures, activeDesaNorm, activeSpanNorm, activeNobidNorm, activeCodeNorm, activeSpanTowerSegment]);
+  }, [indexedBidangFeatures, activeDesaNorm, activeSpanNorm, activeNobidNorm, activeCodeTrimmedUpper, activeTripleKey, activeCodeNorm, activeSpanTowerSegment]);
 
   // Compute GIS polygon area (m²) for active parcel quick cross-check
   const activeGisAreaM2 = useMemo(() => {

@@ -274,8 +274,18 @@ const normalizeString = (val: string): string => {
 };
 
 const normalizeNobid = (val: string): string => {
-  const s = normalizeString(val);
-  return s.replace(/^0+/, '') || '0';
+  const s = normalizeString(val)
+    .replace(/^(no\.?\s*|bidang\s*|persil\s*|no:\s*)/i, '')
+    .trim();
+  if (!s) return '';
+  return s.replace(/^0+(?=\d)/, '');
+};
+
+const normalizeDesaStrict = (val: string): string => {
+  return String(val || '')
+    .toUpperCase()
+    .replace(/^(DESA|KELURAHAN|KEL\.?|DS\.?)\s+/i, '')
+    .replace(/[^A-Z0-9]/g, '');
 };
 
 const normalizeSpan = (val: string): string => {
@@ -285,13 +295,60 @@ const normalizeSpan = (val: string): string => {
     .replace(/0+(\d+)/g, '$1');
 };
 
+const canonicalSpanForMatch = (val: string): string => {
+  if (!val) return '';
+  const eps = parseSpanEndpoints(val);
+  if (eps.length >= 2) {
+    return `${eps[0].canonicalId}__${eps[eps.length - 1].canonicalId}`;
+  }
+  return normalizeSpan(val);
+};
+
+const parseCompoundDrivenForMatch = (raw: string): { desa: string; span: string; nobid: string } | null => {
+  const s = String(raw || '').trim();
+  if (!s || (!s.includes('_') && !s.includes('/'))) return null;
+  const parts = s.split(/[\/_]+/).map(p => p.trim()).filter(Boolean);
+  if (parts.length < 3) return null;
+  const spanIdx = parts.findIndex(p => parseSpanEndpoints(p).length === 2);
+  if (spanIdx > 0 && spanIdx < parts.length - 1) {
+    return {
+      desa: parts.slice(0, spanIdx).join(' '),
+      span: parts[spanIdx],
+      nobid: parts[parts.length - 1]
+    };
+  }
+  return null;
+};
+
+const extractFeatureMatchFields = (props: any, cMapping?: any) => {
+  const rawCode = cMapping?.code && props[cMapping.code] !== undefined
+    ? String(props[cMapping.code] || '').trim()
+    : findPropInObj(props, ['driven', 'code', 'kode', 'id_unik', 'kode_bidang', 'ngene', 'key', 'id_bidang']);
+  const compound = parseCompoundDrivenForMatch(rawCode);
+
+  let featDesa = cMapping?.desa && props[cMapping.desa] !== undefined ? String(props[cMapping.desa] || '').trim() : '';
+  if (!featDesa) featDesa = findPropInObj(props, ['desa', 'nama_desa', 'kel_desa', 'desa_kel', 'village', 'kelurahan', 'distrik', 'ds']);
+  if (!featDesa && compound?.desa) featDesa = compound.desa;
+
+  let featSpan = cMapping?.span && props[cMapping.span] !== undefined ? String(props[cMapping.span] || '').trim() : '';
+  if (!featSpan) featSpan = findPropInObj(props, ['span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas']);
+  if (!featSpan && compound?.span) featSpan = compound.span;
+
+  let featNobid = cMapping?.nobid && props[cMapping.nobid] !== undefined ? String(props[cMapping.nobid] || '').trim() : '';
+  if (!featNobid) featNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'no_persil', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer']);
+  if (!featNobid && compound?.nobid) featNobid = compound.nobid;
+
+  return { rawCode, compound, featDesa, featSpan, featNobid };
+};
+
 const isRecordMatched = (
   featNobid: string,
   featDesa: string,
   featSpan: string,
   recordNobid: string,
   recordDesa: string,
-  recordSpan: string
+  recordSpan: string,
+  requireKnownDesaAndSpan: boolean = true
 ): boolean => {
   const nFeatNobid = normalizeNobid(featNobid);
   const nRecordNobid = normalizeNobid(recordNobid);
@@ -299,24 +356,93 @@ const isRecordMatched = (
     return false;
   }
 
-  const nFeatDesa = normalizeString(featDesa);
-  const nRecordDesa = normalizeString(recordDesa);
-  if (nFeatDesa && nRecordDesa && nFeatDesa.length >= 3 && nRecordDesa.length >= 3) {
-    if (!nFeatDesa.includes(nRecordDesa) && !nRecordDesa.includes(nFeatDesa)) {
+  const nFeatDesa = normalizeDesaStrict(featDesa);
+  const nRecordDesa = normalizeDesaStrict(recordDesa);
+  if (requireKnownDesaAndSpan && nRecordDesa && !nFeatDesa) return false;
+  if (nFeatDesa && nRecordDesa) {
+    if (nFeatDesa !== nRecordDesa && !nFeatDesa.includes(nRecordDesa) && !nRecordDesa.includes(nFeatDesa)) {
       return false;
     }
   }
 
-  const nFeatSpan = normalizeSpan(featSpan);
-  const nRecordSpan = normalizeSpan(recordSpan);
-  if (nFeatSpan && nRecordSpan && nFeatSpan.length >= 2 && nRecordSpan.length >= 2) {
-    if (!nFeatSpan.includes(nRecordSpan) && !nRecordSpan.includes(nFeatSpan)) {
-      return false;
-    }
+  const cFeatSpan = canonicalSpanForMatch(featSpan);
+  const cRecordSpan = canonicalSpanForMatch(recordSpan);
+  if (requireKnownDesaAndSpan && cRecordSpan && !cFeatSpan) return false;
+  if (cFeatSpan && cRecordSpan && cFeatSpan !== cRecordSpan) {
+    return false;
   }
 
   return true;
 };
+
+/**
+ * Multi-pass GeoJSON feature matcher across all 'bidang' layers:
+ * Pass 1: DRIVEN / CODE / ID_UNIK across ALL features first (prevents earlier polygons from intercepting).
+ * Pass 2: Strict DESA + canonical SPAN + NOBID across ALL features.
+ * Pass 3: Fallback when Desa or Span attribute is missing on feature (never crossing mismatched non-empty values).
+ */
+function findMatchedBidangFeature(
+  candidateGeoJSONs: Array<{ id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }>,
+  record: LandRecord,
+  customMapping?: any
+): { matchedFeat: any; geojsonData: any; mapping: any } | null {
+  const recCodeUpper = String(record.CODE || '').trim().toUpperCase();
+  const recCodeComp = parseCompoundDrivenForMatch(recCodeUpper);
+  const recDesaNorm = normalizeDesaStrict(recCodeComp?.desa || record.DESA || '');
+  const recSpanCanon = canonicalSpanForMatch(recCodeComp?.span || record.SPAN || '');
+  const recNobidNorm = normalizeNobid(recCodeComp?.nobid || record.NOBID || '');
+
+  const bidangLayers = candidateGeoJSONs.filter(c => c.type === 'bidang' && Array.isArray(c.data?.features));
+
+  for (const candidate of bidangLayers) {
+    const cMapping = candidate.fieldMapping || customMapping;
+    for (const f of candidate.data.features) {
+      const props = f?.properties;
+      if (!props) continue;
+      const { rawCode, compound } = extractFeatureMatchFields(props, cMapping);
+      if (recCodeUpper && rawCode) {
+        if (rawCode.toUpperCase() === recCodeUpper) {
+          return { matchedFeat: f, geojsonData: candidate.data, mapping: cMapping };
+        }
+        if (compound && recDesaNorm && recSpanCanon && recNobidNorm) {
+          if (
+            normalizeDesaStrict(compound.desa) === recDesaNorm &&
+            canonicalSpanForMatch(compound.span) === recSpanCanon &&
+            normalizeNobid(compound.nobid) === recNobidNorm
+          ) {
+            return { matchedFeat: f, geojsonData: candidate.data, mapping: cMapping };
+          }
+        }
+      }
+    }
+  }
+
+  for (const candidate of bidangLayers) {
+    const cMapping = candidate.fieldMapping || customMapping;
+    for (const f of candidate.data.features) {
+      const props = f?.properties;
+      if (!props) continue;
+      const { featDesa, featSpan, featNobid } = extractFeatureMatchFields(props, cMapping);
+      if (isRecordMatched(featNobid, featDesa, featSpan, record.NOBID, record.DESA, record.SPAN, true)) {
+        return { matchedFeat: f, geojsonData: candidate.data, mapping: cMapping };
+      }
+    }
+  }
+
+  for (const candidate of bidangLayers) {
+    const cMapping = candidate.fieldMapping || customMapping;
+    for (const f of candidate.data.features) {
+      const props = f?.properties;
+      if (!props) continue;
+      const { featDesa, featSpan, featNobid } = extractFeatureMatchFields(props, cMapping);
+      if (isRecordMatched(featNobid, featDesa, featSpan, record.NOBID, record.DESA, record.SPAN, false)) {
+        return { matchedFeat: f, geojsonData: candidate.data, mapping: cMapping };
+      }
+    }
+  }
+
+  return null;
+}
 
 function latLngToUTM49S(lng: number, lat: number): { x: number; y: number } {
   // WGS84 constants
@@ -668,31 +794,11 @@ async function resolveMatchedGeoForPdf(
       } catch {}
     }
 
-    for (const candidate of candidateGeoJSONs) {
-      if (candidate.type !== 'bidang') continue;
+    const bangkinangMatchedHit = findMatchedBidangFeature(candidateGeoJSONs, record, customMapping);
+    for (const candidate of (bangkinangMatchedHit ? [{ type: 'bidang' as const, data: bangkinangMatchedHit.geojsonData, fieldMapping: bangkinangMatchedHit.mapping }] : [])) {
       const gData = candidate.data;
-      if (!gData || !Array.isArray(gData.features)) continue;
       const cMapping = candidate.fieldMapping || customMapping;
-
-      const found = gData.features.find((f: any) => {
-        const props = f.properties;
-        if (!props) return false;
-        if (record.CODE) {
-          const recCodeNorm = String(record.CODE).trim().toUpperCase();
-          if (props.DRIVEN && String(props.DRIVEN).trim().toUpperCase() === recCodeNorm) return true;
-          if (props.CODE && String(props.CODE).trim().toUpperCase() === recCodeNorm) return true;
-          if (props.kode && String(props.kode).trim().toUpperCase() === recCodeNorm) return true;
-          if (props.KODE_BIDANG && String(props.KODE_BIDANG).trim().toUpperCase() === recCodeNorm) return true;
-        }
-        let featDesa = cMapping?.desa && props[cMapping.desa] !== undefined ? String(props[cMapping.desa] || '') : '';
-        let featSpan = cMapping?.span && props[cMapping.span] !== undefined ? String(props[cMapping.span] || '') : '';
-        let featNobid = cMapping?.nobid && props[cMapping.nobid] !== undefined ? String(props[cMapping.nobid] || '') : '';
-        if (!featDesa) featDesa = findPropInObj(props, ['desa', 'village', 'kelurahan', 'distrik', 'kecamatan', 'kabupaten']);
-        if (!featSpan) featSpan = findPropInObj(props, ['span', 'section', 'jalur', 'row', 'koridor', 'corridor']);
-        if (!featNobid) featNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'id', 'fid', 'objectid', 'nib']);
-
-        return isRecordMatched(String(featNobid), String(featDesa), String(featSpan), record.NOBID, record.DESA, record.SPAN);
-      });
+      const found = bangkinangMatchedHit!.matchedFeat;
 
       if (found) {
         matchedFeat = found;
@@ -2213,51 +2319,12 @@ export async function generateInventoryPDF(
       cachedCandidateGeoJSONs = candidateGeoJSONs;
     }
 
-    // Search across all candidate 'bidang' GeoJSON datasets for matched parcel!
-    for (const candidate of candidateGeoJSONs) {
-      if (candidate.type !== 'bidang') continue;
+    // Search across all candidate 'bidang' GeoJSON datasets for matched parcel (two-pass DRIVEN/CODE priority)!
+    const stdMatchedHit = findMatchedBidangFeature(candidateGeoJSONs, record, customMapping);
+    for (const candidate of (stdMatchedHit ? [{ type: 'bidang' as const, data: stdMatchedHit.geojsonData, fieldMapping: stdMatchedHit.mapping }] : [])) {
       const gData = candidate.data;
-      if (!gData || !Array.isArray(gData.features)) continue;
       const cMapping = candidate.fieldMapping || customMapping;
-
-      const found = gData.features.find((f: any) => {
-        const props = f.properties;
-        if (!props) return false;
-
-        // Direct exact match on CODE or DRIVEN property (e.g. BARAN_T.23-T.24_8 or KEBONDALEM_T.43-T.44_18)
-        if (record.CODE) {
-          const recCodeNorm = String(record.CODE).trim().toUpperCase();
-          if (props.DRIVEN && String(props.DRIVEN).trim().toUpperCase() === recCodeNorm) return true;
-          if (props.CODE && String(props.CODE).trim().toUpperCase() === recCodeNorm) return true;
-          if (props.kode && String(props.kode).trim().toUpperCase() === recCodeNorm) return true;
-          if (props.KODE_BIDANG && String(props.KODE_BIDANG).trim().toUpperCase() === recCodeNorm) return true;
-        }
-
-        let featDesa = '';
-        let featSpan = '';
-        let featNobid = '';
-
-        if (cMapping) {
-          if (cMapping.desa && props[cMapping.desa] !== undefined) featDesa = String(props[cMapping.desa] || '');
-          if (cMapping.span && props[cMapping.span] !== undefined) featSpan = String(props[cMapping.span] || '');
-          if (cMapping.nobid && props[cMapping.nobid] !== undefined) featNobid = String(props[cMapping.nobid] || '');
-        }
-
-        if (!featDesa) {
-          featDesa = findPropInObj(props, ['desa', 'village', 'kelurahan', 'distrik', 'kecamatan', 'kabupaten']);
-        }
-        if (!featSpan) {
-          featSpan = findPropInObj(props, ['span', 'section', 'jalur', 'row', 'koridor', 'corridor']);
-        }
-        if (!featNobid) {
-          featNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'id', 'fid', 'objectid', 'nib']);
-        }
-
-        return isRecordMatched(
-          String(featNobid), String(featDesa), String(featSpan),
-          record.NOBID, record.DESA, record.SPAN
-        );
-      });
+      const found = stdMatchedHit!.matchedFeat;
 
       if (found) {
         matchedFeat = found;
@@ -2683,7 +2750,7 @@ export async function generateInventoryPDF(
               fNobid = String(props[customMapping.nobid] || '');
             }
             if (!fNobid) {
-              fNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'id', 'fid', 'objectid', 'nib']);
+              fNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'nib']);
             }
             if (!fNobid && towerVal) {
               fNobid = `T.${towerVal}`;

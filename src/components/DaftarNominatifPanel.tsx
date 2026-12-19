@@ -290,12 +290,15 @@ export default function DaftarNominatifPanel({
 
       return true;
     }).sort((a, b) => {
-      // Sort by Desa -> Span -> NoBid numeric
-      if (a.DESA !== b.DESA) return (a.DESA || '').localeCompare(b.DESA || '');
-      if (a.SPAN !== b.SPAN) return (a.SPAN || '').localeCompare(b.SPAN || '');
-      const numA = parseInt(a.NOBID || '0') || 0;
-      const numB = parseInt(b.NOBID || '0') || 0;
-      return numA - numB;
+      // Sort deterministically: Desa -> Span (numeric) -> NoBid numeric
+      const desaCmp = (a.DESA || '').trim().localeCompare((b.DESA || '').trim(), undefined, { sensitivity: 'base' });
+      if (desaCmp !== 0) return desaCmp;
+      const spanCmp = (a.SPAN || '').trim().localeCompare((b.SPAN || '').trim(), undefined, { numeric: true, sensitivity: 'base' });
+      if (spanCmp !== 0) return spanCmp;
+      const numA = parseInt((a.NOBID || '0').replace(/[^\d]/g, ''), 10) || 0;
+      const numB = parseInt((b.NOBID || '0').replace(/[^\d]/g, ''), 10) || 0;
+      if (numA !== numB) return numA - numB;
+      return (a.NOBID || '').localeCompare(b.NOBID || '', undefined, { numeric: true });
     });
   }, [records, selectedDesa, selectedSpan, searchQuery]);
 
@@ -441,29 +444,29 @@ export default function DaftarNominatifPanel({
     };
   };
 
-  // Helper: Pisahkan setiap baris data IDENTITAS PEMILIK agar 1 baris = 1 sel (tidak menumpuk di 1 sel)
+  // Helper: Format fixed, labeled IDENTITAS PEMILIK lines in exact deterministic order
+  // so missing fields never shift subsequent fields out of order in Excel/CSV/Web.
   const getIdentitasLines = (record: LandRecord): string[] => {
-    const rawItems = [
-      record.NAMA,
-      record.NIK,
-      record.TTL,
-      record.JENIS_KELAMIN,
-      record.ALAMAT_KTP_BARIS_1,
-      record.ALAMAT_KTP_BARIS_2,
-      record.ALAMAT_KTP_BARIS_3,
-      record.ALAMAT_KTP_BARIS_4,
-      record.PEKERJAAN
+    const cleanSingleLine = (val?: string): string => {
+      const s = String(val ?? '')
+        .replace(/\s*\r?\n+\s*/g, ' ')
+        .trim();
+      return s && s !== '-' ? s : '-';
+    };
+
+    const fixedFields: Array<{ label: string; value: string }> = [
+      { label: 'Nama', value: cleanSingleLine(record.NAMA) },
+      { label: 'NIK', value: cleanSingleLine(record.NIK) },
+      { label: 'TTL', value: cleanSingleLine(record.TTL) },
+      { label: 'Jenis Kelamin', value: cleanSingleLine(record.JENIS_KELAMIN) },
+      { label: 'Alamat', value: cleanSingleLine(record.ALAMAT_KTP_BARIS_1) },
+      { label: 'Desa/Kel', value: cleanSingleLine(record.ALAMAT_KTP_BARIS_2) },
+      { label: 'Kecamatan', value: cleanSingleLine(record.ALAMAT_KTP_BARIS_3) },
+      { label: 'Kab/Kota', value: cleanSingleLine(record.ALAMAT_KTP_BARIS_4) },
+      { label: 'Pekerjaan', value: cleanSingleLine(record.PEKERJAAN) }
     ];
-    const lines: string[] = [];
-    rawItems.forEach(item => {
-      if (!item) return;
-      String(item)
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(s => s !== '' && s !== '-')
-        .forEach(s => lines.push(s));
-    });
-    return lines.length > 0 ? lines : ['-'];
+
+    return fixedFields.map(item => `${item.label} : ${item.value}`);
   };
 
   // Helper: Pisahkan setiap baris data BUKTI PENGUASAAN / KEPEMILIKAN agar 1 baris = 1 sel
@@ -499,11 +502,14 @@ export default function DaftarNominatifPanel({
       return filteredRecords;
     }
     return [...records].sort((a, b) => {
-      if (a.DESA !== b.DESA) return (a.DESA || '').localeCompare(b.DESA || '');
-      if (a.SPAN !== b.SPAN) return (a.SPAN || '').localeCompare(b.SPAN || '');
-      const numA = parseInt(a.NOBID || '0') || 0;
-      const numB = parseInt(b.NOBID || '0') || 0;
-      return numA - numB;
+      const desaCmp = (a.DESA || '').trim().localeCompare((b.DESA || '').trim(), undefined, { sensitivity: 'base' });
+      if (desaCmp !== 0) return desaCmp;
+      const spanCmp = (a.SPAN || '').trim().localeCompare((b.SPAN || '').trim(), undefined, { numeric: true, sensitivity: 'base' });
+      if (spanCmp !== 0) return spanCmp;
+      const numA = parseInt((a.NOBID || '0').replace(/[^\d]/g, ''), 10) || 0;
+      const numB = parseInt((b.NOBID || '0').replace(/[^\d]/g, ''), 10) || 0;
+      if (numA !== numB) return numA - numB;
+      return (a.NOBID || '').localeCompare(b.NOBID || '', undefined, { numeric: true });
     });
   };
 
@@ -679,14 +685,26 @@ export default function DaftarNominatifPanel({
           ? (!isNaN(bLuasNum) ? bLuasNum : bLuasRaw)
           : (isFirstSub && !buildingsList ? '-' : '');
 
+        const progresDisplay =
+          (r.PROGRES_PEMBERKASAN && r.PROGRES_PEMBERKASAN.trim() && r.PROGRES_PEMBERKASAN.trim() !== '-')
+            ? (r.PROGRES_BERKAS_PERSEN ? `${r.PROGRES_PEMBERKASAN} (${r.PROGRES_BERKAS_PERSEN})` : r.PROGRES_PEMBERKASAN)
+            : r.PROGRES_BERKAS_PERSEN
+            ? `${r.STATUS_KELENGKAPAN_BERKAS || 'PROGRES'} (${r.PROGRES_BERKAS_PERSEN})`
+            : 'SELESAI';
+
+        const spanDisplayCell =
+          exportDesaLabel === 'SEMUA DESA' && r.DESA
+            ? `${r.DESA}\n${r.SPAN || '-'}`
+            : (r.SPAN || '-');
+
         aoa.push([
           isFirstSub ? idx + 1 : '',
-          isFirstSub ? (r.SPAN || '-') : '',
+          isFirstSub ? spanDisplayCell : '',
           isFirstSub ? (r.NOBID || '-') : '',
           isFirstSub ? (r.STATUS_KEPEMILIKAN || 'PEMILIK DIKETAHUI') : '',
-          // IDENTITAS PEMILIK: Dipisah 1 item per baris sel (tidak menumpuk di 1 sel!)
+          // IDENTITAS PEMILIK: Dipisah 1 item per baris sel dengan urutan & label baku
           identitasLines[sIdx] || '',
-          // BUKTI PENGUASAAN / KEPEMILIKAN: Dipisah 1 item per baris sel (tidak menumpuk di 1 sel!)
+          // BUKTI PENGUASAAN / KEPEMILIKAN: Dipisah 1 item per baris sel
           buktiLines[sIdx] || '',
           isFirstSub ? (r.PENUTUP_LAHAN || '-') : '',
           isFirstSub ? (r.STATUS_PENUTUP_LAHAN || r.STATUS_KEPEMILIKAN || 'TANAH MASYARAKAT') : '',
@@ -704,7 +722,7 @@ export default function DaftarNominatifPanel({
           currentPlant ? (valBesar > 0 ? valBesar : '-') : (isFirstSub && !plantsList ? '-' : ''),
           currentPlant ? (currentPlant.keterangan?.trim() || '-') : (isFirstSub && !plantsList ? '-' : ''),
           isFirstSub ? (r.JENIS_PERALIHAN_HAK || 'SESUAI') : '',
-          isFirstSub ? (r.PROGRES_PEMBERKASAN || 'SELESAI') : '',
+          isFirstSub ? progresDisplay : '',
           isFirstSub ? (r.KONFIRMASI_BPN || 'TIDAK') : '',
           isFirstSub ? (r.PROGRES_UPLOAD_TRABAS || 'SUDAH') : '',
           isFirstSub ? (r.KEKURANGAN_BERKAS || '-') : '',
@@ -833,7 +851,7 @@ export default function DaftarNominatifPanel({
                 ? 'right'
                 : 'left',
               vertical: isSingleMergedCol ? 'top' : 'center',
-              wrapText: false
+              wrapText: true
             },
             border: {
               ...(topBorder ? { top: topBorder } : {}),
@@ -847,40 +865,53 @@ export default function DaftarNominatifPanel({
     });
 
     // Atur lebar kolom agar rapi dan proporsional saat dibuka di Excel
-    worksheet['!cols'] = [
-      { wch: 6 },  // NO
-      { wch: 15 }, // SPAN
-      { wch: 11 }, // NO BIDANG
-      { wch: 24 }, // PIHAK YANG BERHAK ATAS TANAH
-      { wch: 34 }, // IDENTITAS PEMILIK (1 baris per sel)
-      { wch: 28 }, // BUKTI PENGUASAAN / KEPEMILIKAN (1 baris per sel)
-      { wch: 18 }, // TANAH: PENUTUP LAHAN
-      { wch: 20 }, // TANAH: STATUS
-      { wch: 13 }, // TANAH: LUAS (M²)
-      { wch: 13 }, // BANGUNAN: LUAS (M²)
-      { wch: 16 }, // BANGUNAN: BENTUK
-      { wch: 18 }, // BANGUNAN: JENIS
-      { wch: 22 }, // TANAMAN: JENIS TANAMAN
-      { wch: 12 }, // TANAMAN: BELUM MGH.
-      { wch: 12 }, // TANAMAN: SUDAH MGH.
-      { wch: 10 }, // TANAMAN: KECIL
-      { wch: 10 }, // TANAMAN: SEDANG
-      { wch: 10 }, // TANAMAN: BESAR
-      { wch: 24 }, // TANAMAN: KET. TANAMAN
-      { wch: 16 }, // PERALIHAN HAK
-      { wch: 15 }, // PROGRES
-      { wch: 15 }, // KONFIRMASI BPN
-      { wch: 15 }, // UPLOAD TRABAS
-      { wch: 24 }, // KEKURANGAN BERKAS
-      { wch: 30 }  // KETERANGAN
+    const colWidths = [
+      6,  // NO
+      18, // SPAN (+ Desa bila Semua Desa)
+      11, // NO BIDANG
+      24, // PIHAK YANG BERHAK ATAS TANAH
+      42, // IDENTITAS PEMILIK (1 baris label : nilai per sel)
+      30, // BUKTI PENGUASAAN / KEPEMILIKAN (1 baris per sel)
+      18, // TANAH: PENUTUP LAHAN
+      20, // TANAH: STATUS
+      13, // TANAH: LUAS (M²)
+      13, // BANGUNAN: LUAS (M²)
+      16, // BANGUNAN: BENTUK
+      18, // BANGUNAN: JENIS
+      22, // TANAMAN: JENIS TANAMAN
+      12, // TANAMAN: BELUM MGH.
+      12, // TANAMAN: SUDAH MGH.
+      10, // TANAMAN: KECIL
+      10, // TANAMAN: SEDANG
+      10, // TANAMAN: BESAR
+      24, // TANAMAN: KET. TANAMAN
+      16, // PERALIHAN HAK
+      20, // PROGRES
+      15, // KONFIRMASI BPN
+      15, // UPLOAD TRABAS
+      26, // KEKURANGAN BERKAS
+      32  // KETERANGAN
     ];
+    worksheet['!cols'] = colWidths.map(wch => ({ wch }));
 
-    // Kunci tinggi setiap baris agar seragam (dan baris kosong antar bidang setinggi 14pt)
-    worksheet['!rows'] = aoa.map((_, rIdx) => {
+    // Kunci tinggi tiap baris secara proporsional agar teks panjang yang ter-wrap tidak terpotong
+    worksheet['!rows'] = aoa.map((rowArr, rIdx) => {
       if (rIdx <= 2) return { hpt: 20 };
       if (spacerRows.has(rIdx)) return { hpt: 14 };
       if (rIdx === 4 || rIdx === 5) return { hpt: 24 };
-      return { hpt: 19 };
+      let maxLines = 1;
+      rowArr.forEach((cellVal, cIdx) => {
+        const s = String(cellVal ?? '');
+        if (!s) return;
+        const colW = Math.max(6, (colWidths[cIdx] || 15) - 2);
+        const lines = s.split(/\r?\n/);
+        let totalWrapped = 0;
+        for (const ln of lines) {
+          totalWrapped += Math.max(1, Math.ceil(ln.length / colW));
+        }
+        if (totalWrapped > maxLines) maxLines = totalWrapped;
+      });
+      return { hpt: Math.max(19, maxLines * 14 + 4) };
     });
 
     const workbook = XLSX.utils.book_new();

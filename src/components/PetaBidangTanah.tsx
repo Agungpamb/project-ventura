@@ -1983,6 +1983,7 @@ export default function PetaBidangTanah({
     const allLoadedVertices: Array<{ lat: number; lng: number }> = [];
     const activeBidangRings: LngLatRing[] = [];
     const otherDesaBidangRings: LngLatRing[] = [];
+    const otherDesaCorridorEntries: Array<{ ring: LngLatRing; desaNorm: string; desaLabel: string }> = [];
     const foregroundStrokeLayers: Array<L.GeoJSON> = [];
 
     let parcelColorSeq = 0;
@@ -2063,7 +2064,17 @@ export default function PetaBidangTanah({
 
         if (isOtherDesaBidang) {
           const rings = extractOuterRingsFromGeometry(feature.geometry);
-          rings.forEach(r => otherDesaBidangRings.push(r));
+          const cleanDesaLabel = String(featDesa || '')
+            .replace(/^(desa|kelurahan|kel|dsa)\.?\s+/i, '')
+            .trim()
+            .toUpperCase();
+          const dNorm = normalizeDesa(featDesa);
+          rings.forEach(r => {
+            otherDesaBidangRings.push(r);
+            if (dNorm && cleanDesaLabel) {
+              otherDesaCorridorEntries.push({ ring: r, desaNorm: dNorm, desaLabel: cleanDesaLabel });
+            }
+          });
           return;
         }
 
@@ -2493,6 +2504,79 @@ export default function PetaBidangTanah({
           if (typeof (bottomCorridorLayer as any).bringToBack === 'function') {
             (bottomCorridorLayer as any).bringToBack();
           }
+        }
+
+        // Render subtle upright village name labels inside inactive-village ROW corridor segments
+        const nearbyCorridorEntries = otherDesaCorridorEntries.filter(e => ringNearRef(e.ring));
+        if (nearbyCorridorEntries.length > 0) {
+          const LABEL_PAD_DEG = 0.01; // Prefer corridor pieces directly inside/adjacent to active span frame
+          const byOtherDesa = new Map<string, { label: string; ringCentroids: Array<{ lat: number; lng: number }> }>();
+
+          nearbyCorridorEntries.forEach(entry => {
+            const bb = computeRingBBox(entry.ring);
+            if (hasRefBox) {
+              const withinLabelView = !(
+                bb.maxX < refMinLng - LABEL_PAD_DEG ||
+                bb.minX > refMaxLng + LABEL_PAD_DEG ||
+                bb.maxY < refMinLat - LABEL_PAD_DEG ||
+                bb.minY > refMaxLat + LABEL_PAD_DEG
+              );
+              if (!withinLabelView) return;
+            }
+            const c = { lat: (bb.minY + bb.maxY) / 2, lng: (bb.minX + bb.maxX) / 2 };
+            const bucket = byOtherDesa.get(entry.desaNorm) || { label: entry.desaLabel, ringCentroids: [] };
+            bucket.ringCentroids.push(c);
+            byOtherDesa.set(entry.desaNorm, bucket);
+          });
+
+          byOtherDesa.forEach(group => {
+            if (group.ringCentroids.length === 0) return;
+            const meanLat = group.ringCentroids.reduce((s, p) => s + p.lat, 0) / group.ringCentroids.length;
+            const meanLng = group.ringCentroids.reduce((s, p) => s + p.lng, 0) / group.ringCentroids.length;
+
+            // Anchor to the actual corridor ring centroid closest to the mean so the label always sits INSIDE the ROW corridor
+            let anchor = group.ringCentroids[0];
+            let bestDist = Infinity;
+            for (const pt of group.ringCentroids) {
+              const d2 = (pt.lat - meanLat) ** 2 + (pt.lng - meanLng) ** 2;
+              if (d2 < bestDist) {
+                bestDist = d2;
+                anchor = pt;
+              }
+            }
+
+            const buildDesaCorridorLabelHtml = (isBottomMap: boolean) => `
+              <div class="relative flex items-center justify-center pointer-events-none" style="transform: rotate(${-effectiveRotationAngle}deg); transform-origin: center;">
+                <span style="${
+                  isBottomMap
+                    ? 'color: #f8fafc; text-shadow: -1px -1px 0 rgba(0,0,0,0.95), 1px -1px 0 rgba(0,0,0,0.95), -1px 1px 0 rgba(0,0,0,0.95), 1px 1px 0 rgba(0,0,0,0.95);'
+                    : 'color: #334155; text-shadow: -1px -1px 0 rgba(255,255,255,0.95), 1px -1px 0 rgba(255,255,255,0.95), -1px 1px 0 rgba(255,255,255,0.95), 1px 1px 0 rgba(255,255,255,0.95);'
+                }" class="font-bold italic text-[8px] whitespace-nowrap leading-none tracking-wider uppercase opacity-90">
+                  DESA ${group.label}
+                </span>
+              </div>
+            `;
+
+            L.marker([anchor.lat, anchor.lng], {
+              interactive: false,
+              icon: L.divIcon({
+                className: 'custom-corridor-desa-label-top',
+                html: buildDesaCorridorLabelHtml(false),
+                iconSize: [140, 14],
+                iconAnchor: [70, 7]
+              })
+            }).addTo(topLayerGroup);
+
+            L.marker([anchor.lat, anchor.lng], {
+              interactive: false,
+              icon: L.divIcon({
+                className: 'custom-corridor-desa-label-bottom',
+                html: buildDesaCorridorLabelHtml(true),
+                iconSize: [140, 14],
+                iconAnchor: [70, 7]
+              })
+            }).addTo(bottomLayerGroup);
+          });
         }
       } catch (corridorErr) {
         console.warn('Koridor ROW desa sebelah dilewati karena error geometri:', corridorErr);
@@ -3725,25 +3809,25 @@ export default function PetaBidangTanah({
             </div>
 
             {/* BAND 4: BOTTOM OPEN SHEET AREA WITH TOP-LEFT COMPACT PARCEL TABLE */}
-            <div className="flex-1 min-h-0 bg-white overflow-hidden flex items-start gap-2">
+            <div className="flex-1 min-h-0 bg-white overflow-y-auto overflow-x-hidden print:overflow-visible flex items-start gap-2">
               {parcelTableBlocks.map((blockRows, blockIdx) => (
                 <table
                   key={blockIdx}
-                  className={`border-collapse text-[8.5px] text-black shrink-0 ${blockIdx > 0 ? 'border-l border-black' : ''}`}
-                  style={{ width: '21.5%', minWidth: '245px' }}
+                  className={`border-collapse table-fixed text-[8px] leading-[1.15] text-black shrink-0 ${blockIdx > 0 ? 'border-l border-black' : ''}`}
+                  style={{ width: '24%', minWidth: '256px' }}
                 >
                   <thead>
                     <tr className="border-b border-black font-bold text-center leading-tight bg-white">
-                      <th className="py-1 px-1 border-r border-black w-[34px]">
+                      <th className="py-1 px-1 border-r border-black w-[32px]">
                         NO.<br />BIDANG
                       </th>
-                      <th className="py-1 px-1.5 border-r border-black">
+                      <th className="py-1 px-1.5 border-r border-black w-[106px]">
                         PIHAK YANG BERHAK
                       </th>
-                      <th className="py-1 px-1 border-r border-black w-[80px]">
+                      <th className="py-1 px-1 border-r border-black w-[76px]">
                         OBYEK
                       </th>
-                      <th className="py-1 px-1 border-r border-black w-[48px] whitespace-nowrap">
+                      <th className="py-1 px-1 border-r border-black w-[42px] whitespace-nowrap">
                         LUAS (M2)
                       </th>
                     </tr>
@@ -3754,19 +3838,19 @@ export default function PetaBidangTanah({
                         <tr
                           key={row.key}
                           onClick={() => onNavigateToInput && onNavigateToInput(row.record)}
-                          className="border-b border-black hover:bg-amber-50/80 transition-colors cursor-pointer"
+                          className="border-b border-black hover:bg-amber-50/80 transition-colors cursor-pointer align-top"
                           title={`Klik untuk membuka/edit Bidang No. ${row.noBidang} (${row.record.NAMA || '-'})`}
                         >
-                          <td className="py-[2px] px-1 border-r border-black text-center font-normal">
+                          <td className="py-[2px] px-1 border-r border-black text-center font-normal align-top">
                             {row.noBidang}
                           </td>
-                          <td className="py-[2px] px-1.5 border-r border-black text-left uppercase font-normal truncate max-w-[115px]">
+                          <td className="py-[2px] px-1.5 border-r border-black text-left uppercase font-normal whitespace-normal break-words align-top">
                             {row.pihak}
                           </td>
-                          <td className="py-[2px] px-1 border-r border-black text-left uppercase font-normal truncate max-w-[92px]">
+                          <td className="py-[2px] px-1 border-r border-black text-left uppercase font-normal whitespace-normal break-words align-top">
                             {row.obyek}
                           </td>
-                          <td className="py-[2px] px-1 border-r border-black text-right font-normal tabular-nums">
+                          <td className="py-[2px] px-1 border-r border-black text-right font-normal tabular-nums align-top whitespace-nowrap">
                             {row.luasInt}
                           </td>
                         </tr>
