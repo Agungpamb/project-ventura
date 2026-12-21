@@ -1415,17 +1415,43 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   doc.text(doc.splitTextToSize(`1. ${record.NAMA_SAKSI_1 || ''}`, sCols.saksiNama - 4), sX3 + 2, bodyY + 4.5);
   doc.text(doc.splitTextToSize(`2. ${record.NAMA_SAKSI_2 || ''}`, sCols.saksiNama - 4), sX3 + 2, bodyY + sigRowH + 4.5);
 
-  // Dotted lines inside signature cells
+  // Dotted lines inside signature cells (left & right) + centered Owner / Penerima Kompensasi name
   doc.text('........................', sX1 + sCols.timTtd / 2, bodyY + sigRowH - 1.5, { align: 'center' });
   doc.text('........................', sX1 + sCols.timTtd / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
-  doc.text('........................', sX2 + sCols.pemilik / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
   doc.text('......................', sX4 + sCols.saksiTtd / 2, bodyY + sigRowH - 1.5, { align: 'center' });
   doc.text('......................', sX4 + sCols.saksiTtd / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
+
+  const pemilikRaw = String(record.NAMA || '').trim().toUpperCase();
+  const pemilikCenterX = sX2 + sCols.pemilik / 2;
+  let pemilikNameBlockH = 5.5;
+  if (pemilikRaw) {
+    const pemilikMaxW = sCols.pemilik - 8;
+    let pFontSize = 8.8;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(pFontSize);
+    let pemilikLines: string[] = doc.splitTextToSize(pemilikRaw, pemilikMaxW);
+    while (pFontSize > 6.6 && pemilikLines.length > 2) {
+      pFontSize = Math.max(6.6, Math.round((pFontSize - 0.4) * 10) / 10);
+      doc.setFontSize(pFontSize);
+      pemilikLines = doc.splitTextToSize(pemilikRaw, pemilikMaxW);
+    }
+    if (pemilikLines.length > 3) {
+      pemilikLines = pemilikLines.slice(0, 3);
+    }
+    const pLineH = pFontSize >= 8.0 ? 3.8 : 3.3;
+    pemilikNameBlockH = pemilikLines.length * pLineH + 3.5;
+    const firstLineY = bodyY + sigRowH * 2 - 2.2 - (pemilikLines.length - 1) * pLineH;
+    pemilikLines.forEach((line, idx) => {
+      doc.text(line, pemilikCenterX, firstLineY + idx * pLineH, { align: 'center' });
+    });
+  } else {
+    doc.text('........................', pemilikCenterX, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
+  }
 
   // Draw digital signatures if available
   drawSigSafe(signatures.tim1, sX1 + 2, bodyY + 2, sCols.timTtd - 4, sigRowH - 5.5);
   drawSigSafe(signatures.tim2, sX1 + 2, bodyY + sigRowH + 2, sCols.timTtd - 4, sigRowH - 5.5);
-  drawSigSafe(signatures.pemilik, sX2 + 12, bodyY + 8, sCols.pemilik - 24, sigRowH * 2 - 14);
+  drawSigSafe(signatures.pemilik, sX2 + 12, bodyY + 4, sCols.pemilik - 24, Math.max(12, sigRowH * 2 - pemilikNameBlockH - 6));
   drawSigSafe(signatures.saksi1, sX4 + 2, bodyY + 2, sCols.saksiTtd - 4, sigRowH - 5.5);
   drawSigSafe(signatures.saksi2, sX4 + 2, bodyY + sigRowH + 2, sCols.saksiTtd - 4, sigRowH - 5.5);
 
