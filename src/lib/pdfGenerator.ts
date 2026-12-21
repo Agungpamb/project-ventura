@@ -419,7 +419,7 @@ const extractFeatureMatchFields = (props: any, cMapping?: any) => {
   if (!featDesa && compound?.desa) featDesa = compound.desa;
 
   let featSpan = cMapping?.span && props[cMapping.span] !== undefined ? String(props[cMapping.span] || '').trim() : '';
-  if (!featSpan) featSpan = findPropInObj(props, ['span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas']);
+  if (!featSpan) featSpan = findPropInObj(props, ['nama_span', 'span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas']);
   if (!featSpan && compound?.span) featSpan = compound.span;
 
   let featNobid = cMapping?.nobid && props[cMapping.nobid] !== undefined ? String(props[cMapping.nobid] || '').trim() : '';
@@ -847,6 +847,8 @@ async function resolveMatchedGeoForPdf(
   let rotationDeg = 0;
   let customMapping: any = null;
   let candidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }[] = [];
+  let spanFeatures: any[] = [];
+  let spanTowers: Array<{ name: string; canonicalId: string; sortNum: number; lng: number; lat: number }> = [];
 
   try {
     if (Array.isArray(effectiveProjectGeoJSONs) && effectiveProjectGeoJSONs.length > 0) {
@@ -925,14 +927,34 @@ async function resolveMatchedGeoForPdf(
         const props = matchedFeat.properties || {};
         const userOffset = Number(props.userRotationOffset || props.rotasiOffset || cMapping?.rotasiOffset || 0);
         const projCorr = Number(props.projectionCorrection || cMapping?.projectionCorrection || 0);
-        const activeSpanStr = record.SPAN || findPropInObj(props, ['span', 'section', 'jalur']) || '';
+        const activeSpanStr = record.SPAN || findPropInObj(props, ['nama_span', 'span', 'section', 'jalur']) || '';
+        const targetSpanCanon = canonicalSpanForMatch(activeSpanStr);
         const targetEndpoints = parseSpanEndpoints(activeSpanStr);
         const targetIds = new Set(targetEndpoints.map(e => e.canonicalId));
+
+        // Collect ALL parcel features in the same 1-span so Page 3 frames the entire span horizontally
+        spanFeatures = [];
+        if (Array.isArray(gData?.features)) {
+          for (const f of gData.features) {
+            if (!f?.geometry) continue;
+            if (f === matchedFeat) {
+              spanFeatures.push(f);
+              continue;
+            }
+            if (targetSpanCanon) {
+              const fFields = extractFeatureMatchFields(f.properties || {}, cMapping);
+              if (canonicalSpanForMatch(fFields.featSpan) === targetSpanCanon) {
+                spanFeatures.push(f);
+              }
+            }
+          }
+        }
+        if (spanFeatures.length === 0) spanFeatures = [matchedFeat];
 
         let pdfTowerCalcRotation: number | null = null;
         const foundTowersMap = new Map<string, { name: string; canonicalId: string; sortNum: number; lng: number; lat: number }>();
 
-        if (targetIds.size > 0) {
+        if (targetEndpoints.length > 0) {
           for (const cand of candidateGeoJSONs) {
             const isTowerLayer = cand.type === 'tower' || /tower|tapak|tw/i.test(cand.name || '') || /tower|tapak|tw/i.test(cand.id || '');
             if (cand.type === 'bidang' && !isTowerLayer) continue;
@@ -965,9 +987,92 @@ async function resolveMatchedGeoForPdf(
               }
               for (const rawVal of vals) {
                 const tok = normalizeTowerToken(rawVal);
-                if (tok && targetIds.has(tok.canonicalId) && !foundTowersMap.has(tok.canonicalId)) {
-                  foundTowersMap.set(tok.canonicalId, { name: tok.displayName, canonicalId: tok.canonicalId, sortNum: tok.sortNum, lng: ptLng, lat: ptLat });
+                if (!tok) continue;
+                const matchedEp = targetEndpoints.find(ep =>
+                  tok.canonicalId === ep.canonicalId ||
+                  (!tok.canonicalId.startsWith('GI_') && !ep.canonicalId.startsWith('GI_') && `${tok.sortNum}${tok.suffix}` === `${ep.sortNum}${ep.suffix}`)
+                );
+                if (matchedEp && !foundTowersMap.has(matchedEp.canonicalId)) {
+                  foundTowersMap.set(matchedEp.canonicalId, {
+                    name: matchedEp.displayName || tok.displayName,
+                    canonicalId: matchedEp.canonicalId,
+                    sortNum: matchedEp.sortNum,
+                    lng: ptLng,
+                    lat: ptLat
+                  });
                   break;
+                }
+              }
+            }
+          }
+        }
+
+        // Fallback: synthesize missing endpoint(s) from closest As Tower / Jalur polyline segment
+        if (foundTowersMap.size < 2 && targetEndpoints.length === 2 && spanFeatures.length > 0) {
+          const [epSmall, epLarge] = targetEndpoints;
+          const sPts: Array<{ lng: number; lat: number }> = [];
+          spanFeatures.forEach((f: any) => {
+            const g = f?.geometry;
+            const ring = g?.type === 'Polygon' ? g.coordinates?.[0] : g?.type === 'MultiPolygon' ? g.coordinates?.[0]?.[0] : [];
+            if (Array.isArray(ring)) {
+              ring.forEach((p: any) => {
+                if (Array.isArray(p) && p.length >= 2) sPts.push({ lng: Number(p[0]), lat: Number(p[1]) });
+              });
+            }
+          });
+          if (sPts.length > 0) {
+            const cLng = sPts.reduce((a, p) => a + p.lng, 0) / sPts.length;
+            const cLat = sPts.reduce((a, p) => a + p.lat, 0) / sPts.length;
+            const cosLat = Math.cos((cLat * Math.PI) / 180);
+            let bestSeg: { p1: { lng: number; lat: number }; p2: { lng: number; lat: number }; distSq: number } | null = null;
+            for (const cand of candidateGeoJSONs) {
+              const isTapakLine = cand.type === 'jalur' && /tower|tapak|tiang/i.test(cand.name || '');
+              const isJalur = (cand.type === 'jalur' && !isTapakLine) || (/jalur|as_tower|astower|koridor/i.test(cand.name || '') && !isTapakLine);
+              if (!isJalur || !cand.data?.features) continue;
+              for (const jf of cand.data.features) {
+                const jg = jf?.geometry;
+                if (!jg?.coordinates) continue;
+                const lines: number[][][] = jg.type === 'LineString' ? [jg.coordinates] : jg.type === 'MultiLineString' ? jg.coordinates : [];
+                lines.forEach(lineCoords => {
+                  for (let i = 0; i < lineCoords.length - 1; i++) {
+                    const a = lineCoords[i], b = lineCoords[i + 1];
+                    if (!a || !b || a.length < 2 || b.length < 2) continue;
+                    const dx = Number(b[0]) - Number(a[0]);
+                    const dy = Number(b[1]) - Number(a[1]);
+                    const lenSq = dx * dx + dy * dy;
+                    if (lenSq < 1e-12) continue;
+                    const t = Math.max(0, Math.min(1, ((cLng - Number(a[0])) * dx + (cLat - Number(a[1])) * dy) / lenSq));
+                    const dSq = Math.pow(cLng - (Number(a[0]) + t * dx), 2) + Math.pow(cLat - (Number(a[1]) + t * dy), 2);
+                    if (!bestSeg || dSq < bestSeg.distSq) {
+                      bestSeg = { p1: { lng: Number(a[0]), lat: Number(a[1]) }, p2: { lng: Number(b[0]), lat: Number(b[1]) }, distSq: dSq };
+                    }
+                  }
+                });
+              }
+            }
+            if (bestSeg) {
+              const seg = bestSeg as { p1: { lng: number; lat: number }; p2: { lng: number; lat: number }; distSq: number };
+              const segLenM = Math.hypot((seg.p2.lng - seg.p1.lng) * 111412.84 * cosLat, (seg.p2.lat - seg.p1.lat) * 111132.92);
+              const distCenterM = Math.sqrt(seg.distSq) * 111320;
+              if (segLenM >= 25 && segLenM <= 1200 && distCenterM <= 1200) {
+                let ptSmall = seg.p1;
+                let ptLarge = seg.p2;
+                const knownSmall = foundTowersMap.get(epSmall.canonicalId);
+                const knownLarge = foundTowersMap.get(epLarge.canonicalId);
+                if (knownSmall) {
+                  if (Math.hypot(seg.p2.lng - knownSmall.lng, seg.p2.lat - knownSmall.lat) < Math.hypot(seg.p1.lng - knownSmall.lng, seg.p1.lat - knownSmall.lat)) {
+                    ptSmall = seg.p2; ptLarge = seg.p1;
+                  }
+                } else if (knownLarge) {
+                  if (Math.hypot(seg.p1.lng - knownLarge.lng, seg.p1.lat - knownLarge.lat) < Math.hypot(seg.p2.lng - knownLarge.lng, seg.p2.lat - knownLarge.lat)) {
+                    ptSmall = seg.p2; ptLarge = seg.p1;
+                  }
+                }
+                if (!knownSmall) {
+                  foundTowersMap.set(epSmall.canonicalId, { name: epSmall.displayName, canonicalId: epSmall.canonicalId, sortNum: epSmall.sortNum, lng: ptSmall.lng, lat: ptSmall.lat });
+                }
+                if (!knownLarge) {
+                  foundTowersMap.set(epLarge.canonicalId, { name: epLarge.displayName, canonicalId: epLarge.canonicalId, sortNum: epLarge.sortNum, lng: ptLarge.lng, lat: ptLarge.lat });
                 }
               }
             }
@@ -977,15 +1082,7 @@ async function resolveMatchedGeoForPdf(
         const towersList = Array.from(foundTowersMap.values()).sort((a, b) =>
           a.sortNum !== b.sortNum ? a.sortNum - b.sortNum : a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
         );
-        if (towersList.length >= 2) {
-          const merc1 = wgs84ToWebMercator(towersList[0].lat, towersList[0].lng);
-          const merc2 = wgs84ToWebMercator(towersList[towersList.length - 1].lat, towersList[towersList.length - 1].lng);
-          const dMercX = merc2.x - merc1.x;
-          const dMercY = merc2.y - merc1.y;
-          if (Math.abs(dMercX) > 1e-6 || Math.abs(dMercY) > 1e-6) {
-            pdfTowerCalcRotation = ((Math.atan2(dMercY, dMercX) * 180) / Math.PI + 360) % 360;
-          }
-        }
+        spanTowers = towersList;
 
         let geojsonBaseRotasi = 0;
         const rotRaw =
@@ -995,6 +1092,50 @@ async function resolveMatchedGeoForPdf(
         const rotNum = parseFloat(String(rotRaw || '0'));
         if (!isNaN(rotNum) && rotNum !== 0) {
           geojsonBaseRotasi = ((360 - rotNum) % 360 + 360) % 360;
+        }
+
+        if (towersList.length >= 2) {
+          const merc1 = wgs84ToWebMercator(towersList[0].lat, towersList[0].lng);
+          const merc2 = wgs84ToWebMercator(towersList[towersList.length - 1].lat, towersList[towersList.length - 1].lng);
+          const dMercX = merc2.x - merc1.x;
+          const dMercY = merc2.y - merc1.y;
+          if (Math.abs(dMercX) > 1e-6 || Math.abs(dMercY) > 1e-6) {
+            pdfTowerCalcRotation = ((Math.atan2(dMercY, dMercX) * 180) / Math.PI + 360) % 360;
+          }
+        } else if (spanFeatures.length > 0) {
+          // Principal Axis fallback across all parcels in the active span, aligned with ROTATE
+          const axisPts: Array<{ mercX: number; mercY: number }> = [];
+          spanFeatures.forEach((f: any) => {
+            const g = f?.geometry;
+            const ring = g?.type === 'Polygon' ? g.coordinates?.[0] : g?.type === 'MultiPolygon' ? g.coordinates?.[0]?.[0] : [];
+            if (Array.isArray(ring)) {
+              ring.forEach((p: any) => {
+                if (Array.isArray(p) && p.length >= 2) {
+                  const m = wgs84ToWebMercator(Number(p[1]), Number(p[0]));
+                  axisPts.push({ mercX: m.x, mercY: m.y });
+                }
+              });
+            }
+          });
+          if (axisPts.length >= 2) {
+            let maxDistSq = -1;
+            let p1 = axisPts[0], p2 = axisPts[1];
+            const step = Math.max(1, Math.floor(axisPts.length / 80));
+            for (let i = 0; i < axisPts.length; i += step) {
+              for (let j = i + 1; j < axisPts.length; j += step) {
+                const dx = axisPts[j].mercX - axisPts[i].mercX;
+                const dy = axisPts[j].mercY - axisPts[i].mercY;
+                const dSq = dx * dx + dy * dy;
+                if (dSq > maxDistSq) { maxDistSq = dSq; p1 = axisPts[i]; p2 = axisPts[j]; }
+              }
+            }
+            let webCw = ((Math.atan2(p2.mercY - p1.mercY, p2.mercX - p1.mercX) * 180) / Math.PI + 360) % 360;
+            if (geojsonBaseRotasi !== 0) {
+              const diff = Math.abs((((webCw - geojsonBaseRotasi) % 360) + 540) % 360 - 180);
+              if (diff > 90) webCw = (webCw + 180) % 360;
+            }
+            pdfTowerCalcRotation = webCw;
+          }
         }
 
         rotationDeg = pdfTowerCalcRotation !== null ? pdfTowerCalcRotation : geojsonBaseRotasi;
@@ -1013,7 +1154,9 @@ async function resolveMatchedGeoForPdf(
     matchedFeat,
     rotationDeg,
     customMapping,
-    candidateGeoJSONs
+    candidateGeoJSONs,
+    spanFeatures,
+    spanTowers
   };
 }
 

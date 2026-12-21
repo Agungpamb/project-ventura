@@ -16,6 +16,8 @@ export interface BangkinangMatchedGeoContext {
   rotationDeg: number;
   customMapping: any;
   candidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }[];
+  spanFeatures?: any[];
+  spanTowers?: Array<{ name: string; canonicalId: string; sortNum: number; lng: number; lat: number }>;
 }
 
 export interface BangkinangRenderParams {
@@ -257,7 +259,16 @@ async function renderCogSketchMapCanvas(
   cogLoaded: boolean;
   esriLoaded: boolean;
 }> {
-  const { polygonPoints, geojsonData, matchedFeat, rotationDeg, customMapping, candidateGeoJSONs } = geoContext;
+  const {
+    polygonPoints,
+    geojsonData,
+    matchedFeat,
+    rotationDeg,
+    customMapping,
+    candidateGeoJSONs,
+    spanFeatures,
+    spanTowers
+  } = geoContext;
   const cogWanted = Boolean(aerialCog?.fileId);
   if (!polygonPoints || polygonPoints.length === 0) {
     return { dataUrl: null, cogWanted, cogLoaded: false, esriLoaded: false };
@@ -272,31 +283,63 @@ async function renderCogSketchMapCanvas(
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  // Compute parcel center & rotated bounding box in ground meters
-  const uniqueCount = polygonPoints.length > 1 ? polygonPoints.length - 1 : polygonPoints.length;
-  let centerLng = 0;
-  let centerLat = 0;
-  for (let i = 0; i < uniqueCount; i++) {
-    centerLng += polygonPoints[i][0];
-    centerLat += polygonPoints[i][1];
+  if (!ctx) {
+    return { dataUrl: null, cogWanted, cogLoaded: false, esriLoaded: false };
   }
-  centerLng /= Math.max(1, uniqueCount);
-  centerLat /= Math.max(1, uniqueCount);
+
+  // Collect full-span coordinates (all parcels in active span + both span tower endpoints + active parcel)
+  const extractRingPts = (feat: any): [number, number][] => {
+    const g = feat?.geometry;
+    if (!g) return [];
+    if (g.type === 'Polygon' && Array.isArray(g.coordinates?.[0])) return g.coordinates[0];
+    if (g.type === 'MultiPolygon' && Array.isArray(g.coordinates?.[0]?.[0])) return g.coordinates[0][0];
+    return [];
+  };
+
+  const activeSpanList = Array.isArray(spanFeatures) && spanFeatures.length > 0
+    ? spanFeatures
+    : (matchedFeat ? [matchedFeat] : []);
+  const activeSpanSet = new Set<any>(activeSpanList);
+
+  const frameCoords: [number, number][] = [...polygonPoints];
+  activeSpanList.forEach((f: any) => {
+    extractRingPts(f).forEach((pt) => frameCoords.push([Number(pt[0]), Number(pt[1])]));
+  });
+  if (Array.isArray(spanTowers)) {
+    spanTowers.forEach((tw) => {
+      if (Number.isFinite(tw.lng) && Number.isFinite(tw.lat)) {
+        frameCoords.push([tw.lng, tw.lat]);
+      }
+    });
+  }
+
+  // Compute initial geographic reference center for local ground-meter projection
+  let refLng = 0;
+  let refLat = 0;
+  let validFrameCount = 0;
+  frameCoords.forEach(([lng, lat]) => {
+    if (Number.isFinite(lng) && Number.isFinite(lat)) {
+      refLng += lng;
+      refLat += lat;
+      validFrameCount++;
+    }
+  });
+  refLng /= Math.max(1, validFrameCount);
+  refLat /= Math.max(1, validFrameCount);
 
   const rad = (rotationDeg * Math.PI) / 180;
   const cosR = Math.cos(rad);
   const sinR = Math.sin(rad);
 
-  const latRad = (centerLat * Math.PI) / 180;
+  const latRadRef = (refLat * Math.PI) / 180;
   const metersPerDegLat = 111320;
-  const metersPerDegLng = 111320 * Math.cos(latRad);
+  const metersPerDegLng = 111320 * Math.cos(latRadRef);
 
   let minRX = Infinity, maxRX = -Infinity, minRY = Infinity, maxRY = -Infinity;
-  polygonPoints.forEach(([lng, lat]) => {
-    const mx = (lng - centerLng) * metersPerDegLng;
-    const my = -(lat - centerLat) * metersPerDegLat;
+  frameCoords.forEach(([lng, lat]) => {
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return;
+    const mx = (lng - refLng) * metersPerDegLng;
+    const my = -(lat - refLat) * metersPerDegLat;
     const rx = mx * cosR - my * sinR;
     const ry = mx * sinR + my * cosR;
     if (rx < minRX) minRX = rx;
@@ -305,14 +348,23 @@ async function renderCogSketchMapCanvas(
     if (ry > maxRY) maxRY = ry;
   });
 
-  // Match the crisp zoom framing of the previous sketch so parcel & immediate neighbors are clear and sharp
-  const parcelW = Math.max(maxRX - minRX, 22);
-  const parcelH = Math.max(maxRY - minRY, 16);
-  const desiredMetersW = Math.max(parcelW * 2.4, 72);
-  const desiredMetersH = Math.max(parcelH * 2.4, 48);
+  // Center camera at the exact midpoint of the rotated 1-span bounding box
+  const midRX = (minRX + maxRX) / 2;
+  const midRY = (minRY + maxRY) / 2;
+  const centerMx = midRX * cosR + midRY * sinR;
+  const centerMy = -midRX * sinR + midRY * cosR;
+  const centerLng = refLng + centerMx / Math.max(1e-6, metersPerDegLng);
+  const centerLat = refLat - centerMy / metersPerDegLat;
+
+  // Frame 1 FULL SPAN horizontally with balanced Peta Bidang Tanah margins
+  const spanW = Math.max(maxRX - minRX, 80);
+  const spanH = Math.max(maxRY - minRY, 38);
+  const desiredMetersW = spanW * 1.18;
+  const desiredMetersH = Math.max(spanH * 1.48, 56);
   const metersPerPx = Math.max(desiredMetersW / width, desiredMetersH / height);
 
-  const exactZoom = Math.log2((156543.03392 * Math.cos(latRad)) / Math.max(metersPerPx, 0.08));
+  const latRad = (centerLat * Math.PI) / 180;
+  const exactZoom = Math.min(20.5, Math.max(13.5, Math.log2((156543.03392 * Math.cos(latRad)) / Math.max(metersPerPx, 0.08))));
   const tileZoom = Math.max(15, Math.min(18, Math.round(exactZoom)));
   const centerWorld = lngLatToWorldPx(centerLng, centerLat, tileZoom);
   const tileMetersPerPx = (156543.03392 * Math.cos(latRad)) / Math.pow(2, tileZoom);
@@ -402,27 +454,52 @@ async function renderCogSketchMapCanvas(
     return { x: sx / n, y: sy / n };
   };
 
-  // Layer 3: Previous Sketch Style — Neighboring parcels (crisp outlines & clean NOBID numbers)
+  // Layer 3: Peta Bidang Tanah Style — Parcels in the active 1-span + subtle neighboring context
+  const PBT_PALETTE = [
+    { fillAerial: 'rgba(134, 239, 172, 0.16)', fillVector: 'rgba(183, 224, 123, 0.34)', strokeAerial: '#86EFAC', strokeVector: '#4A90D9' },
+    { fillAerial: 'rgba(147, 197, 253, 0.16)', fillVector: 'rgba(147, 197, 253, 0.34)', strokeAerial: '#93C5FD', strokeVector: '#3B82F6' },
+    { fillAerial: 'rgba(216, 180, 254, 0.16)', fillVector: 'rgba(216, 180, 254, 0.34)', strokeAerial: '#D8B4FE', strokeVector: '#6366F1' },
+    { fillAerial: 'rgba(103, 232, 249, 0.16)', fillVector: 'rgba(252, 211, 77, 0.28)', strokeAerial: '#67E8F9', strokeVector: '#0284C7' },
+    { fillAerial: 'rgba(253, 164, 175, 0.16)', fillVector: 'rgba(249, 168, 212, 0.30)', strokeAerial: '#FDA4AF', strokeVector: '#7C3AED' }
+  ];
+
+  const drawNumberCircleBadge = (
+    cx: number,
+    cy: number,
+    label: string,
+    highlighted: boolean
+  ) => {
+    if (!label) return;
+    if (cx < 16 || cx > width - 16 || cy < 16 || cy > height - 16) return;
+    const r = highlighted ? 16 : 12;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fillStyle = highlighted ? '#dc2626' : '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = highlighted ? '#fef08a' : '#0f172a';
+    ctx.lineWidth = highlighted ? 2.6 : 1.7;
+    ctx.stroke();
+
+    ctx.font = highlighted ? 'bold 15px sans-serif' : 'bold 12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = highlighted ? '#ffffff' : '#0f172a';
+    ctx.fillText(label, cx, cy + 0.5);
+    ctx.restore();
+  };
+
   if (geojsonData && Array.isArray(geojsonData.features)) {
+    const neighborDrawList: Array<{ feat: any; cPts: { x: number; y: number }[]; inSpan: boolean; nobid: string }> = [];
+
     geojsonData.features.forEach((feat: any) => {
       if (feat === matchedFeat || !feat?.geometry) return;
-      let ptsRaw: [number, number][] = [];
-      if (feat.geometry.type === 'Polygon') ptsRaw = feat.geometry.coordinates?.[0] || [];
-      else if (feat.geometry.type === 'MultiPolygon') ptsRaw = feat.geometry.coordinates?.[0]?.[0] || [];
+      const ptsRaw = extractRingPts(feat);
       if (!ptsRaw.length) return;
 
       const cPts = ptsRaw.map(([lng, lat]) => projectToCanvas(Number(lng), Number(lat)));
-      const inBounds = cPts.some(p => p.x >= -150 && p.x <= width + 150 && p.y >= -150 && p.y <= height + 150);
+      const inBounds = cPts.some(p => p.x >= -180 && p.x <= width + 180 && p.y >= -180 && p.y <= height + 180);
       if (!inBounds) return;
-
-      ctx.beginPath();
-      cPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-      ctx.closePath();
-      ctx.fillStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.96)';
-      ctx.fill();
-      ctx.strokeStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.92)' : '#334155';
-      ctx.lineWidth = hasAerialBg ? 2.4 : 2.0;
-      ctx.stroke();
 
       const props = feat.properties || {};
       const fNobid =
@@ -431,27 +508,45 @@ async function renderCogSketchMapCanvas(
           : '') ||
         findPropFuzzy(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']);
 
-      const c = getPolyCentroid(cPts);
-      if (c.x >= 20 && c.x <= width - 20 && c.y >= 20 && c.y <= height - 20 && fNobid) {
-        ctx.font = 'bold 20px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        if (hasAerialBg) {
-          ctx.lineWidth = 4.5;
-          ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
-          ctx.strokeText(fNobid, c.x, c.y);
-          ctx.fillStyle = '#ffffff';
-        } else {
-          ctx.fillStyle = '#0f172a';
-        }
-        ctx.fillText(fNobid, c.x, c.y);
+      neighborDrawList.push({
+        feat,
+        cPts,
+        inSpan: activeSpanSet.has(feat),
+        nobid: fNobid
+      });
+    });
+
+    // Draw outside-span neighbors gently first, then active-span peer parcels on top
+    neighborDrawList.sort((a, b) => Number(a.inSpan) - Number(b.inSpan));
+
+    neighborDrawList.forEach(({ cPts, inSpan, nobid }, idx) => {
+      ctx.beginPath();
+      cPts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.closePath();
+
+      if (inSpan) {
+        const palIdx = (parseInt(nobid.replace(/[^\d]/g, ''), 10) || idx) % PBT_PALETTE.length;
+        const pal = PBT_PALETTE[palIdx];
+        ctx.fillStyle = hasAerialBg ? pal.fillAerial : pal.fillVector;
+        ctx.fill();
+        ctx.strokeStyle = hasAerialBg ? pal.strokeAerial : pal.strokeVector;
+        ctx.lineWidth = hasAerialBg ? 2.4 : 2.1;
+        ctx.stroke();
+
+        const c = getPolyCentroid(cPts);
+        drawNumberCircleBadge(c.x, c.y, nobid, false);
+      } else {
+        ctx.fillStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.04)' : 'rgba(241, 245, 249, 0.45)';
+        ctx.fill();
+        ctx.strokeStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.45)' : '#94a3b8';
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
       }
     });
   }
 
-  // Layer 4: ROW / As Tower orange line & Tapak Tower red cross-box (☒)
+  // Layer 4: ROW Corridor / As Tower lines
   if (candidateGeoJSONs && candidateGeoJSONs.length > 0) {
-    const hasLineTapak = candidateGeoJSONs.some(c => c.type === 'jalur' && /tower|tapak|tiang/i.test(c.name || ''));
     candidateGeoJSONs.forEach(cand => {
       if (cand.type === 'jalur' && cand.data?.features) {
         const isTapak = /tower|tapak|tiang/i.test(cand.name || '');
@@ -460,8 +555,6 @@ async function renderCogSketchMapCanvas(
           if (!g?.coordinates) return;
           const lines: number[][][] =
             g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
-          ctx.strokeStyle = isTapak ? '#dc2626' : '#f97316';
-          ctx.lineWidth = isTapak ? 3.2 : 2.6;
           lines.forEach(line => {
             ctx.beginPath();
             line.forEach((pt, idx) => {
@@ -469,10 +562,120 @@ async function renderCogSketchMapCanvas(
               if (idx === 0) ctx.moveTo(p.x, p.y);
               else ctx.lineTo(p.x, p.y);
             });
+            ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.6)' : '#cbd5e1';
+            ctx.lineWidth = isTapak ? 4.2 : 3.4;
+            ctx.stroke();
+
+            ctx.strokeStyle = isTapak ? '#dc2626' : '#f59e0b';
+            ctx.lineWidth = isTapak ? 2.4 : 1.9;
             ctx.stroke();
           });
         });
-      } else if (cand.type === 'tower' && cand.data?.features) {
+      }
+    });
+  }
+
+  // Layer 5: HIGHLIGHTED Active Called Parcel (Kontras Tinggi — Emas/Oranye agar langsung terlihat di 1 Span!)
+  const activePts = polygonPoints.map(([lng, lat]) => projectToCanvas(lng, lat));
+  ctx.beginPath();
+  activePts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  ctx.closePath();
+  ctx.fillStyle = hasAerialBg ? 'rgba(250, 204, 21, 0.46)' : 'rgba(253, 224, 71, 0.62)';
+  ctx.fill();
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = 4.6;
+  ctx.stroke();
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  // Highlighted circular NOBID badge inside the called parcel
+  const ac = getPolyCentroid(activePts);
+  const nobidText = String(record.NOBID || '-');
+  drawNumberCircleBadge(ac.x, ac.y, nobidText, true);
+
+  // Vertex points A, B, C, D... matching Page 3 Koordinat table
+  const uniqueVerts = activePts.slice(0, Math.max(1, activePts.length - 1));
+  if (uniqueVerts.length <= 24) {
+    uniqueVerts.forEach((pt, idx) => {
+      if (pt.x < 6 || pt.x > width - 6 || pt.y < 6 || pt.y > height - 6) return;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#dc2626';
+      ctx.fill();
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      const letter = vertexIndexToLetter(idx);
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.92)' : '#ffffff';
+      ctx.strokeText(letter, pt.x + 6, pt.y - 4);
+      ctx.fillStyle = hasAerialBg ? '#fef08a' : '#991b1b';
+      ctx.fillText(letter, pt.x + 6, pt.y - 4);
+    });
+  }
+
+  // Layer 6: Tapak Tower ☒ + Pale-Yellow Peta Bidang Label Box (BP Kiri -> BP Kanan)
+  const drawnTowerPositions: Array<{ x: number; y: number }> = [];
+  const drawTowerSymbolAndBox = (px: number, py: number, label: string, drawCrossBox: boolean) => {
+    if (px < -10 || px > width + 10 || py < -10 || py > height + 10) return;
+    const clampedX = Math.max(36, Math.min(width - 36, px));
+    const clampedY = Math.max(40, Math.min(height - 20, py));
+
+    if (drawCrossBox) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(254, 226, 226, 0.92)';
+      ctx.strokeStyle = '#b91c1c';
+      ctx.lineWidth = 2.2;
+      ctx.fillRect(clampedX - 9, clampedY - 9, 18, 18);
+      ctx.strokeRect(clampedX - 9, clampedY - 9, 18, 18);
+      ctx.beginPath();
+      ctx.moveTo(clampedX - 9, clampedY - 9);
+      ctx.lineTo(clampedX + 9, clampedY + 9);
+      ctx.moveTo(clampedX - 9, clampedY + 9);
+      ctx.lineTo(clampedX + 9, clampedY - 9);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (label) {
+      ctx.save();
+      ctx.font = 'bold 14px sans-serif';
+      const tw = ctx.measureText(label).width;
+      const boxW = tw + 14;
+      const boxH = 22;
+      const bx = Math.max(8, Math.min(width - boxW - 8, clampedX - boxW / 2));
+      const by = Math.max(8, clampedY - 36);
+      ctx.fillStyle = '#fef9c3';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeRect(bx, by, boxW, boxH);
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, bx + boxW / 2, by + boxH / 2 + 0.5);
+      ctx.restore();
+    }
+    drawnTowerPositions.push({ x: clampedX, y: clampedY });
+  };
+
+  const hasLineTapak = candidateGeoJSONs?.some(c => c.type === 'jalur' && /tower|tapak|tiang/i.test(c.name || '')) || false;
+
+  if (Array.isArray(spanTowers) && spanTowers.length > 0) {
+    spanTowers.forEach((tw) => {
+      const p = projectToCanvas(tw.lng, tw.lat);
+      drawTowerSymbolAndBox(p.x, p.y, tw.name, !hasLineTapak);
+    });
+  }
+
+  if (candidateGeoJSONs && candidateGeoJSONs.length > 0) {
+    candidateGeoJSONs.forEach(cand => {
+      if (cand.type === 'tower' && cand.data?.features) {
         cand.data.features.forEach((f: any) => {
           const g = f.geometry;
           if (!g?.coordinates) return;
@@ -490,93 +693,69 @@ async function renderCogSketchMapCanvas(
           if (isNaN(pLng) || isNaN(pLat)) return;
           const p = projectToCanvas(pLng, pLat);
           if (p.x < 12 || p.x > width - 12 || p.y < 12 || p.y > height - 12) return;
-
-          if (!hasLineTapak) {
-            ctx.fillStyle = 'rgba(254, 226, 226, 0.92)';
-            ctx.strokeStyle = '#b91c1c';
-            ctx.lineWidth = 2.6;
-            ctx.fillRect(p.x - 11, p.y - 11, 22, 22);
-            ctx.strokeRect(p.x - 11, p.y - 11, 22, 22);
-            ctx.beginPath();
-            ctx.moveTo(p.x - 11, p.y - 11);
-            ctx.lineTo(p.x + 11, p.y + 11);
-            ctx.moveTo(p.x - 11, p.y + 11);
-            ctx.lineTo(p.x + 11, p.y - 11);
-            ctx.stroke();
-          }
-
+          if (drawnTowerPositions.some(dp => Math.hypot(dp.x - p.x, dp.y - p.y) < 18)) return;
           const twName = extractTowerLabelForPdf(f.properties, cand.fieldMapping);
-          if (twName) {
-            ctx.font = 'bold 17px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'bottom';
-            ctx.lineWidth = 4;
-            ctx.strokeStyle = '#ffffff';
-            ctx.strokeText(twName, p.x, p.y - 14);
-            ctx.fillStyle = '#b91c1c';
-            ctx.fillText(twName, p.x, p.y - 14);
-          }
+          drawTowerSymbolAndBox(p.x, p.y, twName, !hasLineTapak);
         });
       }
     });
   }
 
-  // Layer 5: Active matched parcel — exact previous sky-blue translucent fill + crisp royal-blue border
-  const activePts = polygonPoints.map(([lng, lat]) => projectToCanvas(lng, lat));
-  ctx.beginPath();
-  activePts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-  ctx.closePath();
-  ctx.fillStyle = hasAerialBg ? 'rgba(56, 189, 248, 0.30)' : 'rgba(125, 211, 252, 0.65)';
-  ctx.fill();
-  ctx.strokeStyle = '#0284c7';
-  ctx.lineWidth = 4.2;
-  ctx.stroke();
-
-  // Subtle bright inner outline for extra crispness over dense palm/forest drone imagery
-  if (hasAerialBg) {
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-  }
-
-  // Center NOBID badge inside highlighted parcel
-  const ac = getPolyCentroid(activePts);
-  const nobidText = String(record.NOBID || '-');
-  ctx.font = 'bold 26px sans-serif';
-  ctx.textAlign = 'center';
+  // Layer 7A: Top-Left Highlight Info & Mini Legend Badge
+  ctx.save();
+  const badgeText = `SPAN ${record.SPAN || '-'}   |   Bidang Disorot: No. ${nobidText}`;
+  ctx.font = 'bold 14px sans-serif';
+  const bWidth = Math.min(width - 140, ctx.measureText(badgeText).width + 44);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.6;
+  ctx.fillRect(14, 14, bWidth, 30);
+  ctx.strokeRect(14, 14, bWidth, 30);
+  ctx.fillStyle = '#facc15';
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = 2;
+  ctx.fillRect(22, 21, 16, 16);
+  ctx.strokeRect(22, 21, 16, 16);
+  ctx.fillStyle = '#0f172a';
+  ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.lineWidth = 5.5;
-  ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.92)' : '#ffffff';
-  ctx.strokeText(nobidText, ac.x, ac.y);
-  ctx.fillStyle = hasAerialBg ? '#fef08a' : '#0f172a';
-  ctx.fillText(nobidText, ac.x, ac.y);
+  ctx.fillText(badgeText, 46, 29.5);
+  ctx.restore();
 
-  // Vertex points A, B, C, D... matching Page 3 Koordinat table (previous blue dot style!)
-  const uniqueVerts = activePts.slice(0, Math.max(1, activePts.length - 1));
-  if (uniqueVerts.length <= 24) {
-    uniqueVerts.forEach((pt, idx) => {
-      if (pt.x < 6 || pt.x > width - 6 || pt.y < 6 || pt.y > height - 6) return;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#0284c7';
-      ctx.fill();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 2.2;
-      ctx.stroke();
-
-      const letter = vertexIndexToLetter(idx);
-      ctx.font = 'bold 16px sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.92)' : '#ffffff';
-      ctx.strokeText(letter, pt.x + 8, pt.y - 5);
-      ctx.fillStyle = hasAerialBg ? '#ffffff' : '#0f172a';
-      ctx.fillText(letter, pt.x + 8, pt.y - 5);
-    });
+  // Layer 7B: Bottom-Left Scale Bar (Meter)
+  ctx.save();
+  const scaleOptionsM = [20, 40, 50, 80, 100, 150, 200, 300, 400, 500, 800, 1000];
+  const targetPx = 190;
+  const approxM = targetPx * metersPerPx;
+  const barMeters = scaleOptionsM.reduce((best, cand) =>
+    Math.abs(cand - approxM) < Math.abs(best - approxM) ? cand : best
+  , 100);
+  const barPx = Math.max(70, Math.min(280, barMeters / metersPerPx));
+  const sbX = 16;
+  const sbY = height - 34;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.4;
+  ctx.fillRect(sbX - 6, sbY - 14, barPx + 58, 36);
+  ctx.strokeRect(sbX - 6, sbY - 14, barPx + 58, 36);
+  const segW = barPx / 4;
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = i % 2 === 0 ? '#0f172a' : '#ffffff';
+    ctx.fillRect(sbX + i * segW, sbY + 4, segW, 7);
+    ctx.strokeRect(sbX + i * segW, sbY + 4, segW, 7);
   }
+  ctx.font = 'bold 11px sans-serif';
+  ctx.fillStyle = '#0f172a';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'bottom';
+  ctx.fillText('0', sbX, sbY + 1);
+  ctx.textAlign = 'center';
+  ctx.fillText(String(Math.round(barMeters / 2)), sbX + barPx / 2, sbY + 1);
+  ctx.textAlign = 'left';
+  ctx.fillText(`${barMeters} m`, sbX + barPx - 6, sbY + 1);
+  ctx.restore();
 
-  // Layer 6: Rotated Compass Rose (U, S, T, B) in clean frosted-white badge at top-right (previous sketch style!)
+  // Layer 7C: Top-right rotated Compass Rose (U, S, T, B)
   const compX = width - 62;
   const compY = 62;
   ctx.save();
