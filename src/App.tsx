@@ -30,6 +30,18 @@ import {
   loadAerialCogConfigFromCloud,
   saveAerialCogConfigToCloud
 } from './lib/aerialCogStorage';
+import {
+  DEFAULT_SUPABASE_URL,
+  DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+  subscribeAllSupabaseGeoConfigs,
+  saveSupabaseGeoConfigToCloud,
+  resolveEffectiveSupabaseGeoConfig,
+  listSupabasePostgisLayers,
+  fetchSupabasePostgisGeoJSONLayer,
+  loadCachedSupabaseLayer,
+  type SupabaseProjectGeoConfig,
+  type SupabasePostgisTableInfo
+} from './lib/supabaseGeoStorage';
 import { 
   type LandRecord, 
   compareLandRecords, 
@@ -76,7 +88,7 @@ const SuratInstansiPanel = lazy(() => import('./components/SuratInstansiPanel'))
 const AerialCogManagerPanel = lazy(() => import('./components/AerialCogManagerPanel'));
 import { 
   Map as MapIcon, Database, UploadCloud, ShieldAlert, LogOut, 
-  RefreshCw, FileSpreadsheet, KeyRound, CheckSquare,
+  RefreshCw, FileSpreadsheet, KeyRound, CheckSquare, Search,
   Plus, User, UserCheck, Settings, Folder, Key, Eye, EyeOff, Lock, Unlock, Info, ShieldCheck, HelpCircle, Briefcase, Filter,
   Pin, Menu, Clock, LayoutGrid, Sun, Moon, Copy, Users, ExternalLink, Layers, Trash2, X, Globe, GitCompare,
   CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout, Bell
@@ -525,6 +537,19 @@ export default function App() {
   const loadedGeoJSONsRef = useRef<any[]>([]);
   const lastDriveGeoCheckRef = useRef<Record<string, number>>({});
   const activeGeoSyncPromiseRef = useRef<Record<string, Promise<void> | undefined>>({});
+
+  // Supabase PostGIS Live GeoJSON state (single source of truth directly from Postgres/PostGIS)
+  const [supabaseGeoConfigs, setSupabaseGeoConfigs] = useState<Record<string, SupabaseProjectGeoConfig>>({});
+  const [supabaseGeoLayers, setSupabaseGeoLayers] = useState<any[]>([]);
+  const [isSyncingSupabaseGeo, setIsSyncingSupabaseGeo] = useState<boolean>(false);
+  const [supabaseTablesList, setSupabaseTablesList] = useState<SupabasePostgisTableInfo[]>([]);
+  const [supabaseGeoFeedback, setSupabaseGeoFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const [supaFormUrl, setSupaFormUrl] = useState<string>(DEFAULT_SUPABASE_URL);
+  const [supaFormKey, setSupaFormKey] = useState<string>(DEFAULT_SUPABASE_PUBLISHABLE_KEY);
+  const [supaFormBidangTable, setSupaFormBidangTable] = useState<string>('');
+  const [supaFormJalurTable, setSupaFormJalurTable] = useState<string>('');
+  const [supaFormTowerTable, setSupaFormTowerTable] = useState<string>('');
+  const lastSupabaseGeoCheckRef = useRef<Record<string, number>>({});
 
   const [editingStagesProjectId, setEditingStagesProjectId] = useState<string | null>(null);
   const [tempProjectStages, setTempProjectStages] = useState<ResumeStageConfig[]>(DEFAULT_RESUME_STAGES);
@@ -1193,11 +1218,17 @@ export default function App() {
 
     const hasFeatures = (g: any) => Array.isArray(g?.data?.features) && g.data.features.length > 0;
 
+    // 0. Live PostGIS layers pulled directly from Supabase Postgres (highest priority per layer type)
+    const supaLayers = supabaseGeoLayers.filter(
+      g => g.projectId === activeProjectId && hasFeatures(g)
+    );
+    const supaCoveredTypes = new Set(supaLayers.map(l => l.type));
+
     // 1. Layers explicitly belonging to activeProjectId (synced from Drive or uploaded for this jalur)
     const projectLayers = loadedGeoJSONs.filter(
-      g => !g.isDefault && g.projectId === activeProjectId && hasFeatures(g)
+      g => !g.isDefault && g.projectId === activeProjectId && !supaCoveredTypes.has(g.type) && hasFeatures(g)
     );
-    const coveredTypes = new Set(projectLayers.map(l => l.type));
+    const coveredTypes = new Set([...supaCoveredTypes, ...projectLayers.map(l => l.type)]);
 
     // 2. Legacy global layers (only for layer types not yet defined specifically for this jalur)
     const globalLayers = loadedGeoJSONs.filter(
@@ -1210,8 +1241,8 @@ export default function App() {
       ? loadedGeoJSONs.filter(g => g.isDefault && hasFeatures(g) && !coveredTypes.has(g.type))
       : [];
 
-    return [...projectLayers, ...globalLayers, ...fallbackDefaultLayers];
-  }, [loadedGeoJSONs, activeProjectId, projects]);
+    return [...supaLayers, ...projectLayers, ...globalLayers, ...fallbackDefaultLayers];
+  }, [supabaseGeoLayers, loadedGeoJSONs, activeProjectId, projects]);
 
   const handleAddGeoJSON = async (data: any, name: string, type: 'bidang' | 'jalur' | 'tower') => {
     const newId = `${type}_${Date.now()}`;
@@ -4075,6 +4106,133 @@ export default function App() {
 
     return () => clearTimeout(timer);
   }, [activeProjectId, token, projects, firestoreGeoJsonReady, activeProjectGeoJSONs.length]);
+
+  // Subscribe to per-project Supabase PostGIS GeoJSON bindings in Firestore
+  useEffect(() => {
+    const unsub = subscribeAllSupabaseGeoConfigs((byProj) => {
+      setSupabaseGeoConfigs(byProj);
+    });
+    return () => unsub();
+  }, []);
+
+  // Keep GeoJSON Cloud form inputs synced with the selected target project
+  useEffect(() => {
+    const targetId = driveGeoJsonTargetProjectId || activeProjectId;
+    const targetProj = projects.find(p => p.id === targetId);
+    const eff = resolveEffectiveSupabaseGeoConfig(targetId, targetProj?.name, supabaseGeoConfigs);
+    setSupaFormUrl(eff?.supabaseUrl || DEFAULT_SUPABASE_URL);
+    setSupaFormKey(eff?.publishableKey || DEFAULT_SUPABASE_PUBLISHABLE_KEY);
+    setSupaFormBidangTable(eff?.bidangTable || '');
+    setSupaFormJalurTable(eff?.jalurTable || '');
+    setSupaFormTowerTable(eff?.towerTable || '');
+  }, [driveGeoJsonTargetProjectId, activeProjectId, projects, supabaseGeoConfigs]);
+
+  const syncSupabaseLayersForProject = useCallback(async (
+    proj: ProjectConfig,
+    opts?: { force?: boolean; silent?: boolean; overrideConfig?: SupabaseProjectGeoConfig }
+  ) => {
+    const effCfg = opts?.overrideConfig || resolveEffectiveSupabaseGeoConfig(proj.id, proj.name, supabaseGeoConfigs);
+    if (!effCfg) {
+      setSupabaseGeoLayers(prev => prev.filter(l => l.projectId !== proj.id));
+      return;
+    }
+
+    const targets: Array<{ type: 'bidang' | 'jalur' | 'tower'; table: string }> = [];
+    if (effCfg.bidangTable) targets.push({ type: 'bidang', table: effCfg.bidangTable });
+    if (effCfg.jalurTable) targets.push({ type: 'jalur', table: effCfg.jalurTable });
+    if (effCfg.towerTable) targets.push({ type: 'tower', table: effCfg.towerTable });
+    if (targets.length === 0) return;
+
+    const syncKey = `${proj.id}::${effCfg.supabaseUrl}::${targets.map(t => `${t.type}=${t.table}`).join('|')}`;
+    const lastChecked = lastSupabaseGeoCheckRef.current[syncKey] || 0;
+    if (!opts?.force && Date.now() - lastChecked < 60 * 1000) return;
+
+    setIsSyncingSupabaseGeo(true);
+    if (!opts?.silent) {
+      setSupabaseGeoFeedback({
+        type: 'info',
+        message: `Menarik ${targets.length} layer PostGIS live dari Supabase untuk "${proj.name}"...`
+      });
+    }
+
+    try {
+      const fetched = await Promise.all(
+        targets.map((t) =>
+          fetchSupabasePostgisGeoJSONLayer({
+            supabaseUrl: effCfg.supabaseUrl,
+            publishableKey: effCfg.publishableKey,
+            tableName: t.table,
+            type: t.type,
+            projectId: proj.id
+          })
+        )
+      );
+
+      lastSupabaseGeoCheckRef.current[syncKey] = Date.now();
+      setSupabaseGeoLayers((prev) => {
+        const otherProjects = prev.filter(l => l.projectId !== proj.id);
+        return [...otherProjects, ...fetched];
+      });
+
+      const summary = fetched
+        .map(l => `${l.supabaseTable || l.name} (${l.data?.features?.length || 0} fitur)`)
+        .join(', ');
+      if (!opts?.silent) {
+        setSupabaseGeoFeedback({
+          type: 'success',
+          message: `Sukses! Layer PostGIS tersambung live dari Supabase: ${summary}. Tidak perlu convert GeoJSON manual lagi.`
+        });
+      }
+    } catch (err: any) {
+      console.warn('[SupabaseGeo] Gagal menarik PostGIS live layer:', err);
+      if (!opts?.silent) {
+        setSupabaseGeoFeedback({
+          type: 'error',
+          message: err?.message || 'Gagal menarik layer PostGIS dari Supabase.'
+        });
+      }
+    } finally {
+      setIsSyncingSupabaseGeo(false);
+    }
+  }, [supabaseGeoConfigs]);
+
+  // Auto-load cached Supabase layer instantly + pull fresh PostGIS geometry when switching projects or returning to tab
+  useEffect(() => {
+    const activeProj = projects.find(p => p.id === activeProjectId);
+    if (!activeProj) return;
+    const effCfg = resolveEffectiveSupabaseGeoConfig(activeProj.id, activeProj.name, supabaseGeoConfigs);
+    if (!effCfg) return;
+
+    const cached: any[] = [];
+    if (effCfg.bidangTable) {
+      const c = loadCachedSupabaseLayer(activeProj.id, 'bidang');
+      if (c) cached.push(c);
+    }
+    if (effCfg.jalurTable) {
+      const c = loadCachedSupabaseLayer(activeProj.id, 'jalur');
+      if (c) cached.push(c);
+    }
+    if (effCfg.towerTable) {
+      const c = loadCachedSupabaseLayer(activeProj.id, 'tower');
+      if (c) cached.push(c);
+    }
+
+    if (cached.length > 0) {
+      setSupabaseGeoLayers(prev => {
+        const hasCurrent = prev.some(l => l.projectId === activeProj.id);
+        if (hasCurrent) return prev;
+        return [...prev, ...cached];
+      });
+    }
+
+    void syncSupabaseLayersForProject(activeProj, { silent: true, force: cached.length === 0 });
+
+    const onFocusRefresh = () => {
+      void syncSupabaseLayersForProject(activeProj, { silent: true, force: false });
+    };
+    window.addEventListener('focus', onFocusRefresh);
+    return () => window.removeEventListener('focus', onFocusRefresh);
+  }, [activeProjectId, projects, supabaseGeoConfigs, syncSupabaseLayersForProject]);
 
   const [isAutoCreatingSheet, setIsAutoCreatingSheet] = useState(false);
 
@@ -8748,8 +8906,198 @@ export default function App() {
                             Manajemen File Spasial GeoJSON
                           </div>
                           <p className="text-xs text-slate-400 leading-normal">
-                            Sinkronkan berkas spasial GeoJSON Anda langsung dari folder Google Drive atau unggah manual dari perangkat. Sistem akan otomatis mendeteksi dan mengelompokkan 3 layer (Bidang Tanah, Jalur Transmisi, Tapak Tower) serta memetakannya di Peta Spasial (GIS) secara real-time.
+                            Tarik layer SHP langsung secara live dari <strong>PostgreSQL / PostGIS (Supabase)</strong> tanpa convert GeoJSON manual, atau sinkronkan berkas <code>.geojson</code> dari Google Drive / unggah manual. Semua peta (Spasial, Input Data, Peta Bidang Tanah, Sketsa PDF) otomatis membaca layer aktif jalur.
                           </p>
+
+                          {/* Fitur Live PostGIS: Tarik Langsung SHP dari Supabase (0 Convert GeoJSON) */}
+                          <div className="p-4 bg-gradient-to-br from-emerald-950/50 via-slate-900/90 to-sky-950/40 rounded-2xl border border-emerald-500/35 space-y-3.5 shadow-inner">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-300 flex items-center justify-center border border-emerald-500/35 shrink-0">
+                                  <Database className="w-4 h-4" />
+                                </div>
+                                <div>
+                                  <h4 className="text-xs font-black text-emerald-300 uppercase tracking-wide flex items-center gap-2 flex-wrap">
+                                    Live PostGIS / SHP dari Supabase (Tanpa Convert GeoJSON)
+                                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 text-[9px] font-mono">
+                                      Single Source of Truth
+                                    </span>
+                                  </h4>
+                                  <p className="text-[10px] text-slate-400">
+                                    Edit SHP di QGIS langsung ke Postgres Supabase — website otomatis menarik geometri WGS84 live saat dibuka/refresh (0 MB kuota Firestore).
+                                  </p>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setSupabaseGeoFeedback({ type: 'info', message: 'Mendeteksi daftar tabel PostGIS di Supabase...' });
+                                  try {
+                                    const list = await listSupabasePostgisLayers(supaFormUrl, supaFormKey);
+                                    setSupabaseTablesList(list);
+                                    setSupabaseGeoFeedback({
+                                      type: 'success',
+                                      message: list.length > 0
+                                        ? `Ditemukan ${list.length} tabel PostGIS di Supabase: ${list.map(t => `${t.table_name} (SRID ${t.srid})`).join(', ')}`
+                                        : 'Belum ada tabel PostGIS yang terdeteksi di schema public.'
+                                    });
+                                  } catch (err: any) {
+                                    setSupabaseGeoFeedback({ type: 'error', message: err?.message || 'Gagal mendeteksi tabel PostGIS.' });
+                                  }
+                                }}
+                                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/30 text-[11px] font-bold rounded-xl cursor-pointer flex items-center gap-1.5 shrink-0"
+                              >
+                                <Search className="w-3.5 h-3.5" />
+                                Deteksi Tabel PostGIS
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Supabase URL</label>
+                                <input
+                                  type="text"
+                                  value={supaFormUrl}
+                                  onChange={(e) => setSupaFormUrl(e.target.value)}
+                                  placeholder="https://xxxxx.supabase.co"
+                                  className="w-full px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs text-emerald-200 font-mono focus:outline-none focus:border-emerald-500"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">Publishable / Anon Key</label>
+                                <input
+                                  type="text"
+                                  value={supaFormKey}
+                                  onChange={(e) => setSupaFormKey(e.target.value)}
+                                  placeholder="sb_publishable_..."
+                                  className="w-full px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs text-sky-200 font-mono focus:outline-none focus:border-emerald-500"
+                                />
+                              </div>
+                            </div>
+
+                            <datalist id="supabase_postgis_tables_datalist">
+                              {supabaseTablesList.map((t) => (
+                                <option key={t.table_name} value={t.table_name}>
+                                  {t.table_name} ({t.geometry_type}, SRID {t.srid})
+                                </option>
+                              ))}
+                            </datalist>
+
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                              <div>
+                                <label className="text-[10px] font-bold text-emerald-300 uppercase block mb-1">1. Tabel Bidang Tanah (Polygon)</label>
+                                <input
+                                  type="text"
+                                  list="supabase_postgis_tables_datalist"
+                                  value={supaFormBidangTable}
+                                  onChange={(e) => setSupaFormBidangTable(e.target.value)}
+                                  placeholder="Contoh: DATA ROW BANGKINANG PETAPAHAN"
+                                  className="w-full px-3 py-2 bg-slate-950 border border-emerald-500/30 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-emerald-400"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-amber-300 uppercase block mb-1">2. Tabel Jalur / ROW (Opsional)</label>
+                                <input
+                                  type="text"
+                                  list="supabase_postgis_tables_datalist"
+                                  value={supaFormJalurTable}
+                                  onChange={(e) => setSupaFormJalurTable(e.target.value)}
+                                  placeholder="Kosongkan jika pakai Drive"
+                                  className="w-full px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-amber-400"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-sky-300 uppercase block mb-1">3. Tabel Tapak Tower (Opsional)</label>
+                                <input
+                                  type="text"
+                                  list="supabase_postgis_tables_datalist"
+                                  value={supaFormTowerTable}
+                                  onChange={(e) => setSupaFormTowerTable(e.target.value)}
+                                  placeholder="Kosongkan jika pakai Drive"
+                                  className="w-full px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs text-white font-mono focus:outline-none focus:border-sky-400"
+                                />
+                              </div>
+                            </div>
+
+                            {supabaseGeoFeedback && (
+                              <div className={`p-2.5 rounded-xl border text-xs flex items-start gap-2 ${
+                                supabaseGeoFeedback.type === 'success'
+                                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                                  : supabaseGeoFeedback.type === 'error'
+                                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-200'
+                                  : 'bg-sky-500/15 border-sky-500/35 text-sky-200'
+                              }`}>
+                                <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                                <span>{supabaseGeoFeedback.message}</span>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-[10px] text-slate-400">
+                                Jalur target: <strong className="text-emerald-300">{projects.find(p => p.id === (driveGeoJsonTargetProjectId || activeProjectId))?.name || '-'}</strong>
+                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={isSyncingSupabaseGeo}
+                                  onClick={async () => {
+                                    const targetId = driveGeoJsonTargetProjectId || activeProjectId;
+                                    const targetProj = projects.find(p => p.id === targetId) || projects[0];
+                                    if (!targetProj) return;
+                                    await saveSupabaseGeoConfigToCloud(targetProj.id, null);
+                                    setSupaFormBidangTable('');
+                                    setSupaFormJalurTable('');
+                                    setSupaFormTowerTable('');
+                                    setSupabaseGeoLayers(prev => prev.filter(l => l.projectId !== targetProj.id));
+                                    setSupabaseGeoFeedback({
+                                      type: 'info',
+                                      message: `Koneksi Supabase untuk "${targetProj.name}" dinonaktifkan (kembali memakai GeoJSON Drive/Upload).`
+                                    });
+                                  }}
+                                  className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-xl border border-white/10 cursor-pointer disabled:opacity-50"
+                                >
+                                  Nonaktifkan
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSyncingSupabaseGeo}
+                                  onClick={async () => {
+                                    const targetId = driveGeoJsonTargetProjectId || activeProjectId;
+                                    const targetProj = projects.find(p => p.id === targetId) || projects[0];
+                                    if (!targetProj) return;
+                                    if (!supaFormBidangTable.trim() && !supaFormJalurTable.trim() && !supaFormTowerTable.trim()) {
+                                      setSupabaseGeoFeedback({
+                                        type: 'error',
+                                        message: 'Isi minimal satu nama tabel PostGIS (misal: DATA ROW BANGKINANG PETAPAHAN).'
+                                      });
+                                      return;
+                                    }
+                                    const cfgToSave: SupabaseProjectGeoConfig = {
+                                      supabaseUrl: supaFormUrl.trim() || DEFAULT_SUPABASE_URL,
+                                      publishableKey: supaFormKey.trim() || DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+                                      bidangTable: supaFormBidangTable.trim() || null,
+                                      jalurTable: supaFormJalurTable.trim() || null,
+                                      towerTable: supaFormTowerTable.trim() || null,
+                                      enabled: true,
+                                      updatedAt: Date.now(),
+                                      updatedBy: operatorName || user?.email || 'Admin'
+                                    };
+                                    await saveSupabaseGeoConfigToCloud(targetProj.id, cfgToSave);
+                                    await syncSupabaseLayersForProject(targetProj, {
+                                      force: true,
+                                      silent: false,
+                                      overrideConfig: cfgToSave
+                                    });
+                                  }}
+                                  className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black rounded-xl cursor-pointer flex items-center gap-2 shadow-lg transition-all disabled:opacity-50"
+                                >
+                                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSupabaseGeo ? 'animate-spin' : ''}`} />
+                                  {isSyncingSupabaseGeo ? 'Menarik Live PostGIS...' : 'Simpan & Tarik Live Sekarang'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
 
                           {/* Fitur Utama: Tarik Otomatis dari Google Drive Folder */}
                           <div className="p-4 bg-amber-500/10 rounded-2xl border border-amber-500/30 space-y-3.5">
@@ -8968,8 +9316,49 @@ export default function App() {
                             </div>
                           </div>
 
-                          {loadedGeoJSONs.length > 0 ? (
+                          {(supabaseGeoLayers.length > 0 || loadedGeoJSONs.length > 0) ? (
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                              {supabaseGeoLayers
+                                .filter(g => geoJsonFilterProject === 'ALL' || (g.projectId || 'global') === geoJsonFilterProject)
+                                .map((g) => {
+                                  const associatedProj = projects.find(p => p.id === g.projectId)?.name || `ID Jalur: ${g.projectId}`;
+                                  return (
+                                    <div key={g.id} className="flex items-center justify-between p-4 bg-emerald-950/35 rounded-xl border border-emerald-500/35 text-xs">
+                                      <div className="flex items-center gap-3 overflow-hidden mr-2">
+                                        <span className="w-3 h-3 rounded-full shrink-0 bg-emerald-400 animate-pulse" />
+                                        <div className="overflow-hidden space-y-0.5">
+                                          <div className="flex items-center gap-1.5 overflow-hidden">
+                                            <span className="text-emerald-200 font-bold block truncate" title={g.name}>{g.name}</span>
+                                            <span className="px-1.5 py-0.5 bg-emerald-500/25 text-emerald-200 border border-emerald-400/40 rounded text-[9px] font-black shrink-0">
+                                              Supabase PostGIS Live
+                                            </span>
+                                          </div>
+                                          <div className="flex flex-wrap items-center gap-1.5 text-[9px]">
+                                            <span className="text-slate-300 font-mono uppercase tracking-wider">
+                                              Tipe: {g.type} • {g.data?.features ? `${g.data.features.length} Fitur` : '0 Fitur'}
+                                            </span>
+                                            <span className="px-1.5 py-0.2 bg-amber-500/15 text-amber-300 border border-amber-500/20 rounded font-semibold truncate max-w-[180px]" title={associatedProj}>
+                                              📍 {associatedProj}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        disabled={isSyncingSupabaseGeo}
+                                        onClick={() => {
+                                          const targetProj = projects.find(p => p.id === g.projectId);
+                                          if (targetProj) void syncSupabaseLayersForProject(targetProj, { force: true, silent: false });
+                                        }}
+                                        className="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/40 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                                        title="Tarik ulang versi terbaru langsung dari tabel Postgres Supabase"
+                                      >
+                                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSupabaseGeo ? 'animate-spin' : ''}`} />
+                                        Refresh Live
+                                      </button>
+                                    </div>
+                                  );
+                                })}
                               {loadedGeoJSONs
                                 .filter(g => geoJsonFilterProject === 'ALL' || (g.projectId || 'global') === geoJsonFilterProject || g.projectId === 'global')
                                 .map((g) => {

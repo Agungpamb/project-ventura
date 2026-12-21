@@ -18,7 +18,8 @@ export interface SavedGeoJSONLayer {
   driveFileId?: string | null;
   driveFolderId?: string | null;
   driveModifiedTime?: string | null;
-  source?: 'drive' | 'upload' | 'deployed';
+  source?: 'drive' | 'upload' | 'deployed' | 'supabase';
+  supabaseTable?: string | null;
 }
 
 /**

@@ -60,7 +60,8 @@ interface LoadedGeoJSON {
   driveModifiedTime?: string | null;
   driveFileId?: string | null;
   driveFolderId?: string | null;
-  source?: 'drive' | 'upload' | 'deployed';
+  source?: 'drive' | 'upload' | 'deployed' | 'supabase';
+  supabaseTable?: string | null;
 }
 
 const findPropertyCaseInsensitive = (properties: any, keysToTry: string[]): string => {
