@@ -54,8 +54,28 @@ export interface BangkinangRenderParams {
 const BLUE_HEADER: [number, number, number] = [180, 198, 231]; // #B4C6E7 matching owner's Word/Excel formal header
 const BLACK: [number, number, number] = [0, 0, 0];
 
+/**
+ * Membersihkan karakter kontrol, zero-width space, fullwidth Unicode, & non-WinAnsi
+ * agar jsPDF tidak pernah pindah ke mode UTF-16BE yang membuat spasi huruf melebar/keluar kotak.
+ */
+function sanitizePdfText(raw?: string | null): string {
+  if (!raw) return '';
+  return String(raw)
+    .normalize('NFKC')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000\t\r\n]+/g, ' ')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .replace(/[\u2018\u2019\u201A\u201B\u02BC\u2032\u0060\u00B4]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/(^|\s)'+(?=[A-Za-z0-9])/g, '$1')
+    .replace(/[^\x20-\xFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function toTitleCase(input?: string | null): string {
-  const clean = String(input || '').trim();
+  const clean = sanitizePdfText(input);
   if (!clean) return '';
   return clean
     .toLowerCase()
@@ -1407,21 +1427,68 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   doc.setFontSize(8.8);
   doc.setTextColor(0, 0, 0);
 
-  // Tim 1 & 2 names
-  doc.text(doc.splitTextToSize(`1. ${record.nama_tim_1 || ''}`, sCols.timNama - 4), sX0 + 2, bodyY + 4.5);
-  doc.text(doc.splitTextToSize(`2. ${record.nama_tim_2 || ''}`, sCols.timNama - 4), sX0 + 2, bodyY + sigRowH + 4.5);
+  const drawLeftCellLines = (
+    text: string,
+    cellX: number,
+    cellY: number,
+    maxW: number,
+    maxH: number
+  ) => {
+    const clean = sanitizePdfText(text);
+    if (!clean) return;
+    let fontSize = 8.6;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(fontSize);
+    doc.setTextColor(0, 0, 0);
 
-  // Saksi 1 & 2 names
-  doc.text(doc.splitTextToSize(`1. ${record.NAMA_SAKSI_1 || ''}`, sCols.saksiNama - 4), sX3 + 2, bodyY + 4.5);
-  doc.text(doc.splitTextToSize(`2. ${record.NAMA_SAKSI_2 || ''}`, sCols.saksiNama - 4), sX3 + 2, bodyY + sigRowH + 4.5);
+    let lines: string[] = doc.splitTextToSize(clean, maxW);
+    const fitsAll = (ls: string[], fSize: number) => {
+      const lh = fSize * 0.44;
+      const hOk = ls.length * lh <= maxH;
+      const wOk = ls.every((l) => doc.getTextWidth(l) <= maxW + 0.2);
+      return hOk && wOk;
+    };
 
-  // Dotted lines inside signature cells (left & right) + centered Owner / Penerima Kompensasi name
+    while (fontSize > 6.4 && !fitsAll(lines, fontSize)) {
+      fontSize = Math.max(6.4, Math.round((fontSize - 0.3) * 10) / 10);
+      doc.setFontSize(fontSize);
+      lines = doc.splitTextToSize(clean, maxW);
+    }
+
+    const lineH = Math.max(3.1, fontSize * 0.44);
+    const maxLines = Math.max(1, Math.floor(maxH / lineH));
+    lines.slice(0, maxLines).forEach((line, idx) => {
+      let safeLine = line;
+      while (safeLine.length > 1 && doc.getTextWidth(safeLine) > maxW + 0.2) {
+        safeLine = safeLine.slice(0, -1);
+      }
+      doc.text(safeLine, cellX, cellY + idx * lineH, { align: 'left' });
+    });
+  };
+
+  // Tim 1 & 2 names (rata kiri & aman di dalam kotak)
+  const tim1Clean = sanitizePdfText(record.nama_tim_1);
+  const tim2Clean = sanitizePdfText(record.nama_tim_2);
+  drawLeftCellLines(tim1Clean ? `1. ${tim1Clean}` : '1.', sX0 + 2, bodyY + 4.5, sCols.timNama - 4, sigRowH - 6);
+  drawLeftCellLines(tim2Clean ? `2. ${tim2Clean}` : '2.', sX0 + 2, bodyY + sigRowH + 4.5, sCols.timNama - 4, sigRowH - 6);
+
+  // Saksi 1 & 2 names (rata kiri & aman di dalam kotak)
+  const saksi1Clean = sanitizePdfText(record.NAMA_SAKSI_1);
+  const saksi2Clean = sanitizePdfText(record.NAMA_SAKSI_2);
+  drawLeftCellLines(saksi1Clean ? `1. ${saksi1Clean}` : '1.', sX3 + 2, bodyY + 4.5, sCols.saksiNama - 4, sigRowH - 6);
+  drawLeftCellLines(saksi2Clean ? `2. ${saksi2Clean}` : '2.', sX3 + 2, bodyY + sigRowH + 4.5, sCols.saksiNama - 4, sigRowH - 6);
+
+  // Dotted lines inside Tanda Tangan cells (Tim & Saksi)
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.8);
   doc.text('........................', sX1 + sCols.timTtd / 2, bodyY + sigRowH - 1.5, { align: 'center' });
   doc.text('........................', sX1 + sCols.timTtd / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
   doc.text('......................', sX4 + sCols.saksiTtd / 2, bodyY + sigRowH - 1.5, { align: 'center' });
   doc.text('......................', sX4 + sCols.saksiTtd / 2, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
 
-  const pemilikRaw = String(record.NAMA || '').trim().toUpperCase();
+  // Pemilik / Penerima Kompensasi — RATA TENGAH di dalam kotak Pemilik
+  const pemilikSanitized = sanitizePdfText(record.NAMA).toUpperCase();
+  const pemilikRaw = pemilikSanitized && pemilikSanitized !== '-' ? pemilikSanitized : '';
   const pemilikCenterX = sX2 + sCols.pemilik / 2;
   let pemilikNameBlockH = 5.5;
   if (pemilikRaw) {
@@ -1430,8 +1497,11 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(pFontSize);
     let pemilikLines: string[] = doc.splitTextToSize(pemilikRaw, pemilikMaxW);
-    while (pFontSize > 6.6 && pemilikLines.length > 2) {
-      pFontSize = Math.max(6.6, Math.round((pFontSize - 0.4) * 10) / 10);
+    while (
+      pFontSize > 6.6 &&
+      (pemilikLines.length > 2 || pemilikLines.some((l) => doc.getTextWidth(l) > pemilikMaxW + 0.2))
+    ) {
+      pFontSize = Math.max(6.6, Math.round((pFontSize - 0.3) * 10) / 10);
       doc.setFontSize(pFontSize);
       pemilikLines = doc.splitTextToSize(pemilikRaw, pemilikMaxW);
     }
@@ -1445,6 +1515,8 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
       doc.text(line, pemilikCenterX, firstLineY + idx * pLineH, { align: 'center' });
     });
   } else {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.8);
     doc.text('........................', pemilikCenterX, bodyY + sigRowH * 2 - 1.5, { align: 'center' });
   }
 
@@ -1475,10 +1547,20 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   if (signatures.kades) {
     drawSigSafe(signatures.kades, 92, kadesY + 16, 28, 18);
   }
-  if (record.NAMA_KADES && record.NAMA_KADES.trim()) {
+  const kadesClean = sanitizePdfText(record.NAMA_KADES).toUpperCase();
+  if (kadesClean && kadesClean !== '-') {
+    let kFont = 9.5;
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9.5);
-    doc.text(record.NAMA_KADES.trim().toUpperCase(), 105, kadesY + 38, { align: 'center' });
+    doc.setFontSize(kFont);
+    let kLines: string[] = doc.splitTextToSize(kadesClean, 72);
+    while (kFont > 7.2 && kLines.length > 2) {
+      kFont = Math.max(7.2, Math.round((kFont - 0.3) * 10) / 10);
+      doc.setFontSize(kFont);
+      kLines = doc.splitTextToSize(kadesClean, 72);
+    }
+    kLines.forEach((line, idx) => {
+      doc.text(line, 105, kadesY + 38 + idx * 4.0, { align: 'center' });
+    });
   }
 
   // =========================================================================
