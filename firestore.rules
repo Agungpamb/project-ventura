@@ -57,5 +57,10 @@ service cloud.firestore {
     match /agency_letters/{letterId} {
       allow read, write: if true;
     }
+
+    // form_invent_print_queue collection
+    match /form_invent_print_queue/{jobId} {
+      allow read, write: if true;
+    }
   }
 }

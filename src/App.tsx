@@ -6471,6 +6471,7 @@ export default function App() {
                     activeProjectId={activeProjectId}
                     inventoryPdfConfig={projects.find(p => p.id === activeProjectId)?.inventoryPdfConfig}
                     loadedGeoJSONs={activeProjectGeoJSONs}
+                    operatorName={operatorName}
                     uploadsFolderId={
                       projectUploadsFolderId && projectUploadsFolderId !== 'guest_bypass'
                         ? projectUploadsFolderId

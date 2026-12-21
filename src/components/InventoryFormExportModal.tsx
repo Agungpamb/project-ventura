@@ -8,11 +8,17 @@ import {
   AlertCircle,
   ExternalLink,
   FileText,
-  Lock
+  Lock,
+  Send
 } from 'lucide-react';
 import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryTemplateStyle } from '../types';
 import { generateInventoryPDF, getVendorPresetDefaults } from '../lib/pdfGenerator';
 import { enqueueBackgroundPdfJob } from '../lib/backgroundPdfQueue';
+import { getRecordUniqueKey } from '../lib/parcelManagement';
+import {
+  enqueueFormInventPrintRequest,
+  markFormInventPrintCompleted
+} from '../lib/printQueueStorage';
 import { getCoordinateProjectionOption } from '../lib/geoUtils';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
 import {
@@ -34,6 +40,7 @@ interface InventoryFormExportModalProps {
   uploadsFolderId?: string;
   accessToken?: string | null;
   role?: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null;
+  requestedByName?: string;
   onRequestGoogleAuth?: () => Promise<string | null>;
   onUpdateRecord?: (updatedRecord: LandRecord) => Promise<void>;
 }
@@ -48,10 +55,11 @@ export default function InventoryFormExportModal({
   uploadsFolderId,
   accessToken,
   role,
+  requestedByName,
   onRequestGoogleAuth,
   onUpdateRecord
 }: InventoryFormExportModalProps) {
-  const [busyAction, setBusyAction] = useState<'idle' | 'download' | 'drive'>('idle');
+  const [busyAction, setBusyAction] = useState<'idle' | 'download' | 'drive' | 'queue'>('idle');
   const [stepLabel, setStepLabel] = useState<string>('');
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -114,6 +122,7 @@ export default function InventoryFormExportModal({
     setStepLabel('Menyusun 4 halaman PDF, peta sketsa bidang & tanda tangan...');
 
     try {
+      const assetWarnings: string[] = [];
       const docInstance = await generateInventoryPDF(
         record,
         activeProjectName || 'KOMPENSASI JALUR TRANSMISI',
@@ -121,17 +130,27 @@ export default function InventoryFormExportModal({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
-          accessToken
+          accessToken,
+          onAssetWarnings: (warns) => {
+            assetWarnings.push(...warns);
+          }
         }
       );
 
       setStepLabel('Menyiapkan unduhan berkas PDF...');
       docInstance.save(pdfFileName);
 
-      setFeedback({
-        type: 'success',
-        text: `Berhasil! Formulir Inventarisasi "${pdfFileName}" telah diunduh ke perangkat Anda.`
-      });
+      if (assetWarnings.length > 0) {
+        setFeedback({
+          type: 'error',
+          text: `PDF "${pdfFileName}" terunduh, TETAPI sebagian aset gagal dimuat karena koneksi lambat (${assetWarnings.join(', ')}). Gunakan "Ajukan Cetak ke Admin Kantor" agar dicetak lengkap oleh Admin!`
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `Berhasil! Formulir Inventarisasi "${pdfFileName}" telah diunduh ke perangkat Anda.`
+        });
+      }
     } catch (err: any) {
       console.error('Gagal generate PDF dari Daftar Nominatif:', err);
       setFeedback({
@@ -189,7 +208,7 @@ export default function InventoryFormExportModal({
         return;
       }
 
-      // 2. Generate PDF blob
+      // 2. Generate PDF blob (strict mode: gagalkan bila foto/COG timeout agar tidak push PDF bolong)
       setStepLabel('1/3 Menyusun 4 halaman PDF Formulir Inventarisasi...');
       const docInstance = await generateInventoryPDF(
         record,
@@ -198,7 +217,8 @@ export default function InventoryFormExportModal({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
-          accessToken
+          accessToken: validToken,
+          strictAssetRender: true
         }
       );
       const pdfBlob = docInstance.output('blob');
@@ -254,6 +274,14 @@ export default function InventoryFormExportModal({
           ? ` (${archiveRes.archivedCount} versi lama otomatis dipindahkan ke "${PARCEL_ARCHIVE_SUBFOLDER}")`
           : '';
 
+      if (activeProjectId) {
+        void markFormInventPrintCompleted(
+          activeProjectId,
+          [getRecordUniqueKey(record)],
+          requestedByName || 'Push PDF'
+        ).catch(() => {});
+      }
+
       setFeedback({
         type: 'success',
         text: `Berhasil! "${pdfFileName}" sudah tersimpan ke Google Drive (Subfolder 4. Form Invent).${archiveNote}`,
@@ -267,6 +295,49 @@ export default function InventoryFormExportModal({
       setFeedback({
         type: 'error',
         text: err?.message || 'Gagal mengunggah PDF ke Google Drive. Silakan coba lagi.'
+      });
+    } finally {
+      processingLockRef.current = false;
+      setBusyAction('idle');
+      setStepLabel('');
+    }
+  };
+
+  const handleRequestOfficePrint = async () => {
+    if (processingLockRef.current || isBusy) return;
+    if (!activeProjectId) {
+      setFeedback({
+        type: 'error',
+        text: 'ID Project tidak terdeteksi untuk mengirim antrean cetak ke Admin kantor.'
+      });
+      return;
+    }
+    processingLockRef.current = true;
+    setBusyAction('queue');
+    setFeedback(null);
+    setStepLabel('Mengirim permintaan cetak Form Invent ke Admin kantor...');
+
+    try {
+      const recordKey = getRecordUniqueKey(record);
+      await enqueueFormInventPrintRequest({
+        projectId: activeProjectId,
+        recordKey,
+        code: record.CODE || recordKey,
+        desa: record.DESA || '-',
+        span: record.SPAN || '-',
+        nobid: record.NOBID || '-',
+        nama: record.NAMA || '-',
+        requestedBy: requestedByName || (role === 'ADMIN' ? 'Admin' : 'Tim Lapangan')
+      });
+      setFeedback({
+        type: 'success',
+        text: `Terkirim! Bidang No. ${record.NOBID || '-'} (${record.NAMA || record.CODE}) sudah masuk "Antrean Cetak Admin Kantor". Admin di kantor tinggal klik Proses Batch untuk render foto + COG penuh ke Google Drive.`
+      });
+    } catch (err: any) {
+      console.error('Gagal mengajukan antrean cetak:', err);
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal mengirim antrean cetak ke Firestore.'
       });
     } finally {
       processingLockRef.current = false;
@@ -462,6 +533,28 @@ export default function InventoryFormExportModal({
                   <>
                     <Cloud className="w-4 h-4 text-slate-950" />
                     <span>Push Langsung ke Google Drive (Subfolder 4. Form Invent)</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {activeProjectId && (
+              <button
+                type="button"
+                onClick={handleRequestOfficePrint}
+                disabled={isBusy}
+                className="w-full px-4 py-3 rounded-2xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs font-extrabold flex items-center justify-center gap-2.5 transition-all cursor-pointer shadow-md disabled:opacity-45 disabled:cursor-not-allowed"
+                title="Hemat kuota & anti-PDF bolong saat sinyal lapangan lemah: kirim permintaan ke Admin kantor agar dicetak & di-push ke Drive lewat Wi-Fi kantor"
+              >
+                {busyAction === 'queue' ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-emerald-300" />
+                    <span>Mengirim Antrean ke Admin Kantor...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-4 h-4 text-emerald-300" />
+                    <span>Ajukan Cetak ke Admin Kantor (Sinyal Lemah / Anti-Bolong)</span>
                   </>
                 )}
               </button>

@@ -30,6 +30,10 @@ export interface GenerateInventoryPDFOptions {
   projectId?: string;
   projectGeoJSONs?: any[];
   accessToken?: string | null;
+  /** Jika true (mode Push Drive), gagalkan pembuatan PDF bila ada foto/COG aktif yang gagal terunduh agar PDF tidak terunggah bolong. */
+  strictAssetRender?: boolean;
+  /** Callback peringatan non-fatal saat preview/download PDF lokal mengalami aset foto/COG yang gagal dimuat. */
+  onAssetWarnings?: (warnings: string[]) => void;
 }
 
 export function getVendorPresetDefaults(preset: VendorHeaderPreset = 'SURVEYOR_INDONESIA'): InventoryFormPdfConfig {
@@ -161,6 +165,90 @@ async function blobOrUrlToResizedPngDataUrl(src: string, maxWidth: number = 280,
     };
     img.src = src;
   });
+}
+
+/**
+ * Mengunduh gambar langsung via Google Drive API v3 (CORS-free dengan Bearer token + 1x auto-retry),
+ * lalu me-resize pada canvas untuk PDF agar tetap ringan dan anti-bolong di koneksi lapangan lambat.
+ */
+async function fetchDriveImageViaApiAsDataUrl(
+  fileId: string,
+  accessToken: string,
+  maxWidth: number,
+  isPng: boolean,
+  timeoutMs: number = 12000
+): Promise<string> {
+  if (!fileId || !accessToken) return '';
+  const apiUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(apiUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403 || resp.status === 404) return '';
+        continue;
+      }
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0 || (blob.type && blob.type.includes('text/html'))) {
+        continue;
+      }
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        const encoded = await new Promise<string>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const canvas = document.createElement('canvas');
+              let w = img.naturalWidth || img.width || maxWidth;
+              let h = img.naturalHeight || img.height || maxWidth;
+              if (w > maxWidth) {
+                h = Math.round((h * maxWidth) / w);
+                w = maxWidth;
+              }
+              canvas.width = Math.max(w, 1);
+              canvas.height = Math.max(h, 1);
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                resolve('');
+                return;
+              }
+              if (isPng) {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                resolve(canvas.toDataURL('image/png'));
+              } else {
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                resolve(canvas.toDataURL('image/jpeg', 0.84));
+              }
+            } catch {
+              resolve('');
+            }
+          };
+          img.onerror = () => resolve('');
+          img.src = objUrl;
+        });
+        if (encoded && encoded.startsWith('data:image/')) {
+          return encoded;
+        }
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    } catch {
+      clearTimeout(timer);
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+  return '';
 }
 
 /**
@@ -595,9 +683,21 @@ let cachedCandidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tow
 /**
  * Helper to load an image from URL, resize it to a maximum width to reduce file size, and return its Base64 representation.
  */
-async function loadImageAsBase64(url: string, maxWidth: number = 700, isLogo: boolean = false): Promise<string> {
+async function loadImageAsBase64(
+  url: string,
+  maxWidth: number = 700,
+  isLogo: boolean = false,
+  accessToken?: string | null
+): Promise<string> {
   if (!url) return '';
   if (url.startsWith('data:image/')) return url;
+
+  const driveFileId = extractGoogleDriveFileIdFromUrl(url);
+  if (driveFileId && accessToken) {
+    const viaApi = await fetchDriveImageViaApiAsDataUrl(driveFileId, accessToken, maxWidth, isLogo, 12000);
+    if (viaApi && viaApi.startsWith('data:image/')) return viaApi;
+  }
+
   const candidateUrls = getDirectImageUrls(url);
   if (candidateUrls.length === 0) return '';
 
@@ -605,10 +705,10 @@ async function loadImageAsBase64(url: string, maxWidth: number = 700, isLogo: bo
     if (srcUrl.startsWith('data:image/')) return srcUrl;
 
     const result = await new Promise<string>((resolve) => {
-      // 2.5s timeout safety to avoid hanging on dead/slow links
+      // 10s timeout safety for field mobile connections without hanging indefinitely on dead links
       const timer = setTimeout(() => {
         resolve('');
-      }, 2500);
+      }, 10000);
 
       const img = new Image();
       if (srcUrl.startsWith('http://') || srcUrl.startsWith('https://')) {
@@ -671,16 +771,27 @@ async function loadImageAsBase64(url: string, maxWidth: number = 700, isLogo: bo
 /**
  * Helper to load signature/stamp as transparent PNG Base64 for PDF embedding.
  */
-async function loadSignatureAsBase64(url: string, maxWidth: number = 400): Promise<string> {
+async function loadSignatureAsBase64(
+  url: string,
+  maxWidth: number = 400,
+  accessToken?: string | null
+): Promise<string> {
   if (!url) return '';
   if (url.startsWith('data:image/')) return url;
+
+  const driveFileId = extractGoogleDriveFileIdFromUrl(url);
+  if (driveFileId && accessToken) {
+    const viaApi = await fetchDriveImageViaApiAsDataUrl(driveFileId, accessToken, maxWidth, true, 10000);
+    if (viaApi && viaApi.startsWith('data:image/')) return viaApi;
+  }
+
   const candidateUrls = getDirectImageUrls(url);
   if (candidateUrls.length === 0) return '';
 
   for (const srcUrl of candidateUrls) {
     if (srcUrl.startsWith('data:image/')) return srcUrl;
     const result = await new Promise<string>((resolve) => {
-      const timer = setTimeout(() => resolve(''), 2500);
+      const timer = setTimeout(() => resolve(''), 9000);
       const img = new Image();
       if (srcUrl.startsWith('http://') || srcUrl.startsWith('https://')) {
         img.crossOrigin = 'anonymous';
@@ -958,14 +1069,30 @@ export async function generateInventoryPDF(
     sigKades,
     capDesa
   ] = await Promise.all([
-    record.TTD_TIM_1 ? loadSignatureAsBase64(record.TTD_TIM_1) : Promise.resolve(''),
-    record.TTD_TIM_2 ? loadSignatureAsBase64(record.TTD_TIM_2) : Promise.resolve(''),
-    record.TTD_PEMILIK ? loadSignatureAsBase64(record.TTD_PEMILIK) : Promise.resolve(''),
-    record.TTD_SAKSI_1 ? loadSignatureAsBase64(record.TTD_SAKSI_1) : Promise.resolve(''),
-    record.TTD_SAKSI_2 ? loadSignatureAsBase64(record.TTD_SAKSI_2) : Promise.resolve(''),
-    record.TTD_KADES ? loadSignatureAsBase64(record.TTD_KADES) : Promise.resolve(''),
-    record.CAP_DESA ? loadSignatureAsBase64(record.CAP_DESA) : Promise.resolve('')
+    record.TTD_TIM_1 ? loadSignatureAsBase64(record.TTD_TIM_1, 400, pdfAccessToken) : Promise.resolve(''),
+    record.TTD_TIM_2 ? loadSignatureAsBase64(record.TTD_TIM_2, 400, pdfAccessToken) : Promise.resolve(''),
+    record.TTD_PEMILIK ? loadSignatureAsBase64(record.TTD_PEMILIK, 400, pdfAccessToken) : Promise.resolve(''),
+    record.TTD_SAKSI_1 ? loadSignatureAsBase64(record.TTD_SAKSI_1, 400, pdfAccessToken) : Promise.resolve(''),
+    record.TTD_SAKSI_2 ? loadSignatureAsBase64(record.TTD_SAKSI_2, 400, pdfAccessToken) : Promise.resolve(''),
+    record.TTD_KADES ? loadSignatureAsBase64(record.TTD_KADES, 400, pdfAccessToken) : Promise.resolve(''),
+    record.CAP_DESA ? loadSignatureAsBase64(record.CAP_DESA, 400, pdfAccessToken) : Promise.resolve('')
   ]);
+
+  const collectedAssetWarnings: string[] = [];
+  const sigChecks: Array<{ label: string; url?: string; data: string }> = [
+    { label: 'TTD Tim 1', url: record.TTD_TIM_1, data: sigTim1 },
+    { label: 'TTD Tim 2', url: record.TTD_TIM_2, data: sigTim2 },
+    { label: 'TTD Pemilik', url: record.TTD_PEMILIK, data: sigPemilik },
+    { label: 'TTD Saksi 1', url: record.TTD_SAKSI_1, data: sigSaksi1 },
+    { label: 'TTD Saksi 2', url: record.TTD_SAKSI_2, data: sigSaksi2 },
+    { label: 'TTD Kepala Desa', url: record.TTD_KADES, data: sigKades },
+    { label: 'Cap Desa', url: record.CAP_DESA, data: capDesa }
+  ];
+  sigChecks.forEach((s) => {
+    if (s.url && s.url.trim() && !s.data) {
+      collectedAssetWarnings.push(`${s.label} gagal dimuat`);
+    }
+  });
 
   // Dedicated formal 4-page template specifically for Bangkinang-Petapahan (other projects stay on STANDARD untouched!)
   const templateStyle = resolveInventoryTemplateStyle(pdfCfg, projectName);
@@ -993,11 +1120,24 @@ export async function generateInventoryPDF(
 
     const [geoContext, bpPhotoBase64s, aerialCog] = await Promise.all([
       resolveMatchedGeoForPdf(record, projectName, effectiveProjectGeoJSONs, activeProjectId),
-      Promise.all(bpPhotoUrls.map(url => (url ? loadImageAsBase64(url, 950, false) : Promise.resolve('')))),
+      Promise.all(bpPhotoUrls.map(url => (url ? loadImageAsBase64(url, 950, false, pdfAccessToken) : Promise.resolve('')))),
       resolveProjectCog()
     ]);
 
-    return await renderBangkinangPetapahanPDF({
+    bpPhotoUrls.forEach((url, idx) => {
+      if (url && url.trim() && !bpPhotoBase64s[idx]) {
+        collectedAssetWarnings.push(`Foto Lapangan ${idx + 1} gagal diunduh`);
+      }
+    });
+
+    if (options?.strictAssetRender && collectedAssetWarnings.length > 0) {
+      options?.onAssetWarnings?.(collectedAssetWarnings);
+      throw new Error(
+        `Gagal memuat aset gambar (${collectedAssetWarnings.join(', ')}). Push Drive dibatalkan agar PDF tidak bolong — gunakan "Ajukan Cetak ke Admin Kantor".`
+      );
+    }
+
+    const renderedDoc = await renderBangkinangPetapahanPDF({
       doc,
       record,
       effectiveProjectTitle,
@@ -1018,8 +1158,17 @@ export async function generateInventoryPDF(
       },
       photoBase64s: bpPhotoBase64s,
       geoContext,
-      aerialCog
+      aerialCog,
+      strictAssetRender: options?.strictAssetRender,
+      onAssetWarnings: (cogWarns) => {
+        collectedAssetWarnings.push(...cogWarns);
+      }
     });
+
+    if (collectedAssetWarnings.length > 0) {
+      options?.onAssetWarnings?.(collectedAssetWarnings);
+    }
+    return renderedDoc;
   }
 
   // Formatted date
@@ -3130,8 +3279,23 @@ export async function generateInventoryPDF(
       ];
 
   const photoBase64s = await Promise.all(
-    photoUrls.map(url => url ? loadImageAsBase64(url, isFourGrid ? 900 : 700, false) : Promise.resolve(''))
+    photoUrls.map(url => url ? loadImageAsBase64(url, isFourGrid ? 900 : 700, false, pdfAccessToken) : Promise.resolve(''))
   );
+
+  photoUrls.forEach((url, idx) => {
+    if (url && url.trim() && !photoBase64s[idx]) {
+      collectedAssetWarnings.push(`Foto Kondisi ${idx + 1} gagal diunduh`);
+    }
+  });
+
+  if (collectedAssetWarnings.length > 0) {
+    options?.onAssetWarnings?.(collectedAssetWarnings);
+    if (options?.strictAssetRender) {
+      throw new Error(
+        `Gagal memuat aset gambar (${collectedAssetWarnings.join(', ')}). Push Drive dibatalkan agar PDF tidak bolong — gunakan "Ajukan Cetak ke Admin Kantor".`
+      );
+    }
+  }
 
   // ==========================================
   // PAGE 4: Dokumentasi Situasi Bidang Tanah

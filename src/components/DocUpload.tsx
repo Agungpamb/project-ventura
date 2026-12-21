@@ -3,10 +3,15 @@ import {
   FileText, Upload, CheckCircle2, AlertCircle, ExternalLink, 
   Search, Loader2, FolderOpen, Info, ShieldAlert, MapPin, Check,
   FileDown, Cloud, PenTool, Trash2, Layers, FolderCheck, Image as ImageIcon,
-  X, Archive, Zap, RefreshCw, Images, Eye, ZoomIn, ZoomOut, RotateCw
+  X, Archive, Zap, RefreshCw, Images, Eye, ZoomIn, ZoomOut, RotateCw, Send
 } from 'lucide-react';
 import { type LandRecord, type InventoryFormPdfConfig, resolveInventoryPhotoLayout, resolveInventoryTemplateStyle, computeQcAwalProgress } from '../types';
 import { enqueueBackgroundPdfJob } from '../lib/backgroundPdfQueue';
+import { getRecordUniqueKey } from '../lib/parcelManagement';
+import {
+  enqueueFormInventPrintRequest,
+  markFormInventPrintCompleted
+} from '../lib/printQueueStorage';
 import { 
   findOrCreateFolder, 
   uploadFileToDrive, 
@@ -44,6 +49,7 @@ interface DocUploadProps {
   embeddedRecord?: LandRecord | null;
   /** Optional hook called right before batch upload (e.g. auto-save a newly created unsaved parcel first) */
   onBeforeUpload?: () => Promise<LandRecord | null>;
+  requestedByName?: string;
 }
 
 type DocType = 
@@ -117,7 +123,8 @@ export default function DocUpload({
   preselectedRecordId = null,
   embedded = false,
   embeddedRecord = null,
-  onBeforeUpload
+  onBeforeUpload,
+  requestedByName
 }: DocUploadProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(preselectedRecordId || null);
@@ -221,7 +228,46 @@ export default function DocUpload({
     }
   });
   const [isDownloadingPDF, setIsDownloadingPDF] = useState(false);
+  const [isQueueingOfficePrint, setIsQueueingOfficePrint] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const handleRequestOfficePrint = async () => {
+    if (!selectedRecord) return;
+    if (!activeProjectId) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Project ID tidak tersedia untuk mengirim antrean cetak ke Admin kantor.'
+      });
+      return;
+    }
+    setIsQueueingOfficePrint(true);
+    setStatusMessage(null);
+    try {
+      const recordKey = getRecordUniqueKey(selectedRecord);
+      await enqueueFormInventPrintRequest({
+        projectId: activeProjectId,
+        recordKey,
+        code: selectedRecord.CODE || recordKey,
+        desa: selectedRecord.DESA || '-',
+        span: selectedRecord.SPAN || '-',
+        nobid: selectedRecord.NOBID || '-',
+        nama: selectedRecord.NAMA || '-',
+        requestedBy: requestedByName || 'Tim Lapangan'
+      });
+      setStatusMessage({
+        type: 'success',
+        text: `📤 Antrean cetak untuk Bidang No. ${selectedRecord.NOBID || '-'} (${selectedRecord.NAMA || selectedRecord.CODE}) berhasil dikirim ke Admin Kantor! Admin di kantor bisa langsung memproses & push PDF lengkap ke Drive.`
+      });
+    } catch (err: any) {
+      console.error(err);
+      setStatusMessage({
+        type: 'error',
+        text: err?.message || 'Gagal mengirim antrean cetak ke Admin Kantor.'
+      });
+    } finally {
+      setIsQueueingOfficePrint(false);
+    }
+  };
   const stagedFilesRef = useRef(stagedFiles);
   stagedFilesRef.current = stagedFiles;
 
@@ -976,6 +1022,7 @@ export default function DocUpload({
     setIsDownloadingPDF(true);
     setStatusMessage(null);
     try {
+      const assetWarnings: string[] = [];
       const docInstance = await generateInventoryPDF(
         selectedRecord,
         activeProjectName || "KOMPENSASI JALUR TRANSMISI",
@@ -983,15 +1030,25 @@ export default function DocUpload({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
-          accessToken
+          accessToken,
+          onAssetWarnings: (warns) => {
+            assetWarnings.push(...warns);
+          }
         }
       );
       const pdfFileName = buildSanitizedFileName('FORM_INVENT', selectedRecord, 'pdf');
       docInstance.save(pdfFileName);
-      setStatusMessage({
-        type: 'success',
-        text: `Formulir Inventarisasi (${pdfFileName}) berhasil diunduh!`
-      });
+      if (assetWarnings.length > 0) {
+        setStatusMessage({
+          type: 'error',
+          text: `PDF (${pdfFileName}) berhasil diunduh, NAMUN sebagian gambar belum termuat (${assetWarnings.join(', ')}). Gunakan "Ajukan Cetak ke Admin Kantor" saat sinyal lemah!`
+        });
+      } else {
+        setStatusMessage({
+          type: 'success',
+          text: `Formulir Inventarisasi (${pdfFileName}) berhasil diunduh!`
+        });
+      }
     } catch (err: any) {
       console.error(err);
       setStatusMessage({
@@ -1026,7 +1083,7 @@ export default function DocUpload({
     setIsSavingPDFToDrive(true);
     setStatusMessage(null);
     try {
-      // 1. Generate PDF blob
+      // 1. Generate PDF blob (strict mode: gagalkan bila foto/COG gagal termuat agar PDF Drive tidak bolong)
       const docInstance = await generateInventoryPDF(
         selectedRecord,
         activeProjectName || "KOMPENSASI JALUR TRANSMISI",
@@ -1034,7 +1091,8 @@ export default function DocUpload({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
-          accessToken
+          accessToken,
+          strictAssetRender: true
         }
       );
       const pdfBlob = docInstance.output('blob');
@@ -1078,6 +1136,14 @@ export default function DocUpload({
         archiveRes.archivedCount > 0
           ? ` (${archiveRes.archivedCount} Form Invent versi lama otomatis dipindahkan ke "${PARCEL_ARCHIVE_SUBFOLDER}")`
           : '';
+
+      if (activeProjectId) {
+        void markFormInventPrintCompleted(
+          activeProjectId,
+          [getRecordUniqueKey(selectedRecord)],
+          requestedByName || 'Push PDF'
+        ).catch(() => {});
+      }
 
       setStatusMessage({
         type: 'success',
@@ -2017,6 +2083,32 @@ export default function DocUpload({
                           </>
                         )}
                       </button>
+
+                      {activeProjectId && (
+                        <button
+                          type="button"
+                          onClick={handleRequestOfficePrint}
+                          disabled={isQueueingOfficePrint || isSavingPDFToDrive || isDownloadingPDF}
+                          className={`px-4 py-2.5 text-xs font-bold rounded-xl flex items-center gap-2 border transition-all cursor-pointer shadow-md active:scale-95 ${
+                            isQueueingOfficePrint
+                              ? 'bg-slate-100 text-slate-400 border-slate-200 dark:bg-slate-950 dark:text-slate-500 dark:border-white/5 cursor-not-allowed'
+                              : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400/40'
+                          }`}
+                          title="Kirim antrean cetak ringan ke Admin kantor (tanpa unduh foto/COG di HP lapangan)"
+                        >
+                          {isQueueingOfficePrint ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              Mengirim Antrean...
+                            </>
+                          ) : (
+                            <>
+                              <Send className="w-4 h-4" />
+                              Ajukan Cetak ke Admin Kantor
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
                   </div>
 

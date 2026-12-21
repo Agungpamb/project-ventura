@@ -20,6 +20,7 @@ import { type LandRecord, type InventoryFormPdfConfig } from '../types';
 import { generateInventoryPDF, getVendorPresetDefaults } from '../lib/pdfGenerator';
 import { getCoordinateProjectionOption } from '../lib/geoUtils';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
+import { markFormInventPrintCompleted } from '../lib/printQueueStorage';
 import {
   buildSanitizedFileName,
   findOrCreateFolder,
@@ -42,8 +43,10 @@ interface BatchInventoryExportModalProps {
   uploadsFolderId?: string;
   accessToken?: string | null;
   role?: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null;
+  completedByName?: string;
   onRequestGoogleAuth?: () => Promise<string | null>;
   onUpdateRecord?: (updatedRecord: LandRecord) => Promise<void>;
+  onBatchDriveSuccess?: (completedRecordKeys: string[]) => void;
 }
 
 type ItemStatus = 'pending' | 'processing' | 'success' | 'error' | 'skipped';
@@ -79,8 +82,10 @@ export default function BatchInventoryExportModal({
   uploadsFolderId,
   accessToken,
   role,
+  completedByName,
   onRequestGoogleAuth,
-  onUpdateRecord
+  onUpdateRecord,
+  onBatchDriveSuccess
 }: BatchInventoryExportModalProps) {
   const [busyMode, setBusyMode] = useState<'idle' | 'zip' | 'drive'>('idle');
   const [groupZipBySubfolder, setGroupZipBySubfolder] = useState<boolean>(true);
@@ -173,6 +178,7 @@ export default function BatchInventoryExportModal({
     const usedZipPaths = new Set<string>();
     let successCount = 0;
     let errorCount = 0;
+    let assetWarnCount = 0;
     let cancelled = false;
 
     try {
@@ -203,6 +209,7 @@ export default function BatchInventoryExportModal({
         }));
 
         try {
+          const itemWarnings: string[] = [];
           const docInstance = await generateInventoryPDF(
             rec,
             activeProjectName || 'KOMPENSASI JALUR TRANSMISI',
@@ -210,7 +217,10 @@ export default function BatchInventoryExportModal({
               pdfConfig: inventoryPdfConfig,
               projectId: activeProjectId,
               projectGeoJSONs: loadedGeoJSONs,
-              accessToken
+              accessToken,
+              onAssetWarnings: (warns) => {
+                itemWarnings.push(...warns);
+              }
             }
           );
 
@@ -235,9 +245,17 @@ export default function BatchInventoryExportModal({
 
           zip.file(zipPath, pdfBlob);
           successCount++;
+          if (itemWarnings.length > 0) assetWarnCount++;
           setItemStates((prev) => ({
             ...prev,
-            [key]: { status: 'success', fileName: baseFileName, message: 'Masuk arsip ZIP' }
+            [key]: {
+              status: 'success',
+              fileName: baseFileName,
+              message:
+                itemWarnings.length > 0
+                  ? `Masuk ZIP (aset parsial: ${itemWarnings.length})`
+                  : 'Masuk arsip ZIP'
+            }
           }));
         } catch (itemErr: any) {
           errorCount++;
@@ -283,6 +301,11 @@ export default function BatchInventoryExportModal({
           setSummaryBanner({
             type: 'warning',
             text: `Selesai dengan catatan: ${successCount} PDF berhasil diunduh ke "${zipFileName}", ${errorCount} bidang gagal. Anda bisa coba ulang khusus bidang yang gagal.`
+          });
+        } else if (assetWarnCount > 0) {
+          setSummaryBanner({
+            type: 'warning',
+            text: `ZIP "${zipFileName}" terunduh (${successCount} PDF), namun ${assetWarnCount} bidang mengalami foto/COG lambat dimuat karena koneksi. Untuk Push ke Drive tanpa bolong, gunakan akun Admin dengan Wi-Fi stabil.`
           });
         } else {
           setSummaryBanner({
@@ -332,6 +355,7 @@ export default function BatchInventoryExportModal({
     let successCount = 0;
     let errorCount = 0;
     let cancelled = false;
+    const pushedSuccessKeys: string[] = [];
 
     try {
       // 1. Acquire/verify OAuth token ONCE upfront
@@ -393,7 +417,8 @@ export default function BatchInventoryExportModal({
               pdfConfig: inventoryPdfConfig,
               projectId: activeProjectId,
               projectGeoJSONs: loadedGeoJSONs,
-              accessToken: validToken
+              accessToken: validToken,
+              strictAssetRender: true
             }
           );
           const pdfBlob = docInstance.output('blob');
@@ -447,6 +472,7 @@ export default function BatchInventoryExportModal({
           }
 
           successCount++;
+          pushedSuccessKeys.push(key);
           setItemStates((prev) => ({
             ...prev,
             [key]: {
@@ -476,6 +502,19 @@ export default function BatchInventoryExportModal({
         }
 
         await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+
+      if (pushedSuccessKeys.length > 0 && activeProjectId) {
+        try {
+          await markFormInventPrintCompleted(
+            activeProjectId,
+            pushedSuccessKeys,
+            completedByName || 'Admin Kantor'
+          );
+          onBatchDriveSuccess?.(pushedSuccessKeys);
+        } catch (queueErr) {
+          console.warn('Gagal update status antrean cetak ke COMPLETED:', queueErr);
+        }
       }
 
       if (cancelled) {

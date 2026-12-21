@@ -8,6 +8,8 @@ import {
   archiveReplacedParcelFiles,
   PARCEL_ARCHIVE_SUBFOLDER
 } from './googleApi';
+import { getRecordUniqueKey } from './parcelManagement';
+import { markFormInventPrintCompleted } from './printQueueStorage';
 
 export type BackgroundPdfJobMode = 'download' | 'drive';
 export type BackgroundPdfJobStatus = 'queued' | 'running' | 'success' | 'error';
@@ -148,6 +150,7 @@ async function processQueue() {
           stepText: 'Merender Citra Drone COG, 4 foto & 4 halaman PDF...'
         });
 
+        const assetWarnings: string[] = [];
         const docInstance = await generateInventoryPDF(
           record,
           activeProjectName || 'KOMPENSASI JALUR TRANSMISI',
@@ -155,7 +158,11 @@ async function processQueue() {
             pdfConfig: inventoryPdfConfig,
             projectId: activeProjectId,
             projectGeoJSONs: loadedGeoJSONs,
-            accessToken
+            accessToken,
+            strictAssetRender: mode === 'drive',
+            onAssetWarnings: (warns) => {
+              assetWarnings.push(...warns);
+            }
           }
         );
 
@@ -170,7 +177,14 @@ async function processQueue() {
           updateJob(job.id, {
             status: 'success',
             blobUrl,
-            stepText: 'Selesai diunduh!',
+            stepText:
+              assetWarnings.length > 0
+                ? 'Selesai diunduh (ada aset gagal termuat!)'
+                : 'Selesai diunduh!',
+            note:
+              assetWarnings.length > 0
+                ? `Peringatan sinyal: ${assetWarnings.join('; ')}. Disarankan Ajukan Cetak ke Admin Kantor.`
+                : undefined,
             finishedAt: Date.now()
           });
         } else {
@@ -232,6 +246,14 @@ async function processQueue() {
             archiveRes.archivedCount > 0
               ? `${archiveRes.archivedCount} versi lama diarsipkan ke "${PARCEL_ARCHIVE_SUBFOLDER}"`
               : undefined;
+
+          if (activeProjectId) {
+            void markFormInventPrintCompleted(
+              activeProjectId,
+              [getRecordUniqueKey(record)],
+              'Push Background Queue'
+            ).catch(() => {});
+          }
 
           updateJob(job.id, {
             status: 'success',

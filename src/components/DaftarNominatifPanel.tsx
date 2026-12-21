@@ -3,7 +3,7 @@ import {
   FileSpreadsheet, Printer, Download, Filter, Search, 
   FileText, Edit3, Layers, User, MapPin, CheckCircle2, 
   Clock, AlertCircle, Building2, Trees, RefreshCw, X, ChevronRight, Eye,
-  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FolderInput, FileDown, Archive, Pin, Link2
+  ArrowRight, Zap, GitMerge, Scissors, CheckSquare, Square, ShieldAlert, Trash2, Briefcase, FolderSync, FolderInput, FileDown, Archive, Pin, Link2, Send, Check
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig, type InventoryFormPdfConfig, resolveInventoryTemplateStyle } from '../types';
 import XLSX from 'xlsx-js-style';
@@ -18,6 +18,12 @@ import BatchInventoryExportModal from './BatchInventoryExportModal';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
 import {
+  subscribeFormInventPrintQueue,
+  enqueueBatchFormInventPrintRequests,
+  markFormInventPrintCompleted,
+  type FormInventPrintJob
+} from '../lib/printQueueStorage';
+import {
   parseBangkinangOwnerIdentity,
   getBangkinangBuktiLines,
   getBangkinangBuildingLabel,
@@ -30,6 +36,7 @@ import {
 interface DaftarNominatifPanelProps {
   records: LandRecord[];
   role?: 'ADMIN' | 'FIELD' | 'QC' | 'QC_ONLY' | 'GUEST' | null;
+  operatorName?: string;
   activeProjectName?: string;
   projects?: ProjectConfig[];
   activeProjectId?: string;
@@ -48,6 +55,7 @@ interface DaftarNominatifPanelProps {
 export default function DaftarNominatifPanel({
   records,
   role,
+  operatorName,
   activeProjectName = 'SUTT 150 KV JELOK - SANGGRAHAN',
   projects,
   activeProjectId,
@@ -153,6 +161,40 @@ export default function DaftarNominatifPanel({
   const [driveSyncInitialSelectedCodes, setDriveSyncInitialSelectedCodes] = useState<string[] | undefined>(undefined);
   const [driveSyncOpenMovePanel, setDriveSyncOpenMovePanel] = useState<boolean>(false);
 
+  // Antrean Cetak Form Invent dari Lapangan -> Admin Kantor (Firestore live sync)
+  const [printQueueJobs, setPrintQueueJobs] = useState<FormInventPrintJob[]>([]);
+  const [onlyPendingPrintQueue, setOnlyPendingPrintQueue] = useState<boolean>(false);
+  const [isBatchQueueingPrint, setIsBatchQueueingPrint] = useState<boolean>(false);
+  const [queueFeedbackMsg, setQueueFeedbackMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setOnlyPendingPrintQueue(false);
+    setQueueFeedbackMsg(null);
+    if (!activeProjectId) {
+      setPrintQueueJobs([]);
+      return;
+    }
+    const unsub = subscribeFormInventPrintQueue(activeProjectId, (jobs) => {
+      setPrintQueueJobs(jobs);
+    });
+    return () => unsub();
+  }, [activeProjectId]);
+
+  const pendingPrintJobs = useMemo(
+    () => printQueueJobs.filter((j) => j.status === 'PENDING'),
+    [printQueueJobs]
+  );
+
+  const pendingPrintKeySet = useMemo(
+    () => new Set(pendingPrintJobs.map((j) => j.recordKey)),
+    [pendingPrintJobs]
+  );
+
+  const pendingQueuedRecordsCount = useMemo(
+    () => records.filter((r) => pendingPrintKeySet.has(getRecordUniqueKey(r))).length,
+    [records, pendingPrintKeySet]
+  );
+
   // Toggle selection for a record (supports unlimited multi-select for Batch Form Invent, while Merge/Split still use 2/1)
   const toggleSelectRecord = (record: LandRecord) => {
     const key = getRecordUniqueKey(record);
@@ -252,6 +294,11 @@ export default function DaftarNominatifPanel({
         if (!r.DESA || r.DESA.trim().toUpperCase() !== selectedDesa) return false;
       }
 
+      // Filter khusus Antrean Cetak Lapangan yang sedang PENDING
+      if (onlyPendingPrintQueue) {
+        if (!pendingPrintKeySet.has(getRecordUniqueKey(r))) return false;
+      }
+
       // Filter Span
       if (selectedSpan) {
         if (!r.SPAN || r.SPAN.trim() !== selectedSpan) return false;
@@ -300,7 +347,7 @@ export default function DaftarNominatifPanel({
       if (numA !== numB) return numA - numB;
       return (a.NOBID || '').localeCompare(b.NOBID || '', undefined, { numeric: true });
     });
-  }, [records, selectedDesa, selectedSpan, searchQuery]);
+  }, [records, selectedDesa, selectedSpan, searchQuery, onlyPendingPrintQueue, pendingPrintKeySet]);
 
   // Selected LandRecord list ordered cleanly for Batch Form Invent export
   const selectedRecordsList = useMemo(() => {
@@ -1436,12 +1483,13 @@ export default function DaftarNominatifPanel({
             )}
           </div>
 
-          {(selectedDesa || selectedSpan || searchQuery) && (
+          {(selectedDesa || selectedSpan || searchQuery || onlyPendingPrintQueue) && (
             <button
               onClick={() => {
                 setSelectedDesa('');
                 setSelectedSpan('');
                 setSearchQuery('');
+                setOnlyPendingPrintQueue(false);
               }}
               className="text-slate-400 hover:text-white text-xs underline cursor-pointer"
             >
@@ -1449,6 +1497,105 @@ export default function DaftarNominatifPanel({
             </button>
           )}
         </div>
+
+        {/* Antrean Cetak Form Invent dari Tim Lapangan -> Admin Kantor */}
+        {(pendingPrintJobs.length > 0 || queueFeedbackMsg) && (
+          <div className="p-3.5 rounded-2xl bg-gradient-to-r from-emerald-950/70 via-slate-900 to-sky-950/60 border border-emerald-500/35 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 text-[11px] font-black">
+                  <Send className="w-3 h-3" />
+                  ANTREAN CETAK LAPANGAN: {pendingPrintJobs.length} BIDANG
+                </span>
+                {pendingPrintJobs.slice(0, 3).map((j) => (
+                  <span
+                    key={j.id}
+                    className="px-2 py-0.5 rounded bg-slate-950/80 border border-white/10 text-[10px] font-mono text-slate-300"
+                    title={`Diminta oleh ${j.requestedBy} pada ${j.requestedAt ? new Date(j.requestedAt).toLocaleString('id-ID') : '-'}`}
+                  >
+                    {j.desa} • {j.span} • No.{j.nobid} ({j.requestedBy})
+                  </span>
+                ))}
+                {pendingPrintJobs.length > 3 && (
+                  <span className="text-[10px] text-slate-400 font-mono">
+                    +{pendingPrintJobs.length - 3} lainnya
+                  </span>
+                )}
+              </div>
+              {queueFeedbackMsg ? (
+                <p className="text-[11px] text-emerald-300 font-semibold">{queueFeedbackMsg}</p>
+              ) : (
+                <p className="text-[11px] text-slate-400">
+                  Tim lapangan mengajukan cetak Form Invent (agar Admin kantor memproses foto + citra COG penuh lewat Wi-Fi stabil tanpa PDF bolong).
+                </p>
+              )}
+            </div>
+
+            {pendingPrintJobs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onlyPendingPrintQueue) {
+                      setOnlyPendingPrintQueue(false);
+                    } else {
+                      if (!selectedDesa) setSelectedDesa('__ALL__');
+                      setSelectedSpan('');
+                      setOnlyPendingPrintQueue(true);
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                    onlyPendingPrintQueue
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-white/15'
+                  }`}
+                >
+                  {onlyPendingPrintQueue ? 'Tampilkan Semua Baris' : `Filter Antrean (${pendingQueuedRecordsCount})`}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={pendingQueuedRecordsCount === 0}
+                  onClick={() => {
+                    const matchedKeys = records
+                      .filter((r) => pendingPrintKeySet.has(getRecordUniqueKey(r)))
+                      .map((r) => getRecordUniqueKey(r));
+                    if (matchedKeys.length === 0) return;
+                    setSelectedRecordCodes(new Set(matchedKeys));
+                    setIsBatchFormModalOpen(true);
+                  }}
+                  className="px-3.5 py-1.5 bg-gradient-to-r from-emerald-500 to-sky-500 hover:from-emerald-400 hover:to-sky-400 text-slate-950 text-xs font-black rounded-xl transition shadow-md cursor-pointer flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+                  title="Centang seluruh bidang dalam antrean & langsung buka Batch Form Invent (Download ZIP / Push Drive)"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Proses Batch Antrean ({pendingQueuedRecordsCount})</span>
+                </button>
+
+                {role === 'ADMIN' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!activeProjectId) return;
+                      if (!window.confirm(`Tandai seluruh ${pendingPrintJobs.length} antrean cetak sebagai SELESAI (sudah dicetak/di-push)?`)) return;
+                      await markFormInventPrintCompleted(
+                        activeProjectId,
+                        pendingPrintJobs.map((j) => j.recordKey),
+                        operatorName || 'Admin Kantor'
+                      );
+                      setOnlyPendingPrintQueue(false);
+                      setQueueFeedbackMsg('Seluruh antrean cetak ditandai selesai.');
+                    }}
+                    className="px-2.5 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 text-[11px] font-bold rounded-xl border border-white/10 transition cursor-pointer flex items-center gap-1"
+                    title="Kosongkan daftar antrean yang sudah selesai dicetak manual"
+                  >
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Tandai Selesai</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* MAIN DAFTAR NOMINATIF SHEET CONTAINER */}
@@ -2974,6 +3121,41 @@ export default function DaftarNominatifPanel({
               <Archive className="w-3.5 h-3.5" />
               <span>Batch Form Invent ({selectedRecordCodes.size})</span>
             </button>
+            {activeProjectId && (
+              <button
+                type="button"
+                disabled={isBatchQueueingPrint}
+                onClick={async () => {
+                  if (!activeProjectId || selectedRecordsList.length === 0) return;
+                  setIsBatchQueueingPrint(true);
+                  setQueueFeedbackMsg(null);
+                  try {
+                    const sent = await enqueueBatchFormInventPrintRequests(
+                      activeProjectId,
+                      selectedRecordsList.map((r) => ({
+                        recordKey: getRecordUniqueKey(r),
+                        code: r.CODE || getRecordUniqueKey(r),
+                        desa: r.DESA || '-',
+                        span: r.SPAN || '-',
+                        nobid: r.NOBID || '-',
+                        nama: r.NAMA || '-'
+                      })),
+                      operatorName || (role === 'ADMIN' ? 'Admin' : 'Tim Lapangan')
+                    );
+                    setQueueFeedbackMsg(`📤 ${sent} bidang berhasil diajukan ke Antrean Cetak Admin Kantor.`);
+                  } catch (e: any) {
+                    alert(e?.message || 'Gagal mengirim antrean cetak batch.');
+                  } finally {
+                    setIsBatchQueueingPrint(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-emerald-600/25 cursor-pointer disabled:opacity-45"
+                title="Ajukan cetak seluruh bidang terpilih ke Admin kantor (hemat kuota & anti-PDF bolong saat sinyal lapangan lemah)"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{isBatchQueueingPrint ? 'Mengirim...' : `Ajukan Cetak Admin (${selectedRecordCodes.size})`}</span>
+              </button>
+            )}
             {role === 'ADMIN' && selectedRecordCodes.size >= 1 && (
               <button
                 type="button"
@@ -3173,6 +3355,7 @@ export default function DaftarNominatifPanel({
         }
         accessToken={accessToken || null}
         role={role}
+        requestedByName={operatorName}
         onRequestGoogleAuth={onRequestGoogleAuth}
         onUpdateRecord={onUpdateRecord}
       />
@@ -3202,8 +3385,16 @@ export default function DaftarNominatifPanel({
         }
         accessToken={accessToken || null}
         role={role}
+        completedByName={operatorName}
         onRequestGoogleAuth={onRequestGoogleAuth}
         onUpdateRecord={onUpdateRecord}
+        onBatchDriveSuccess={(completedKeys) => {
+          if (completedKeys.length > 0) {
+            setQueueFeedbackMsg(
+              `✅ ${completedKeys.length} Form Invent selesai di-push ke Drive dan otomatis ditandai SELESAI di antrean.`
+            );
+          }
+        }}
       />
 
       {/* MODAL OTOMATISASI, PINDAH FOLDER, & SINKRONISASI FOLDER GOOGLE DRIVE (KHUSUS ADMIN) */}

@@ -45,6 +45,8 @@ export interface BangkinangRenderParams {
     googleApiKey?: string;
     accessToken?: string | null;
   } | null;
+  strictAssetRender?: boolean;
+  onAssetWarnings?: (warnings: string[]) => void;
 }
 
 const BLUE_HEADER: [number, number, number] = [180, 198, 231]; // #B4C6E7 matching owner's Word/Excel formal header
@@ -203,7 +205,7 @@ function findPropFuzzy(props: Record<string, any> | undefined, candidates: strin
   return '';
 }
 
-function loadTileImage(url: string, timeoutMs = 3500): Promise<HTMLImageElement | null> {
+function loadTileImage(url: string, timeoutMs = 8000): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     let settled = false;
     const img = new Image();
@@ -249,10 +251,20 @@ async function renderCogSketchMapCanvas(
   record: LandRecord,
   geoContext: BangkinangMatchedGeoContext,
   aerialCog?: BangkinangRenderParams['aerialCog']
-): Promise<string | null> {
+): Promise<{
+  dataUrl: string | null;
+  cogWanted: boolean;
+  cogLoaded: boolean;
+  esriLoaded: boolean;
+}> {
   const { polygonPoints, geojsonData, matchedFeat, rotationDeg, customMapping, candidateGeoJSONs } = geoContext;
-  if (!polygonPoints || polygonPoints.length === 0) return null;
-  if (typeof document === 'undefined') return null;
+  const cogWanted = Boolean(aerialCog?.fileId);
+  if (!polygonPoints || polygonPoints.length === 0) {
+    return { dataUrl: null, cogWanted, cogLoaded: false, esriLoaded: false };
+  }
+  if (typeof document === 'undefined') {
+    return { dataUrl: null, cogWanted, cogLoaded: false, esriLoaded: false };
+  }
 
   const width = 1245;
   const height = 735;
@@ -323,7 +335,7 @@ async function renderCogSketchMapCanvas(
         rotationDeg,
         width,
         height,
-        timeoutMs: 18000
+        timeoutMs: 30000
       })
     : Promise.resolve(null);
 
@@ -338,7 +350,7 @@ async function renderCogSketchMapCanvas(
     for (let ty = minTileY; ty <= maxTileY; ty++) {
       if (tileTasks.length >= 25) break;
       const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${tileZoom}/${ty}/${tx}`;
-      tileTasks.push({ tx, ty, promise: loadTileImage(url, 2800) });
+      tileTasks.push({ tx, ty, promise: loadTileImage(url, 8000) });
     }
   }
 
@@ -620,10 +632,20 @@ async function renderCogSketchMapCanvas(
   ctx.restore();
 
   try {
-    return canvas.toDataURL('image/jpeg', 0.92);
+    return {
+      dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+      cogWanted,
+      cogLoaded: Boolean(cogCanvas),
+      esriLoaded: hasEsriBg
+    };
   } catch (e) {
     console.warn('Canvas toDataURL failed for COG sketch map:', e);
-    return null;
+    return {
+      dataUrl: null,
+      cogWanted,
+      cogLoaded: Boolean(cogCanvas),
+      esriLoaded: hasEsriBg
+    };
   }
 }
 
@@ -641,7 +663,9 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
     signatures,
     photoBase64s,
     geoContext,
-    aerialCog
+    aerialCog,
+    strictAssetRender,
+    onAssetWarnings
   } = params;
 
   const leftMargin = 24;
@@ -1269,7 +1293,22 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   const mapW = contentWidth; // 162mm
   const mapH = 98;
 
-  const mapDataUrl = await renderCogSketchMapCanvas(record, geoContext, aerialCog);
+  const mapResult = await renderCogSketchMapCanvas(record, geoContext, aerialCog);
+  const mapDataUrl = mapResult.dataUrl;
+  const cogWarnings: string[] = [];
+  if (mapResult.cogWanted && !mapResult.cogLoaded) {
+    cogWarnings.push('Citra Foto Udara COG gagal/lambat dimuat (timeout koneksi)');
+  } else if (!mapDataUrl && geoContext.polygonPoints.length > 0) {
+    cogWarnings.push('Denah sketsa bidang gagal dirender ke canvas');
+  }
+  if (cogWarnings.length > 0) {
+    onAssetWarnings?.(cogWarnings);
+    if (strictAssetRender && mapResult.cogWanted && !mapResult.cogLoaded) {
+      throw new Error(
+        'Citra Foto Udara COG gagal dimuat (sinyal lambat/terputus). Upload ke Drive dibatalkan otomatis agar PDF tidak bolong — gunakan "Ajukan Cetak ke Admin Kantor".'
+      );
+    }
+  }
   doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.3);
   doc.setFillColor(248, 250, 252);
