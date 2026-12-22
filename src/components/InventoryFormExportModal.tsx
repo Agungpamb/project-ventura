@@ -32,6 +32,7 @@ import {
 
 interface InventoryFormExportModalProps {
   record: LandRecord | null;
+  allRecords?: LandRecord[];
   onClose: () => void;
   activeProjectId?: string;
   activeProjectName?: string;
@@ -47,6 +48,7 @@ interface InventoryFormExportModalProps {
 
 export default function InventoryFormExportModal({
   record,
+  allRecords,
   onClose,
   activeProjectId,
   activeProjectName,
@@ -104,6 +106,7 @@ export default function InventoryFormExportModal({
       enqueueBackgroundPdfJob({
         mode: 'download',
         record,
+        allRecords,
         activeProjectId,
         activeProjectName,
         inventoryPdfConfig,
@@ -130,6 +133,7 @@ export default function InventoryFormExportModal({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
+          allRecords,
           accessToken,
           onAssetWarnings: (warns) => {
             assetWarnings.push(...warns);
@@ -193,6 +197,7 @@ export default function InventoryFormExportModal({
         enqueueBackgroundPdfJob({
           mode: 'drive',
           record,
+          allRecords,
           activeProjectId,
           activeProjectName,
           inventoryPdfConfig,
@@ -217,6 +222,7 @@ export default function InventoryFormExportModal({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
+          allRecords,
           accessToken: validToken,
           strictAssetRender: true
         }

@@ -34,6 +34,7 @@ import {
 interface BatchInventoryExportModalProps {
   isOpen: boolean;
   records: LandRecord[];
+  allRecords?: LandRecord[];
   onClose: () => void;
   onRemoveRecord?: (recordKey: string) => void;
   activeProjectId?: string;
@@ -73,6 +74,7 @@ const sanitizeFolderPart = (raw: string, fallback: string): string => {
 export default function BatchInventoryExportModal({
   isOpen,
   records,
+  allRecords,
   onClose,
   onRemoveRecord,
   activeProjectId,
@@ -217,6 +219,7 @@ export default function BatchInventoryExportModal({
               pdfConfig: inventoryPdfConfig,
               projectId: activeProjectId,
               projectGeoJSONs: loadedGeoJSONs,
+              allRecords,
               accessToken,
               onAssetWarnings: (warns) => {
                 itemWarnings.push(...warns);
@@ -417,6 +420,7 @@ export default function BatchInventoryExportModal({
               pdfConfig: inventoryPdfConfig,
               projectId: activeProjectId,
               projectGeoJSONs: loadedGeoJSONs,
+              allRecords,
               accessToken: validToken,
               strictAssetRender: true
             }

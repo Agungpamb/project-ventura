@@ -35,6 +35,7 @@ export interface BackgroundPdfJob {
 export interface EnqueueBackgroundPdfJobParams {
   mode: BackgroundPdfJobMode;
   record: LandRecord;
+  allRecords?: LandRecord[];
   activeProjectId?: string;
   activeProjectName?: string;
   inventoryPdfConfig?: InventoryFormPdfConfig;
@@ -135,6 +136,7 @@ async function processQueue() {
       const {
         mode,
         record,
+        allRecords,
         activeProjectId,
         activeProjectName,
         inventoryPdfConfig,
@@ -158,6 +160,7 @@ async function processQueue() {
             pdfConfig: inventoryPdfConfig,
             projectId: activeProjectId,
             projectGeoJSONs: loadedGeoJSONs,
+            allRecords,
             accessToken,
             strictAssetRender: mode === 'drive',
             onAssetWarnings: (warns) => {

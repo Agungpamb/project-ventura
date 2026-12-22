@@ -4,11 +4,13 @@ import {
   type InventoryFormPdfConfig,
   type VendorHeaderPreset,
   resolveInventoryPhotoLayout,
-  resolveInventoryTemplateStyle
+  resolveInventoryTemplateStyle,
+  isBuildingSlotOccupied
 } from '../types';
 import {
   renderBangkinangPetapahanPDF,
-  type BangkinangMatchedGeoContext
+  type BangkinangMatchedGeoContext,
+  type SpanParcelCalloutInfo
 } from './bangkinangPdfRenderer';
 import {
   getLocalAerialCogConfig,
@@ -29,6 +31,8 @@ export interface GenerateInventoryPDFOptions {
   pdfConfig?: InventoryFormPdfConfig;
   projectId?: string;
   projectGeoJSONs?: any[];
+  /** Seluruh data nominatif proyek untuk mengisi label persil tetangga dalam 1 span (mis. Denah Page 3 Riau). */
+  allRecords?: LandRecord[];
   accessToken?: string | null;
   /** Jika true (mode Push Drive), gagalkan pembuatan PDF bila ada foto/COG aktif yang gagal terunduh agar PDF tidak terunggah bolong. */
   strictAssetRender?: boolean;
@@ -839,7 +843,8 @@ async function resolveMatchedGeoForPdf(
   record: LandRecord,
   projectName: string,
   effectiveProjectGeoJSONs?: any[],
-  activeProjectId?: string
+  activeProjectId?: string,
+  allRecords?: LandRecord[]
 ): Promise<BangkinangMatchedGeoContext> {
   let polygonPoints: [number, number][] = [];
   let geojsonData: any = null;
@@ -849,6 +854,7 @@ async function resolveMatchedGeoForPdf(
   let candidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }[] = [];
   let spanFeatures: any[] = [];
   let spanTowers: Array<{ name: string; canonicalId: string; sortNum: number; lng: number; lat: number }> = [];
+  let spanParcelInfos: SpanParcelCalloutInfo[] = [];
 
   try {
     if (Array.isArray(effectiveProjectGeoJSONs) && effectiveProjectGeoJSONs.length > 0) {
@@ -950,6 +956,83 @@ async function resolveMatchedGeoForPdf(
           }
         }
         if (spanFeatures.length === 0) spanFeatures = [matchedFeat];
+
+        // Build per-parcel callout metadata for every parcel inside the active 1-span (for Riau vertical callout boxes)
+        const formatAreaM2 = (rawArea: any): string => {
+          const num = parseFloat(String(rawArea ?? '').replace(/[^\d.,-]/g, '').replace(',', '.'));
+          if (!Number.isFinite(num) || num <= 0) return '-';
+          return `${Number.isInteger(num) ? String(num) : num.toFixed(2)}m²`;
+        };
+        const computeBuildingAreaM2 = (rec?: LandRecord, featProps?: any): string => {
+          let total = 0;
+          if (rec && Array.isArray(rec.buildings)) {
+            rec.buildings.forEach((b) => {
+              if (!isBuildingSlotOccupied(b)) return;
+              const s = String(b.luas || '').trim().toLowerCase();
+              const mult = s.match(/^(\d+(?:[.,]\d+)?)\s*[x×*]\s*(\d+(?:[.,]\d+)?)$/);
+              if (mult) {
+                total += parseFloat(mult[1].replace(',', '.')) * parseFloat(mult[2].replace(',', '.'));
+              } else {
+                const v = parseFloat(s.replace(/[^\d.,-]/g, '').replace(',', '.'));
+                if (Number.isFinite(v) && v > 0) total += v;
+              }
+            });
+          }
+          if (total <= 0 && featProps) {
+            const rawBld = findPropInObj(featProps, ['luas_bangunan', 'luas_bang', 'luasbang']);
+            const num = parseFloat(String(rawBld || '').replace(/[^\d.,-]/g, '').replace(',', '.'));
+            if (Number.isFinite(num) && num > 0) total = num;
+          }
+          return total > 0 ? `${Number.isInteger(total) ? String(total) : total.toFixed(2)}m²` : '';
+        };
+        const recPool = Array.isArray(allRecords) ? allRecords : [];
+        const findDbRecordForFeature = (f: any): LandRecord | undefined => {
+          if (f === matchedFeat) return record;
+          if (recPool.length === 0) return undefined;
+          const fProps = f?.properties || {};
+          const fFields = extractFeatureMatchFields(fProps, cMapping);
+          const rawCodeUp = fFields.rawCode.toUpperCase();
+          if (rawCodeUp) {
+            const byCode = recPool.find(r => String(r.CODE || '').trim().toUpperCase() === rawCodeUp);
+            if (byCode) return byCode;
+          }
+          const byStrict = recPool.find(r =>
+            isRecordMatched(fFields.featNobid, fFields.featDesa, fFields.featSpan, r.NOBID, r.DESA, r.SPAN, true)
+          );
+          if (byStrict) return byStrict;
+          const effDesa = fFields.featDesa || record.DESA || '';
+          const effSpan = fFields.featSpan || activeSpanStr || '';
+          return recPool.find(r =>
+            isRecordMatched(fFields.featNobid, effDesa, effSpan, r.NOBID, r.DESA, r.SPAN, false)
+          );
+        };
+
+        spanParcelInfos = spanFeatures.map((sf) => {
+          const sfProps = sf?.properties || {};
+          const sfFields = extractFeatureMatchFields(sfProps, cMapping);
+          const isAct = sf === matchedFeat;
+          const matchedRec = findDbRecordForFeature(sf);
+          const resolvedSpan = (matchedRec?.SPAN || sfFields.featSpan || activeSpanStr || '-').trim();
+          const resolvedPersil = (matchedRec?.NOBID || sfFields.featNobid || '-').trim();
+          const dbName = matchedRec?.NAMA && matchedRec.NAMA.trim() && matchedRec.NAMA.trim() !== '-'
+            ? matchedRec.NAMA.trim()
+            : '';
+          const geoName = findPropInObj(sfProps, ['namafinal', 'nama_final', 'namaawal', 'nama_awal', 'nama_pemilik', 'pemilik', 'nama']) || '';
+          const resolvedName = (dbName || geoName || '-').toUpperCase();
+          const rawLuas =
+            matchedRec?.LUAS && parseFloat(String(matchedRec.LUAS).replace(',', '.')) > 0
+              ? matchedRec.LUAS
+              : findPropInObj(sfProps, ['luas_tanah', 'shape_area', 'luas', 'area']);
+          return {
+            feat: sf,
+            span: resolvedSpan || '-',
+            persil: resolvedPersil || '-',
+            nama: resolvedName || '-',
+            luasTanah: formatAreaM2(rawLuas),
+            luasBangunan: computeBuildingAreaM2(matchedRec, sfProps),
+            isActive: isAct
+          };
+        });
 
         let pdfTowerCalcRotation: number | null = null;
         const foundTowersMap = new Map<string, { name: string; canonicalId: string; sortNum: number; lng: number; lat: number }>();
@@ -1156,7 +1239,8 @@ async function resolveMatchedGeoForPdf(
     customMapping,
     candidateGeoJSONs,
     spanFeatures,
-    spanTowers
+    spanTowers,
+    spanParcelInfos
   };
 }
 
@@ -1262,7 +1346,7 @@ export async function generateInventoryPDF(
     };
 
     const [geoContext, bpPhotoBase64s, aerialCog] = await Promise.all([
-      resolveMatchedGeoForPdf(record, projectName, effectiveProjectGeoJSONs, activeProjectId),
+      resolveMatchedGeoForPdf(record, projectName, effectiveProjectGeoJSONs, activeProjectId, options?.allRecords),
       Promise.all(bpPhotoUrls.map(url => (url ? loadImageAsBase64(url, 950, false, pdfAccessToken) : Promise.resolve('')))),
       resolveProjectCog()
     ]);

@@ -3342,6 +3342,7 @@ export default function DaftarNominatifPanel({
       {/* MODAL POP-UP CETAK / EKSPOR FORM INVENTARISASI PDF (DOWNLOAD / PUSH DRIVE + LOCK PROSES) */}
       <InventoryFormExportModal
         record={recordForFormPdf}
+        allRecords={records}
         onClose={() => setRecordForFormPdf(null)}
         activeProjectId={activeProjectId}
         activeProjectName={activeProjectName}
@@ -3364,6 +3365,7 @@ export default function DaftarNominatifPanel({
       <BatchInventoryExportModal
         isOpen={isBatchFormModalOpen}
         records={selectedRecordsList}
+        allRecords={records}
         onClose={() => setIsBatchFormModalOpen(false)}
         onRemoveRecord={(keyToRemove) => {
           setSelectedRecordCodes(prev => {

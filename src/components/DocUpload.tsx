@@ -1005,6 +1005,7 @@ export default function DocUpload({
       enqueueBackgroundPdfJob({
         mode: 'download',
         record: selectedRecord,
+        allRecords: allProjectRecords && allProjectRecords.length > 0 ? allProjectRecords : records,
         activeProjectId,
         activeProjectName,
         inventoryPdfConfig,
@@ -1030,6 +1031,7 @@ export default function DocUpload({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
+          allRecords: allProjectRecords && allProjectRecords.length > 0 ? allProjectRecords : records,
           accessToken,
           onAssetWarnings: (warns) => {
             assetWarnings.push(...warns);
@@ -1066,6 +1068,7 @@ export default function DocUpload({
       enqueueBackgroundPdfJob({
         mode: 'drive',
         record: selectedRecord,
+        allRecords: allProjectRecords && allProjectRecords.length > 0 ? allProjectRecords : records,
         activeProjectId,
         activeProjectName,
         inventoryPdfConfig,
@@ -1091,6 +1094,7 @@ export default function DocUpload({
           pdfConfig: inventoryPdfConfig,
           projectId: activeProjectId,
           projectGeoJSONs: loadedGeoJSONs,
+          allRecords: allProjectRecords && allProjectRecords.length > 0 ? allProjectRecords : records,
           accessToken,
           strictAssetRender: true
         }

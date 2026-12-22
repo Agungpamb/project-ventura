@@ -9,6 +9,16 @@ import {
 import { formatProjectedXYFormal } from './geoUtils';
 import { renderCogAerialCanvas } from './cogDriveLayer';
 
+export interface SpanParcelCalloutInfo {
+  feat: any;
+  span: string;
+  persil: string;
+  nama: string;
+  luasTanah: string;
+  luasBangunan: string;
+  isActive: boolean;
+}
+
 export interface BangkinangMatchedGeoContext {
   polygonPoints: [number, number][];
   geojsonData: any;
@@ -18,6 +28,7 @@ export interface BangkinangMatchedGeoContext {
   candidateGeoJSONs: { id?: string; name?: string; type: 'bidang' | 'tower' | 'jalur'; data: any; fieldMapping?: any }[];
   spanFeatures?: any[];
   spanTowers?: Array<{ name: string; canonicalId: string; sortNum: number; lng: number; lat: number }>;
+  spanParcelInfos?: SpanParcelCalloutInfo[];
 }
 
 export interface BangkinangRenderParams {
@@ -287,7 +298,8 @@ async function renderCogSketchMapCanvas(
     customMapping,
     candidateGeoJSONs,
     spanFeatures,
-    spanTowers
+    spanTowers,
+    spanParcelInfos
   } = geoContext;
   const cogWanted = Boolean(aerialCog?.fileId);
   if (!polygonPoints || polygonPoints.length === 0) {
@@ -297,8 +309,8 @@ async function renderCogSketchMapCanvas(
     return { dataUrl: null, cogWanted, cogLoaded: false, esriLoaded: false };
   }
 
-  const width = 1245;
-  const height = 735;
+  const width = 1400;
+  const height = 845;
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -368,20 +380,25 @@ async function renderCogSketchMapCanvas(
     if (ry > maxRY) maxRY = ry;
   });
 
-  // Center camera at the exact midpoint of the rotated 1-span bounding box
+  // Position the 1-span horizontal strip at y = 37% of canvas height, leaving clean white space below for vertical callout boxes
+  const stripCenterY = height * 0.37;
+  const stripMaxH = height * 0.30;
   const midRX = (minRX + maxRX) / 2;
   const midRY = (minRY + maxRY) / 2;
-  const centerMx = midRX * cosR + midRY * sinR;
-  const centerMy = -midRX * sinR + midRY * cosR;
+
+  const spanW = Math.max(maxRX - minRX, 80);
+  const spanH = Math.max(maxRY - minRY, 28);
+  const desiredMetersW = spanW * 1.10;
+  const desiredMetersH = Math.max(spanH * 1.25, 34);
+  const metersPerPx = Math.max(desiredMetersW / (width - 28), desiredMetersH / stripMaxH, 0.12);
+
+  // Shift camera center downward in screen-Y so midRY projects directly onto stripCenterY
+  const camRX = midRX;
+  const camRY = midRY + (height / 2 - stripCenterY) * metersPerPx;
+  const centerMx = camRX * cosR + camRY * sinR;
+  const centerMy = -camRX * sinR + camRY * cosR;
   const centerLng = refLng + centerMx / Math.max(1e-6, metersPerDegLng);
   const centerLat = refLat - centerMy / metersPerDegLat;
-
-  // Frame 1 FULL SPAN horizontally with balanced Peta Bidang Tanah margins
-  const spanW = Math.max(maxRX - minRX, 80);
-  const spanH = Math.max(maxRY - minRY, 38);
-  const desiredMetersW = spanW * 1.18;
-  const desiredMetersH = Math.max(spanH * 1.48, 56);
-  const metersPerPx = Math.max(desiredMetersW / width, desiredMetersH / height);
 
   const latRad = (centerLat * Math.PI) / 180;
   const exactZoom = Math.min(20.5, Math.max(13.5, Math.log2((156543.03392 * Math.cos(latRad)) / Math.max(metersPerPx, 0.08))));
@@ -390,8 +407,46 @@ async function renderCogSketchMapCanvas(
   const tileMetersPerPx = (156543.03392 * Math.cos(latRad)) / Math.pow(2, tileZoom);
   const zoomRatio = tileMetersPerPx / metersPerPx;
 
-  // Fill clean white base first
-  ctx.fillStyle = '#f8fafc';
+  const projectToCanvas = (lng: number, lat: number) => {
+    const wp = lngLatToWorldPx(lng, lat, tileZoom);
+    const dx = (wp.x - centerWorld.x) * zoomRatio;
+    const dy = (wp.y - centerWorld.y) * zoomRatio;
+    const rx = dx * cosR - dy * sinR;
+    const ry = dx * sinR + dy * cosR;
+    return { x: width / 2 + rx, y: height / 2 + ry };
+  };
+
+  // Compute tight horizontal aerial corridor band [stripTop, stripBot] matching the Riau formal Form Invent reference
+  let spanMinCanvasY = Infinity;
+  let spanMaxCanvasY = -Infinity;
+  const trackStripY = (lng: number, lat: number) => {
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return;
+    const pt = projectToCanvas(lng, lat);
+    if (pt.y < spanMinCanvasY) spanMinCanvasY = pt.y;
+    if (pt.y > spanMaxCanvasY) spanMaxCanvasY = pt.y;
+  };
+  polygonPoints.forEach(([lng, lat]) => trackStripY(lng, lat));
+  activeSpanList.forEach((f: any) => extractRingPts(f).forEach(([lng, lat]) => trackStripY(Number(lng), Number(lat))));
+  if (Array.isArray(spanTowers)) {
+    spanTowers.forEach((tw) => trackStripY(tw.lng, tw.lat));
+  }
+  if (!Number.isFinite(spanMinCanvasY) || !Number.isFinite(spanMaxCanvasY)) {
+    spanMinCanvasY = stripCenterY - 64;
+    spanMaxCanvasY = stripCenterY + 64;
+  }
+
+  const minStripTop = 78; // preserves top band for scale bar & compass rose
+  const maxStripBot = Math.round(height * 0.54); // guarantees spacious lower paper zone (~388px) for vertical callout boxes
+  let stripTop = Math.max(minStripTop, Math.floor(spanMinCanvasY - 26));
+  let stripBot = Math.min(maxStripBot, Math.ceil(spanMaxCanvasY + 28));
+  if (stripBot - stripTop < 164) {
+    const midStrip = Math.max(minStripTop + 82, Math.min(maxStripBot - 82, (stripTop + stripBot) / 2));
+    stripTop = Math.round(midStrip - 82);
+    stripBot = Math.round(midStrip + 82);
+  }
+
+  // Fill clean pure white paper base everywhere
+  ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
 
   // Run COG Drone Orthophoto fetch + Esri Satellite fallback tiles IN PARALLEL!
@@ -434,6 +489,25 @@ async function renderCogSketchMapCanvas(
   const hasEsriBg = loadedTiles.some(t => t.img !== null);
   const hasAerialBg = Boolean(cogCanvas) || hasEsriBg;
 
+  const getPolyCentroid = (pts: { x: number; y: number }[]) => {
+    const n = pts.length > 1 && pts[0].x === pts[pts.length - 1].x && pts[0].y === pts[pts.length - 1].y
+      ? pts.length - 1
+      : pts.length;
+    if (n <= 0) return { x: 0, y: 0 };
+    let sx = 0, sy = 0;
+    for (let i = 0; i < n; i++) {
+      sx += pts[i].x;
+      sy += pts[i].y;
+    }
+    return { x: sx / n, y: sy / n };
+  };
+
+  // Clip Layers 1..5 cleanly inside the horizontal corridor strip [stripTop, stripBot]
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, stripTop, width, stripBot - stripTop);
+  ctx.clip();
+
   // Layer 1: Esri Satellite base (covers edges outside the drone COG swath seamlessly)
   if (hasEsriBg) {
     ctx.save();
@@ -452,35 +526,13 @@ async function renderCogSketchMapCanvas(
     ctx.drawImage(cogCanvas, 0, 0, width, height);
   }
 
-  const projectToCanvas = (lng: number, lat: number) => {
-    const wp = lngLatToWorldPx(lng, lat, tileZoom);
-    const dx = (wp.x - centerWorld.x) * zoomRatio;
-    const dy = (wp.y - centerWorld.y) * zoomRatio;
-    const rx = dx * cosR - dy * sinR;
-    const ry = dx * sinR + dy * cosR;
-    return { x: width / 2 + rx, y: height / 2 + ry };
-  };
-
-  const getPolyCentroid = (pts: { x: number; y: number }[]) => {
-    const n = pts.length > 1 && pts[0].x === pts[pts.length - 1].x && pts[0].y === pts[pts.length - 1].y
-      ? pts.length - 1
-      : pts.length;
-    if (n <= 0) return { x: 0, y: 0 };
-    let sx = 0, sy = 0;
-    for (let i = 0; i < n; i++) {
-      sx += pts[i].x;
-      sy += pts[i].y;
-    }
-    return { x: sx / n, y: sy / n };
-  };
-
   // Layer 3: Peta Bidang Tanah Style — Parcels in the active 1-span + subtle neighboring context
   const PBT_PALETTE = [
-    { fillAerial: 'rgba(134, 239, 172, 0.16)', fillVector: 'rgba(183, 224, 123, 0.34)', strokeAerial: '#86EFAC', strokeVector: '#4A90D9' },
-    { fillAerial: 'rgba(147, 197, 253, 0.16)', fillVector: 'rgba(147, 197, 253, 0.34)', strokeAerial: '#93C5FD', strokeVector: '#3B82F6' },
-    { fillAerial: 'rgba(216, 180, 254, 0.16)', fillVector: 'rgba(216, 180, 254, 0.34)', strokeAerial: '#D8B4FE', strokeVector: '#6366F1' },
-    { fillAerial: 'rgba(103, 232, 249, 0.16)', fillVector: 'rgba(252, 211, 77, 0.28)', strokeAerial: '#67E8F9', strokeVector: '#0284C7' },
-    { fillAerial: 'rgba(253, 164, 175, 0.16)', fillVector: 'rgba(249, 168, 212, 0.30)', strokeAerial: '#FDA4AF', strokeVector: '#7C3AED' }
+    { fillAerial: 'rgba(134, 239, 172, 0.14)', fillVector: 'rgba(183, 224, 123, 0.34)', strokeAerial: '#a7f3d0', strokeVector: '#4A90D9' },
+    { fillAerial: 'rgba(147, 197, 253, 0.14)', fillVector: 'rgba(147, 197, 253, 0.34)', strokeAerial: '#bfdbfe', strokeVector: '#3B82F6' },
+    { fillAerial: 'rgba(216, 180, 254, 0.14)', fillVector: 'rgba(216, 180, 254, 0.34)', strokeAerial: '#e9d5ff', strokeVector: '#6366F1' },
+    { fillAerial: 'rgba(103, 232, 249, 0.14)', fillVector: 'rgba(252, 211, 77, 0.28)', strokeAerial: '#a5f3fc', strokeVector: '#0284C7' },
+    { fillAerial: 'rgba(253, 164, 175, 0.14)', fillVector: 'rgba(249, 168, 212, 0.30)', strokeAerial: '#fecdd3', strokeVector: '#7C3AED' }
   ];
 
   const drawNumberCircleBadge = (
@@ -490,18 +542,18 @@ async function renderCogSketchMapCanvas(
     highlighted: boolean
   ) => {
     if (!label) return;
-    if (cx < 16 || cx > width - 16 || cy < 16 || cy > height - 16) return;
-    const r = highlighted ? 16 : 12;
+    if (cx < 14 || cx > width - 14 || cy < stripTop + 8 || cy > stripBot - 8) return;
+    const r = highlighted ? 14 : 11;
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.fillStyle = highlighted ? '#dc2626' : '#ffffff';
     ctx.fill();
     ctx.strokeStyle = highlighted ? '#fef08a' : '#0f172a';
-    ctx.lineWidth = highlighted ? 2.6 : 1.7;
+    ctx.lineWidth = highlighted ? 2.4 : 1.5;
     ctx.stroke();
 
-    ctx.font = highlighted ? 'bold 15px sans-serif' : 'bold 12px sans-serif';
+    ctx.font = highlighted ? 'bold 13px sans-serif' : 'bold 11px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = highlighted ? '#ffffff' : '#0f172a';
@@ -518,7 +570,7 @@ async function renderCogSketchMapCanvas(
       if (!ptsRaw.length) return;
 
       const cPts = ptsRaw.map(([lng, lat]) => projectToCanvas(Number(lng), Number(lat)));
-      const inBounds = cPts.some(p => p.x >= -180 && p.x <= width + 180 && p.y >= -180 && p.y <= height + 180);
+      const inBounds = cPts.some(p => p.x >= -180 && p.x <= width + 180 && p.y >= stripTop - 120 && p.y <= stripBot + 120);
       if (!inBounds) return;
 
       const props = feat.properties || {};
@@ -550,16 +602,16 @@ async function renderCogSketchMapCanvas(
         ctx.fillStyle = hasAerialBg ? pal.fillAerial : pal.fillVector;
         ctx.fill();
         ctx.strokeStyle = hasAerialBg ? pal.strokeAerial : pal.strokeVector;
-        ctx.lineWidth = hasAerialBg ? 2.4 : 2.1;
+        ctx.lineWidth = hasAerialBg ? 2.2 : 1.9;
         ctx.stroke();
 
         const c = getPolyCentroid(cPts);
         drawNumberCircleBadge(c.x, c.y, nobid, false);
       } else {
-        ctx.fillStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.04)' : 'rgba(241, 245, 249, 0.45)';
+        ctx.fillStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.03)' : 'rgba(241, 245, 249, 0.45)';
         ctx.fill();
-        ctx.strokeStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.45)' : '#94a3b8';
-        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = hasAerialBg ? 'rgba(255, 255, 255, 0.40)' : '#94a3b8';
+        ctx.lineWidth = 1.1;
         ctx.stroke();
       }
     });
@@ -582,12 +634,12 @@ async function renderCogSketchMapCanvas(
               if (idx === 0) ctx.moveTo(p.x, p.y);
               else ctx.lineTo(p.x, p.y);
             });
-            ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.6)' : '#cbd5e1';
-            ctx.lineWidth = isTapak ? 4.2 : 3.4;
+            ctx.strokeStyle = hasAerialBg ? 'rgba(15, 23, 42, 0.55)' : '#cbd5e1';
+            ctx.lineWidth = isTapak ? 3.8 : 3.2;
             ctx.stroke();
 
-            ctx.strokeStyle = isTapak ? '#dc2626' : '#f59e0b';
-            ctx.lineWidth = isTapak ? 2.4 : 1.9;
+            ctx.strokeStyle = isTapak ? '#dc2626' : '#2563eb';
+            ctx.lineWidth = isTapak ? 2.2 : 1.8;
             ctx.stroke();
           });
         });
@@ -595,18 +647,18 @@ async function renderCogSketchMapCanvas(
     });
   }
 
-  // Layer 5: HIGHLIGHTED Active Called Parcel (Kontras Tinggi — Emas/Oranye agar langsung terlihat di 1 Span!)
+  // Layer 5: HIGHLIGHTED Active Called Parcel (Kontras Tinggi — Emas/Merah agar langsung terlihat di 1 Span)
   const activePts = polygonPoints.map(([lng, lat]) => projectToCanvas(lng, lat));
   ctx.beginPath();
   activePts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
   ctx.closePath();
-  ctx.fillStyle = hasAerialBg ? 'rgba(250, 204, 21, 0.46)' : 'rgba(253, 224, 71, 0.62)';
+  ctx.fillStyle = hasAerialBg ? 'rgba(250, 204, 21, 0.42)' : 'rgba(253, 224, 71, 0.58)';
   ctx.fill();
   ctx.strokeStyle = '#dc2626';
-  ctx.lineWidth = 4.6;
+  ctx.lineWidth = 4.2;
   ctx.stroke();
   ctx.strokeStyle = '#fef08a';
-  ctx.lineWidth = 1.6;
+  ctx.lineWidth = 1.5;
   ctx.stroke();
 
   // Highlighted circular NOBID badge inside the called parcel
@@ -618,13 +670,13 @@ async function renderCogSketchMapCanvas(
   const uniqueVerts = activePts.slice(0, Math.max(1, activePts.length - 1));
   if (uniqueVerts.length <= 24) {
     uniqueVerts.forEach((pt, idx) => {
-      if (pt.x < 6 || pt.x > width - 6 || pt.y < 6 || pt.y > height - 6) return;
+      if (pt.x < 6 || pt.x > width - 6 || pt.y < stripTop + 4 || pt.y > stripBot - 4) return;
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 4.2, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, 4.0, 0, Math.PI * 2);
       ctx.fillStyle = '#dc2626';
       ctx.fill();
       ctx.strokeStyle = '#fef08a';
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.6;
       ctx.stroke();
 
       const letter = vertexIndexToLetter(idx);
@@ -639,46 +691,39 @@ async function renderCogSketchMapCanvas(
     });
   }
 
-  // Layer 6: Tapak Tower ☒ + Pale-Yellow Peta Bidang Label Box (BP Kiri -> BP Kanan)
+  // Layer 6: Tapak Tower + crisp label right inside the strip
   const drawnTowerPositions: Array<{ x: number; y: number }> = [];
   const drawTowerSymbolAndBox = (px: number, py: number, label: string, drawCrossBox: boolean) => {
-    if (px < -10 || px > width + 10 || py < -10 || py > height + 10) return;
+    if (px < -10 || px > width + 10 || py < stripTop - 25 || py > stripBot + 25) return;
     const clampedX = Math.max(36, Math.min(width - 36, px));
-    const clampedY = Math.max(40, Math.min(height - 20, py));
+    const clampedY = Math.max(stripTop + 18, Math.min(stripBot - 28, py));
 
     if (drawCrossBox) {
       ctx.save();
-      ctx.fillStyle = 'rgba(254, 226, 226, 0.92)';
-      ctx.strokeStyle = '#b91c1c';
-      ctx.lineWidth = 2.2;
+      ctx.fillStyle = 'rgba(254, 226, 226, 0.85)';
+      ctx.strokeStyle = '#db2777';
+      ctx.lineWidth = 2.0;
       ctx.fillRect(clampedX - 9, clampedY - 9, 18, 18);
       ctx.strokeRect(clampedX - 9, clampedY - 9, 18, 18);
       ctx.beginPath();
-      ctx.moveTo(clampedX - 9, clampedY - 9);
-      ctx.lineTo(clampedX + 9, clampedY + 9);
-      ctx.moveTo(clampedX - 9, clampedY + 9);
-      ctx.lineTo(clampedX + 9, clampedY - 9);
-      ctx.stroke();
+      ctx.arc(clampedX, clampedY, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#db2777';
+      ctx.fill();
       ctx.restore();
     }
 
     if (label) {
       ctx.save();
-      ctx.font = 'bold 14px sans-serif';
-      const tw = ctx.measureText(label).width;
-      const boxW = tw + 14;
-      const boxH = 22;
-      const bx = Math.max(8, Math.min(width - boxW - 8, clampedX - boxW / 2));
-      const by = Math.max(8, clampedY - 36);
-      ctx.fillStyle = '#fef9c3';
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.6;
-      ctx.fillRect(bx, by, boxW, boxH);
-      ctx.strokeRect(bx, by, boxW, boxH);
-      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 16px Arial, Helvetica, sans-serif';
       ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, bx + boxW / 2, by + boxH / 2 + 0.5);
+      ctx.textBaseline = 'top';
+      ctx.lineJoin = 'round';
+      const labelY = Math.min(stripBot - 20, clampedY + 12);
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.strokeText(label, clampedX, labelY);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(label, clampedX, labelY);
       ctx.restore();
     }
     drawnTowerPositions.push({ x: clampedX, y: clampedY });
@@ -712,7 +757,7 @@ async function renderCogSketchMapCanvas(
           }
           if (isNaN(pLng) || isNaN(pLat)) return;
           const p = projectToCanvas(pLng, pLat);
-          if (p.x < 12 || p.x > width - 12 || p.y < 12 || p.y > height - 12) return;
+          if (p.x < 12 || p.x > width - 12 || p.y < stripTop - 15 || p.y > stripBot + 15) return;
           if (drawnTowerPositions.some(dp => Math.hypot(dp.x - p.x, dp.y - p.y) < 18)) return;
           const twName = extractTowerLabelForPdf(f.properties, cand.fieldMapping);
           drawTowerSymbolAndBox(p.x, p.y, twName, !hasLineTapak);
@@ -721,75 +766,319 @@ async function renderCogSketchMapCanvas(
     });
   }
 
-  // Layer 7A: Top-Left Highlight Info & Mini Legend Badge
+  // Release horizontal strip clip & draw crisp top/bottom borders of the strip
+  ctx.restore();
   ctx.save();
-  const badgeText = `SPAN ${record.SPAN || '-'}   |   Bidang Disorot: No. ${nobidText}`;
-  ctx.font = 'bold 14px sans-serif';
-  const bWidth = Math.min(width - 140, ctx.measureText(badgeText).width + 44);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(0, stripTop);
+  ctx.lineTo(width, stripTop);
+  ctx.moveTo(0, stripBot);
+  ctx.lineTo(width, stripBot);
+  ctx.stroke();
+  ctx.restore();
+
+  // Layer 7A: Riau Formal Callout Boxes + Leader Lines below the aerial strip
+  type ResolvedCalloutItem = {
+    anchorX: number;
+    anchorY: number;
+    span: string;
+    persil: string;
+    nama: string;
+    luasTanah: string;
+    luasBangunan: string;
+    isActive: boolean;
+  };
+  const infoMap = new Map<any, SpanParcelCalloutInfo>();
+  if (Array.isArray(spanParcelInfos)) {
+    spanParcelInfos.forEach((info) => {
+      if (info?.feat) infoMap.set(info.feat, info);
+    });
+  }
+
+  const formatAreaFallback = (rawArea: any): string => {
+    const num = parseFloat(String(rawArea ?? '').replace(/[^\d.,-]/g, '').replace(',', '.'));
+    if (!Number.isFinite(num) || num <= 0) return '-';
+    return `${Number.isInteger(num) ? String(num) : num.toFixed(2)}m²`;
+  };
+
+  const seenCalloutFeats = new Set<any>();
+  const calloutItems: ResolvedCalloutItem[] = [];
+  const sourceFeats = activeSpanList.length > 0 ? activeSpanList : (matchedFeat ? [matchedFeat] : [null]);
+
+  sourceFeats.forEach((feat) => {
+    if (feat && seenCalloutFeats.has(feat)) return;
+    if (feat) seenCalloutFeats.add(feat);
+
+    const isAct = Boolean(feat ? feat === matchedFeat : true);
+    const info = feat ? infoMap.get(feat) : undefined;
+    const ptsRaw = feat ? extractRingPts(feat) : [];
+    const cPts = ptsRaw.length > 0
+      ? ptsRaw.map(([lng, lat]) => projectToCanvas(Number(lng), Number(lat)))
+      : activePts;
+    const centroid = getPolyCentroid(cPts);
+    if (!Number.isFinite(centroid.x) || !Number.isFinite(centroid.y)) return;
+
+    const props = feat?.properties || {};
+    const badgeR = isAct ? 14 : 11;
+    const clampedAnchorX = Math.max(16, Math.min(width - 16, centroid.x));
+    const clampedAnchorY = Math.max(stripTop + 10, Math.min(stripBot - 6, centroid.y + badgeR));
+
+    if (info) {
+      calloutItems.push({
+        anchorX: clampedAnchorX,
+        anchorY: clampedAnchorY,
+        span: sanitizePdfText(info.span) || '-',
+        persil: sanitizePdfText(info.persil) || '-',
+        nama: sanitizePdfText(info.nama) || '-',
+        luasTanah: sanitizePdfText(info.luasTanah) || '-',
+        luasBangunan: sanitizePdfText(info.luasBangunan),
+        isActive: isAct || info.isActive
+      });
+    } else if (isAct) {
+      let totalBldArea = 0;
+      if (Array.isArray(record.buildings)) {
+        record.buildings.forEach((b) => {
+          if (!isBuildingSlotOccupied(b)) return;
+          const s = String(b.luas || '').trim().toLowerCase();
+          const mult = s.match(/^(\d+(?:[.,]\d+)?)\s*[x×*]\s*(\d+(?:[.,]\d+)?)$/);
+          if (mult) {
+            totalBldArea += parseFloat(mult[1].replace(',', '.')) * parseFloat(mult[2].replace(',', '.'));
+          } else {
+            const v = parseFloat(s.replace(/[^\d.,-]/g, '').replace(',', '.'));
+            if (Number.isFinite(v) && v > 0) totalBldArea += v;
+          }
+        });
+      }
+      calloutItems.push({
+        anchorX: clampedAnchorX,
+        anchorY: clampedAnchorY,
+        span: sanitizePdfText(record.SPAN) || '-',
+        persil: sanitizePdfText(record.NOBID) || '-',
+        nama: sanitizePdfText(record.NAMA).toUpperCase() || '-',
+        luasTanah: formatAreaFallback(record.LUAS),
+        luasBangunan: totalBldArea > 0
+          ? `${Number.isInteger(totalBldArea) ? String(totalBldArea) : totalBldArea.toFixed(2)}m²`
+          : '',
+        isActive: true
+      });
+    } else {
+      const fNobid =
+        (customMapping?.nobid && props[customMapping.nobid] !== undefined
+          ? String(props[customMapping.nobid])
+          : '') ||
+        findPropFuzzy(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']) ||
+        '-';
+      const fSpan =
+        (customMapping?.span && props[customMapping.span] !== undefined
+          ? String(props[customMapping.span])
+          : '') ||
+        findPropFuzzy(props, ['nama_span', 'span', 'no_span', 'section']) ||
+        record.SPAN ||
+        '-';
+      const fNama =
+        findPropFuzzy(props, ['namafinal', 'nama_final', 'namaawal', 'nama_awal', 'nama_pemilik', 'pemilik', 'nama']) ||
+        '-';
+      const fLuasRaw = findPropFuzzy(props, ['luas_tanah', 'shape_area', 'luas', 'area']);
+      const fBldRaw = findPropFuzzy(props, ['luas_bangunan', 'luas_bang', 'luasbang']);
+      const fBldNum = parseFloat(String(fBldRaw || '').replace(/[^\d.,-]/g, '').replace(',', '.'));
+
+      calloutItems.push({
+        anchorX: clampedAnchorX,
+        anchorY: clampedAnchorY,
+        span: sanitizePdfText(fSpan) || '-',
+        persil: sanitizePdfText(fNobid) || '-',
+        nama: sanitizePdfText(fNama).toUpperCase() || '-',
+        luasTanah: formatAreaFallback(fLuasRaw),
+        luasBangunan: Number.isFinite(fBldNum) && fBldNum > 0
+          ? `${Number.isInteger(fBldNum) ? String(fBldNum) : fBldNum.toFixed(2)}m²`
+          : '',
+        isActive: false
+      });
+    }
+  });
+
+  if (calloutItems.length > 0) {
+    // Sort left-to-right by projected centroid X along the horizontal span
+    calloutItems.sort((a, b) => {
+      if (Math.abs(a.anchorX - b.anchorX) > 2) return a.anchorX - b.anchorX;
+      return a.persil.localeCompare(b.persil, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+    const itemCount = calloutItems.length;
+    const sideMargin = 20;
+    const usableW = width - sideMargin * 2;
+    const minGap = itemCount > 10 ? 6 : 14;
+    const boxW = Math.max(58, Math.min(90, Math.floor((usableW - minGap * Math.max(0, itemCount - 1)) / Math.max(1, itemCount))));
+    const fontSize = boxW >= 82 ? 11.5 : boxW >= 70 ? 10.5 : 9;
+
+    const minCenter = sideMargin + boxW / 2;
+    const maxCenter = width - sideMargin - boxW / 2;
+    const stepCenter = boxW + minGap;
+    const boxCenters = calloutItems.map(it => Math.max(minCenter, Math.min(maxCenter, it.anchorX)));
+    for (let i = 1; i < boxCenters.length; i++) {
+      if (boxCenters[i] < boxCenters[i - 1] + stepCenter) {
+        boxCenters[i] = boxCenters[i - 1] + stepCenter;
+      }
+    }
+    if (boxCenters.length > 0 && boxCenters[boxCenters.length - 1] > maxCenter) {
+      boxCenters[boxCenters.length - 1] = maxCenter;
+      for (let i = boxCenters.length - 2; i >= 0; i--) {
+        if (boxCenters[i] > boxCenters[i + 1] - stepCenter) {
+          boxCenters[i] = boxCenters[i + 1] - stepCenter;
+        }
+      }
+    }
+
+    const boxTop = stripBot + 26;
+    const elbowY = stripBot + 14;
+    const maxAvailBoxH = height - 14 - boxTop;
+    const boxH = Math.max(210, Math.min(315, maxAvailBoxH));
+
+    calloutItems.forEach((item, idx) => {
+      const cxBox = boxCenters[idx];
+      const bx = cxBox - boxW / 2;
+
+      // Crisp vertical (or orthographic elbow) leader line from parcel centroid down to callout box
+      ctx.save();
+      ctx.strokeStyle = item.isActive ? '#b91c1c' : '#1e293b';
+      ctx.lineWidth = item.isActive ? 1.8 : 1.15;
+      ctx.beginPath();
+      ctx.moveTo(item.anchorX, item.anchorY);
+      if (Math.abs(cxBox - item.anchorX) <= 2) {
+        ctx.lineTo(cxBox, boxTop);
+      } else {
+        ctx.lineTo(item.anchorX, elbowY);
+        ctx.lineTo(cxBox, elbowY);
+        ctx.lineTo(cxBox, boxTop);
+      }
+      ctx.stroke();
+
+      // Callout box background & frame
+      ctx.fillStyle = item.isActive ? '#fefce8' : '#ffffff';
+      ctx.fillRect(bx, boxTop, boxW, boxH);
+      ctx.strokeStyle = item.isActive ? '#b91c1c' : '#1e293b';
+      ctx.lineWidth = item.isActive ? 2.1 : 1.25;
+      ctx.strokeRect(bx, boxTop, boxW, boxH);
+
+      // Rotate +90 deg CW so text reads top-to-bottom vertically (SPAN rightmost, LUAS BANGUNAN leftmost)
+      ctx.translate(bx + boxW / 2, boxTop);
+      ctx.rotate(Math.PI / 2);
+
+      const rows = [
+        { label: 'SPAN', val: item.span },
+        { label: 'PERSIL', val: item.persil },
+        { label: 'NAMA', val: item.nama },
+        { label: 'LUAS TANAH', val: item.luasTanah },
+        { label: 'LUAS BANGUNAN', val: item.luasBangunan }
+      ];
+      const colStep = (boxW - 14) / rows.length;
+      const padLeftLocal = 10;
+      ctx.font = `600 ${fontSize}px Arial, Helvetica, sans-serif`;
+      const colonX = padLeftLocal + ctx.measureText('LUAS BANGUNAN').width + 6;
+      const valueX = colonX + 9;
+      const maxValW = Math.max(40, boxH - valueX - 8);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#0f172a';
+
+      rows.forEach((row, rIdx) => {
+        const yLocal = -((rows.length - 1) / 2 - rIdx) * colStep;
+        ctx.font = `600 ${fontSize}px Arial, Helvetica, sans-serif`;
+        ctx.fillText(row.label, padLeftLocal, yLocal);
+        if (rIdx < 4 || row.val) {
+          ctx.fillText(':', colonX, yLocal);
+        }
+        if (row.val) {
+          let vFont = fontSize;
+          ctx.font = `${item.isActive ? '700' : '600'} ${vFont}px Arial, Helvetica, sans-serif`;
+          while (vFont > 8 && ctx.measureText(row.val).width > maxValW) {
+            vFont -= 0.5;
+            ctx.font = `${item.isActive ? '700' : '600'} ${vFont}px Arial, Helvetica, sans-serif`;
+          }
+          let drawVal = row.val;
+          if (ctx.measureText(drawVal).width > maxValW) {
+            while (drawVal.length > 3 && ctx.measureText(drawVal + '…').width > maxValW) {
+              drawVal = drawVal.slice(0, -1);
+            }
+            drawVal += '…';
+          }
+          ctx.fillText(drawVal, valueX, yLocal);
+        }
+      });
+
+      ctx.restore();
+    });
+  }
+
+  // Layer 7B: Top-Left Highlight Badge & Scale Bar cleanly in top white zone (y < 76)
+  ctx.save();
+  const badgeText = `SPAN ${record.SPAN || '-'}  |  Bidang Disorot: No. ${nobidText}`;
+  ctx.font = 'bold 13px sans-serif';
+  const bWidth = Math.min(width - 420, ctx.measureText(badgeText).width + 38);
+  ctx.fillStyle = '#ffffff';
   ctx.strokeStyle = '#0f172a';
-  ctx.lineWidth = 1.6;
-  ctx.fillRect(14, 14, bWidth, 30);
-  ctx.strokeRect(14, 14, bWidth, 30);
+  ctx.lineWidth = 1.4;
+  ctx.fillRect(14, 14, bWidth, 26);
+  ctx.strokeRect(14, 14, bWidth, 26);
   ctx.fillStyle = '#facc15';
   ctx.strokeStyle = '#dc2626';
-  ctx.lineWidth = 2;
-  ctx.fillRect(22, 21, 16, 16);
-  ctx.strokeRect(22, 21, 16, 16);
+  ctx.lineWidth = 1.8;
+  ctx.fillRect(21, 19.5, 14, 14);
+  ctx.strokeRect(21, 19.5, 14, 14);
   ctx.fillStyle = '#0f172a';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(badgeText, 46, 29.5);
+  ctx.fillText(badgeText, 42, 27);
   ctx.restore();
 
-  // Layer 7B: Bottom-Left Scale Bar (Meter)
+  // Scale Bar positioned cleanly in top white margin below badge
   ctx.save();
   const scaleOptionsM = [20, 40, 50, 80, 100, 150, 200, 300, 400, 500, 800, 1000];
-  const targetPx = 190;
+  const targetPx = 175;
   const approxM = targetPx * metersPerPx;
   const barMeters = scaleOptionsM.reduce((best, cand) =>
     Math.abs(cand - approxM) < Math.abs(best - approxM) ? cand : best
   , 100);
-  const barPx = Math.max(70, Math.min(280, barMeters / metersPerPx));
-  const sbX = 16;
-  const sbY = height - 34;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
-  ctx.strokeStyle = '#0f172a';
-  ctx.lineWidth = 1.4;
-  ctx.fillRect(sbX - 6, sbY - 14, barPx + 58, 36);
-  ctx.strokeRect(sbX - 6, sbY - 14, barPx + 58, 36);
+  const barPx = Math.max(65, Math.min(240, barMeters / metersPerPx));
+  const sbX = 14;
+  const sbY = 58;
   const segW = barPx / 4;
   for (let i = 0; i < 4; i++) {
     ctx.fillStyle = i % 2 === 0 ? '#0f172a' : '#ffffff';
-    ctx.fillRect(sbX + i * segW, sbY + 4, segW, 7);
-    ctx.strokeRect(sbX + i * segW, sbY + 4, segW, 7);
+    ctx.fillRect(sbX + i * segW, sbY + 2, segW, 6);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(sbX + i * segW, sbY + 2, segW, 6);
   }
-  ctx.font = 'bold 11px sans-serif';
+  ctx.font = 'bold 10.5px sans-serif';
   ctx.fillStyle = '#0f172a';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'bottom';
-  ctx.fillText('0', sbX, sbY + 1);
+  ctx.fillText('0', sbX, sbY);
   ctx.textAlign = 'center';
-  ctx.fillText(String(Math.round(barMeters / 2)), sbX + barPx / 2, sbY + 1);
+  ctx.fillText(String(Math.round(barMeters / 2)), sbX + barPx / 2, sbY);
   ctx.textAlign = 'left';
-  ctx.fillText(`${barMeters} m`, sbX + barPx - 6, sbY + 1);
+  ctx.fillText(`${barMeters} m`, sbX + barPx + 6, sbY + 8);
   ctx.restore();
 
-  // Layer 7C: Top-right rotated Compass Rose (U, S, T, B)
-  const compX = width - 62;
-  const compY = 62;
+  // Layer 7C: Top-Right rotated Compass Rose (U, S, T, B) inside top white margin
+  const compX = width - 48;
+  const compY = 40;
   ctx.save();
   ctx.beginPath();
-  ctx.arc(compX, compY, 44, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+  ctx.arc(compX, compY, 31, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
   ctx.fill();
   ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 1.6;
   ctx.stroke();
 
   const theta = rad;
-  const rNeedle = 22;
-  const rBase = 6;
+  const rNeedle = 16;
+  const rBase = 4.5;
   const perp = theta + Math.PI / 2;
   const ux = compX + Math.sin(theta) * rNeedle;
   const uy = compY - Math.cos(theta) * rNeedle;
@@ -800,7 +1089,6 @@ async function renderCogSketchMapCanvas(
   const w2x = compX - Math.sin(perp) * rBase;
   const w2y = compY + Math.cos(perp) * rBase;
 
-  // Crimson North needle
   ctx.beginPath();
   ctx.moveTo(w1x, w1y);
   ctx.lineTo(w2x, w2y);
@@ -809,7 +1097,6 @@ async function renderCogSketchMapCanvas(
   ctx.fillStyle = '#b91c1c';
   ctx.fill();
 
-  // Slate South needle
   ctx.beginPath();
   ctx.moveTo(w1x, w1y);
   ctx.lineTo(w2x, w2y);
@@ -818,12 +1105,11 @@ async function renderCogSketchMapCanvas(
   ctx.fillStyle = '#64748b';
   ctx.fill();
 
-  // U, S, T, B labels
-  ctx.font = 'bold 13px sans-serif';
+  ctx.font = 'bold 11px sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#0f172a';
-  const lDist = 33;
+  const lDist = 23.5;
   ctx.fillText('U', compX + Math.sin(theta) * lDist, compY - Math.cos(theta) * lDist);
   ctx.fillText('S', compX - Math.sin(theta) * lDist, compY + Math.cos(theta) * lDist);
   ctx.fillText('T', compX + Math.sin(perp) * lDist, compY - Math.cos(perp) * lDist);
@@ -832,7 +1118,7 @@ async function renderCogSketchMapCanvas(
 
   try {
     return {
-      dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+      dataUrl: canvas.toDataURL('image/jpeg', 0.93),
       cogWanted,
       cogLoaded: Boolean(cogCanvas),
       esriLoaded: hasEsriBg
@@ -1598,7 +1884,7 @@ export async function renderBangkinangPetapahanPDF(params: BangkinangRenderParam
   }
   doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.3);
-  doc.setFillColor(248, 250, 252);
+  doc.setFillColor(255, 255, 255);
   doc.rect(mapX, mapY, mapW, mapH, 'FD');
 
   if (mapDataUrl) {
