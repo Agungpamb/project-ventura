@@ -1815,15 +1815,16 @@ export async function generateInventoryPDF(
     align: 'center',
     color: darkSlate
   });
-  drawFittedSingleLine(effectiveProjectTitle, 105, 41, contentWidth, {
+  drawFittedCellText(effectiveProjectTitle, 105, 38.2, 7.6, contentWidth, {
     fontSize: 10,
-    minFontSize: 7,
+    minFontSize: 6.2,
     fontStyle: 'bold',
     align: 'center',
-    color: darkSlate
+    color: darkSlate,
+    allowTwoLines: true
   });
 
-  let y = 47;
+  let y = 48;
 
   // --- SECTION I: DATA JARINGAN TRANSMISI ---
   doc.setFont('helvetica', 'bold');

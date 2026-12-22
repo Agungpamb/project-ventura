@@ -393,10 +393,10 @@ export default function ProjectPdfConfigModal({
               <p className="text-[11px] text-slate-300 leading-relaxed">
                 Judul Formulir Inventarisasi PDF, Peta Bidang Tanah, dan Daftar Nominatif otomatis menyesuaikan Desa/Kelurahan bidang:
                 <span className="block mt-1 font-mono text-[10px] text-emerald-300">
-                  • Desa/Kelurahan <strong>Kebraon</strong> → <strong>REKONFIGURASI LLG 150 kV KEBRAON</strong>
+                  • Desa/Kelurahan <strong>Kebraon</strong> → <strong>REKONFIGURASI LLG KEBRAON (SUTT 150 KV WARU - SAWAHAN MENJADI SAWAHAN - RUNGKUT)</strong>
                 </span>
                 <span className="block font-mono text-[10px] text-emerald-300">
-                  • Desa/Kelurahan <strong>Kesamben Wetan</strong> → <strong>LLG 150 kV KRIAN</strong>
+                  • Desa/Kelurahan <strong>Kesamben Wetan</strong> → <strong>REKONFIGURASI LLG KRIAN (SUTT 150 KV KRIAN - DRIYOREJO/BABADAN DENGAN SUTT 150 KV EX-KRIAN - SAWAHAN)</strong>
                 </span>
               </p>
             </div>

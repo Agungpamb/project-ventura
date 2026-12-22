@@ -2,8 +2,8 @@
  * Special per-Desa project title auto-detection helper.
  *
  * Specifically for the combined working folder "KONFIGURASI LLG KEBRAON DAN LLG DRIYOREJO":
- * - Desa/Kelurahan Kebraon        -> "REKONFIGURASI LLG 150 kV KEBRAON"
- * - Desa/Kelurahan Kesamben Wetan -> "LLG 150 kV KRIAN"
+ * - Desa/Kelurahan Kebraon        -> "REKONFIGURASI LLG KEBRAON (SUTT 150 KV WARU - SAWAHAN MENJADI SAWAHAN - RUNGKUT)"
+ * - Desa/Kelurahan Kesamben Wetan -> "REKONFIGURASI LLG KRIAN (SUTT 150 KV KRIAN - DRIYOREJO/BABADAN DENGAN SUTT 150 KV EX-KRIAN - SAWAHAN)"
  *
  * Applies automatically across Formulir Inventarisasi PDF, Peta Bidang Tanah,
  * and Daftar Nominatif (screen, print, and Excel export) without splitting the workspace.
@@ -76,7 +76,7 @@ export function resolveProjectTitleByDesa(
 
   if (normDesa.includes('KEBRAON')) {
     return {
-      title: 'REKONFIGURASI LLG 150 kV KEBRAON',
+      title: 'REKONFIGURASI LLG KEBRAON (SUTT 150 KV WARU - SAWAHAN MENJADI SAWAHAN - RUNGKUT)',
       isAutoSplit: true,
       matchedDesaRule: 'Kebraon'
     };
@@ -84,7 +84,7 @@ export function resolveProjectTitleByDesa(
 
   if (normDesa.includes('KESAMBEN WETAN') || compactDesa.includes('KESAMBENWETAN')) {
     return {
-      title: 'LLG 150 kV KRIAN',
+      title: 'REKONFIGURASI LLG KRIAN (SUTT 150 KV KRIAN - DRIYOREJO/BABADAN DENGAN SUTT 150 KV EX-KRIAN - SAWAHAN)',
       isAutoSplit: true,
       matchedDesaRule: 'Kesamben Wetan'
     };
