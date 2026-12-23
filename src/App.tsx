@@ -6639,6 +6639,12 @@ export default function App() {
                     }
                     accessToken={token}
                     onRequestGoogleAuth={handleRefreshGoogleAuth}
+                    onRefreshSupabaseGeo={async () => {
+                      const activeProj = projects.find(p => p.id === activeProjectId);
+                      if (activeProj) {
+                        await syncSupabaseLayersForProject(activeProj, { force: true, silent: true });
+                      }
+                    }}
                     onSwitchProject={(newId) => {
                       setActiveProjectId(newId);
                       localStorage.setItem('project_ventura_active_project_id', newId);

@@ -333,6 +333,48 @@ export async function fetchSupabasePostgisGeoJSONLayer(params: {
   }
 }
 
+export async function syncPostgisNamaFinal(params: {
+  supabaseUrl?: string;
+  publishableKey?: string;
+  tableName: string;
+  updates: Array<{ id: number; namafinal: string }>;
+  timeoutMs?: number;
+}): Promise<{ updated_count: number; table_name?: string; target_column?: string }> {
+  const {
+    supabaseUrl = DEFAULT_SUPABASE_URL,
+    publishableKey = DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+    tableName,
+    updates,
+    timeoutMs = 20000,
+  } = params;
+
+  const cleanUrl = supabaseUrl.trim().replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(`${cleanUrl}/rest/v1/rpc/sync_postgis_namafinal`, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(publishableKey),
+      body: JSON.stringify({
+        layer_name: tableName,
+        updates,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Supabase RPC sync_postgis_namafinal gagal (${resp.status}): ${errText || resp.statusText}`);
+    }
+
+    const resJson = await resp.json();
+    return resJson || { updated_count: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function loadSupabaseConfigOnce(projectId: string): Promise<SupabaseProjectGeoConfig | null> {
   try {
     const snap = await getDoc(doc(db, FIRESTORE_COLLECTION, FIRESTORE_DOC_ID));

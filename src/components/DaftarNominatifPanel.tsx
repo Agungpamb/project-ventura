@@ -46,6 +46,7 @@ interface DaftarNominatifPanelProps {
   uploadsFolderId?: string;
   accessToken?: string | null;
   onRequestGoogleAuth?: () => Promise<string | null>;
+  onRefreshSupabaseGeo?: () => Promise<void>;
   onSwitchProject?: (newId: string) => void;
   onNavigateToInput?: (record: LandRecord) => void;
   onUpdateRecord?: (updatedRecord: LandRecord) => Promise<void>;
@@ -65,6 +66,7 @@ export default function DaftarNominatifPanel({
   uploadsFolderId,
   accessToken,
   onRequestGoogleAuth,
+  onRefreshSupabaseGeo,
   onSwitchProject,
   onNavigateToInput,
   onUpdateRecord,
@@ -1270,16 +1272,16 @@ export default function DaftarNominatifPanel({
               </button>
             )}
 
-            {/* Tombol Khusus Admin: Samakan Luas Tanah Danom Mengacu Langsung ke Geometri Peta */}
+            {/* Tombol Khusus Admin: Sinkronisasi 2 Arah Peta PostGIS <-> Danom */}
             {role === 'ADMIN' && (
               <button
                 type="button"
                 onClick={() => setIsSyncMapAreaModalOpen(true)}
                 className="px-3.5 py-2 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-teal-600/20 border border-teal-400/35 flex items-center gap-2 cursor-pointer"
-                title="Khusus Admin: Samakan nilai LUAS bidang di Daftar Nominatif mengacu langsung pada luas poligon peta (data peta yang belum masuk Danom diabaikan)"
+                title="Khusus Admin: Inject bidang baru dari peta PostGIS (centang dulu + auto-hitung luas), suntik nama update Danom ke PostGIS namafinal, & samakan luas dari peta"
               >
                 <Layers className="w-4 h-4 text-white-keep" />
-                <span>Sesuaikan Luas dari Peta</span>
+                <span>Sinkron Peta ↔ Danom</span>
               </button>
             )}
 
@@ -3487,7 +3489,7 @@ export default function DaftarNominatifPanel({
         />
       )}
 
-      {/* MODAL SESUAIKAN LUAS DANOM DARI POLIGON PETA (KHUSUS ADMIN) */}
+      {/* MODAL SINKRONISASI 2 ARAH PETA POSTGIS <-> DANOM (KHUSUS ADMIN) */}
       {role === 'ADMIN' && isSyncMapAreaModalOpen && (
         <SyncMapAreaModal
           isOpen={isSyncMapAreaModalOpen}
@@ -3496,6 +3498,7 @@ export default function DaftarNominatifPanel({
           loadedGeoJSONs={loadedGeoJSONs}
           activeProjectName={activeProjectName}
           initialDesa={selectedDesa && selectedDesa !== '__ALL__' ? selectedDesa : '__ALL__'}
+          onRefreshSupabaseGeo={onRefreshSupabaseGeo}
           onSaveUpdatedRecords={async (newRecords, logSummary) => {
             if (onBatchUpdateRecords) {
               await onBatchUpdateRecords(newRecords, logSummary);
