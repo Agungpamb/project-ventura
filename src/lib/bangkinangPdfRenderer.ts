@@ -132,8 +132,8 @@ function formatLuasValue(raw?: string | null): string {
   if (!s) return '';
   const num = parseFloat(s.replace(',', '.'));
   if (isNaN(num)) return s;
-  // Format with up to 2 decimal digits if fractional, e.g. 889.93 or 354
-  return Number.isInteger(num) ? String(num) : num.toFixed(2);
+  // Format Bangkinang selalu 2 digit setelah koma (mis. 889.93 atau 354.00)
+  return num.toFixed(2);
 }
 
 function vertexIndexToLetter(index: number): string {
@@ -800,7 +800,7 @@ async function renderCogSketchMapCanvas(
   const formatAreaFallback = (rawArea: any): string => {
     const num = parseFloat(String(rawArea ?? '').replace(/[^\d.,-]/g, '').replace(',', '.'));
     if (!Number.isFinite(num) || num <= 0) return '-';
-    return `${Number.isInteger(num) ? String(num) : num.toFixed(2)}m²`;
+    return `${num.toFixed(2)}m²`;
   };
 
   const seenCalloutFeats = new Set<any>();
@@ -859,7 +859,7 @@ async function renderCogSketchMapCanvas(
         nama: sanitizePdfText(record.NAMA).toUpperCase() || '-',
         luasTanah: formatAreaFallback(record.LUAS),
         luasBangunan: totalBldArea > 0
-          ? `${Number.isInteger(totalBldArea) ? String(totalBldArea) : totalBldArea.toFixed(2)}m²`
+          ? `${totalBldArea.toFixed(2)}m²`
           : '',
         isActive: true
       });

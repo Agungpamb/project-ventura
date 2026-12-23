@@ -961,7 +961,7 @@ async function resolveMatchedGeoForPdf(
         const formatAreaM2 = (rawArea: any): string => {
           const num = parseFloat(String(rawArea ?? '').replace(/[^\d.,-]/g, '').replace(',', '.'));
           if (!Number.isFinite(num) || num <= 0) return '-';
-          return `${Number.isInteger(num) ? String(num) : num.toFixed(2)}m²`;
+          return `${num.toFixed(2)}m²`;
         };
         const computeBuildingAreaM2 = (rec?: LandRecord, featProps?: any): string => {
           let total = 0;
@@ -983,7 +983,7 @@ async function resolveMatchedGeoForPdf(
             const num = parseFloat(String(rawBld || '').replace(/[^\d.,-]/g, '').replace(',', '.'));
             if (Number.isFinite(num) && num > 0) total = num;
           }
-          return total > 0 ? `${Number.isInteger(total) ? String(total) : total.toFixed(2)}m²` : '';
+          return total > 0 ? `${total.toFixed(2)}m²` : '';
         };
         const recPool = Array.isArray(allRecords) ? allRecords : [];
         const findDbRecordForFeature = (f: any): LandRecord | undefined => {

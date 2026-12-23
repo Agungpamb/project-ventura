@@ -13,6 +13,7 @@ import QuickParcelPickerModal from './QuickParcelPickerModal';
 import DeleteParcelModal from './DeleteParcelModal';
 import DriveFolderSyncModal from './DriveFolderSyncModal';
 import ReverseDriveLinkModal from './ReverseDriveLinkModal';
+import SyncMapAreaModal from './SyncMapAreaModal';
 import InventoryFormExportModal from './InventoryFormExportModal';
 import BatchInventoryExportModal from './BatchInventoryExportModal';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
@@ -101,6 +102,14 @@ export default function DaftarNominatifPanel({
     [inventoryPdfConfig, activeProjectName]
   );
 
+  // Format angka luasan Bangkinang: selalu tampilkan 2 digit setelah koma (mis. 486.00 atau 486.14)
+  const formatBangkinangLuas = (raw?: string | number | null): string => {
+    const s = String(raw ?? '').trim();
+    if (!s) return '0.00';
+    const num = parseFloat(s.replace(',', '.'));
+    return Number.isFinite(num) ? num.toFixed(2) : s;
+  };
+
   // Exact pixel geometry for frozen columns (PILIH -> NO -> SPAN -> NO BIDANG -> PIHAK -> IDENTITAS PEMILIK)
   const FREEZE_COLS = {
     pilih: { width: 48, left: 0 },
@@ -158,6 +167,7 @@ export default function DaftarNominatifPanel({
   const [isBatchFormModalOpen, setIsBatchFormModalOpen] = useState<boolean>(false);
   const [isDriveSyncModalOpen, setIsDriveSyncModalOpen] = useState<boolean>(false);
   const [isReverseSyncModalOpen, setIsReverseSyncModalOpen] = useState<boolean>(false);
+  const [isSyncMapAreaModalOpen, setIsSyncMapAreaModalOpen] = useState<boolean>(false);
   const [driveSyncInitialSelectedCodes, setDriveSyncInitialSelectedCodes] = useState<string[] | undefined>(undefined);
   const [driveSyncOpenMovePanel, setDriveSyncOpenMovePanel] = useState<boolean>(false);
 
@@ -1260,6 +1270,19 @@ export default function DaftarNominatifPanel({
               </button>
             )}
 
+            {/* Tombol Khusus Admin: Samakan Luas Tanah Danom Mengacu Langsung ke Geometri Peta */}
+            {role === 'ADMIN' && (
+              <button
+                type="button"
+                onClick={() => setIsSyncMapAreaModalOpen(true)}
+                className="px-3.5 py-2 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-teal-600/20 border border-teal-400/35 flex items-center gap-2 cursor-pointer"
+                title="Khusus Admin: Samakan nilai LUAS bidang di Daftar Nominatif mengacu langsung pada luas poligon peta (data peta yang belum masuk Danom diabaikan)"
+              >
+                <Layers className="w-4 h-4 text-white-keep" />
+                <span>Sesuaikan Luas dari Peta</span>
+              </button>
+            )}
+
             {/* Tombol Gabung Bidang (Merge) */}
             <button
               onClick={() => {
@@ -1477,7 +1500,9 @@ export default function DaftarNominatifPanel({
                   Total Bidang: {filteredRecords.length}
                 </span>
                 <span className="px-2.5 py-1 bg-purple-500/10 text-purple-300 border border-purple-500/20 rounded-lg text-[11px] font-bold">
-                  Total Luas: {Math.round(totalLuas * 100) / 100} m²
+                  Total Luas: {isBangkinangNominatif
+                    ? totalLuas.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                    : Math.round(totalLuas * 100) / 100} m²
                 </span>
               </>
             )}
@@ -1742,7 +1767,11 @@ export default function DaftarNominatifPanel({
                         </div>
                         <div>
                           <span className="text-slate-500 block text-[10px]">Total Luas</span>
-                          <span className="font-bold text-slate-200 font-mono">{Math.round(stat?.totalLuas || 0).toLocaleString('id-ID')} m²</span>
+                          <span className="font-bold text-slate-200 font-mono">
+                            {isBangkinangNominatif
+                              ? (stat?.totalLuas || 0).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                              : Math.round(stat?.totalLuas || 0).toLocaleString('id-ID')} m²
+                          </span>
                         </div>
                       </div>
 
@@ -2181,7 +2210,7 @@ export default function DaftarNominatifPanel({
                                   rowSpan={totalParcelRows}
                                   className="py-2 px-2 border-r border-b border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono font-bold text-emerald-400 [html.light_&]:!text-slate-950 align-top"
                                 >
-                                  {r.LUAS || '0'}
+                                  {formatBangkinangLuas(r.LUAS)}
                                 </td>
 
                                 {/* Rincian Tanah: Jenis Bukti Kepemilikan */}
@@ -2216,7 +2245,11 @@ export default function DaftarNominatifPanel({
 
                             {/* Luas Bangunan (m2) */}
                             <td className="py-0.5 px-2 border-r border-slate-500/40 [html.light_&]:!border-slate-900 text-center font-mono text-sky-300 [html.light_&]:!text-slate-950 align-top leading-tight">
-                              {currentBuilding?.luas || ''}
+                              {currentBuilding?.luas
+                                ? (/^-?\d+(?:[.,]\d+)?$/.test(String(currentBuilding.luas).trim())
+                                    ? formatBangkinangLuas(currentBuilding.luas)
+                                    : currentBuilding.luas)
+                                : ''}
                             </td>
 
                             {/* Rincian Tanaman: Jenis Tanaman */}
@@ -3446,6 +3479,23 @@ export default function DaftarNominatifPanel({
           initialDesa={selectedDesa && selectedDesa !== '__ALL__' ? selectedDesa : ''}
           initialSpan={selectedSpan && selectedSpan !== '__ALL__' ? selectedSpan : ''}
           onRequestGoogleAuth={onRequestGoogleAuth}
+          onSaveUpdatedRecords={async (newRecords, logSummary) => {
+            if (onBatchUpdateRecords) {
+              await onBatchUpdateRecords(newRecords, logSummary);
+            }
+          }}
+        />
+      )}
+
+      {/* MODAL SESUAIKAN LUAS DANOM DARI POLIGON PETA (KHUSUS ADMIN) */}
+      {role === 'ADMIN' && isSyncMapAreaModalOpen && (
+        <SyncMapAreaModal
+          isOpen={isSyncMapAreaModalOpen}
+          onClose={() => setIsSyncMapAreaModalOpen(false)}
+          records={records}
+          loadedGeoJSONs={loadedGeoJSONs}
+          activeProjectName={activeProjectName}
+          initialDesa={selectedDesa && selectedDesa !== '__ALL__' ? selectedDesa : '__ALL__'}
           onSaveUpdatedRecords={async (newRecords, logSummary) => {
             if (onBatchUpdateRecords) {
               await onBatchUpdateRecords(newRecords, logSummary);

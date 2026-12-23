@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig } from '../types';
 import { calculateGeometryArea } from '../lib/geoUtils';
+import { isBangkinangProjectName } from '../lib/supabaseGeoStorage';
 import {
   CogDriveGridLayer,
   type CogLayerMetadata
@@ -1813,7 +1814,7 @@ export default function ParcelInputPreviewMap({
             if (!dbRec?.LUAS && item.feature?.geometry) {
               try {
                 const a = calculateGeometryArea(item.feature.geometry);
-                if (Number.isFinite(a) && a > 0) fallbackGisArea = `GIS ${a.toFixed(1)}`;
+                if (Number.isFinite(a) && a > 0) fallbackGisArea = `GIS ${a.toFixed(isBangkinangProjectName(activeProjectName) ? 2 : 1)}`;
               } catch {}
             }
 
@@ -2074,7 +2075,7 @@ export default function ParcelInputPreviewMap({
               )}
               {activeGisAreaM2 !== null && (
                 <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono font-bold">
-                  GIS: {activeGisAreaM2.toFixed(1)} m²
+                  GIS: {activeGisAreaM2.toFixed(isBangkinangProjectName(activeProjectName) ? 2 : 1)} m²
                 </span>
               )}
             </div>

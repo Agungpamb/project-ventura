@@ -28,6 +28,7 @@ import {
   type AerialCogConfig
 } from '../lib/aerialCogStorage';
 import { calculateGeometryArea } from '../lib/geoUtils';
+import { isBangkinangProjectName } from '../lib/supabaseGeoStorage';
 
 interface InteractiveMapProps {
   onDeleteRecord?: (record: LandRecord, adjustNextParcels: boolean) => Promise<void>;
@@ -1099,7 +1100,10 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
               const span = getSpanOfBidang(properties, layer) || 'N/A';
               const rot = getRotasiOfBidang(properties, layer);
               const geomAreaSqm = calculateGeometryArea(feature);
-              const roundedGeomArea = geomAreaSqm > 0 ? Math.round(geomAreaSqm) : null;
+              const isBkMap = isBangkinangProjectName(activeProjectName);
+              const formattedGeomArea = geomAreaSqm > 0
+                ? (isBkMap ? (Math.round(geomAreaSqm * 100) / 100) : Math.round(geomAreaSqm))
+                : null;
 
               tooltipText = `
                 <div class="p-1 text-slate-100 font-sans">
@@ -1107,7 +1111,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   <p class="text-[10px]"><span class="text-slate-400">Pemilik:</span> ${owner}</p>
                   <p class="text-[10px]"><span class="text-slate-400">Desa:</span> ${desa}</p>
                   <p class="text-[10px]"><span class="text-slate-400">Span:</span> ${span}</p>
-                  ${roundedGeomArea !== null ? `<p class="text-[10px]"><span class="text-slate-400">Luas:</span> ${roundedGeomArea.toLocaleString('id-ID', { maximumFractionDigits: 0 })} m&sup2;</p>` : ''}
+                  ${formattedGeomArea !== null ? `<p class="text-[10px]"><span class="text-slate-400">Luas:</span> ${isBkMap ? formattedGeomArea.toFixed(2) : formattedGeomArea.toLocaleString('id-ID', { maximumFractionDigits: 0 })} m&sup2;</p>` : ''}
                   ${rot !== 0 ? `<p class="text-[10px]"><span class="text-amber-300 font-semibold">Rotasi:</span> ${rot}°</p>` : ''}
                 </div>
               `;
@@ -1119,7 +1123,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                   L.DomEvent.stopPropagation(e);
                 }
                 setSelectedFeatureProps(properties);
-                setSelectedGeomArea(roundedGeomArea);
+                setSelectedGeomArea(formattedGeomArea);
 
                 // Determine coordinates of the clicked feature (centroid / point)
                 let coords: { lat: number; lng: number } | null = null;
@@ -1282,7 +1286,12 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
     });
 
     if (selectedRecord) {
-      setSelectedGeomArea(matchedGeomAreaSum > 0 ? Math.round(matchedGeomAreaSum) : null);
+      const isBk = isBangkinangProjectName(activeProjectName);
+      setSelectedGeomArea(
+        matchedGeomAreaSum > 0
+          ? (isBk ? Math.round(matchedGeomAreaSum * 100) / 100 : Math.round(matchedGeomAreaSum))
+          : null
+      );
     }
 
     // Fallback: search-based coordinate fetching from Nominatim if no GeoJSON match is loaded
@@ -1305,7 +1314,7 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
     return () => {
       isCancelled = true;
     };
-  }, [selectedRecord, loadedGeoJSONs]);
+  }, [selectedRecord, loadedGeoJSONs, activeProjectName]);
 
   // Center on map helper
   const handleSelectRecord = (record: LandRecord) => {
@@ -1702,7 +1711,9 @@ export default function InteractiveMap({ records, role, activeProjectName, activ
                     </p>
                     {selectedGeomArea !== null && (
                       <p className="text-[10px] text-amber-300 font-semibold">
-                        Luas Polygon: {selectedGeomArea.toLocaleString('id-ID', { maximumFractionDigits: 0 })} m²
+                        Luas Polygon: {isBangkinangProjectName(activeProjectName)
+                          ? selectedGeomArea.toFixed(2)
+                          : selectedGeomArea.toLocaleString('id-ID', { maximumFractionDigits: 0 })} m²
                       </p>
                     )}
                     {selectedCoordinates && (

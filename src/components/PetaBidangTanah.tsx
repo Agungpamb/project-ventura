@@ -12,6 +12,7 @@ import {
 import DeleteParcelModal from "./DeleteParcelModal";
 import type { LandRecord } from '../types';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
+import { isBangkinangProjectName } from '../lib/supabaseGeoStorage';
 import {
   CogDriveGridLayer,
   COG_CRS_OVERRIDE_OPTIONS,
@@ -2780,6 +2781,7 @@ export default function PetaBidangTanah({
   }, [scaleDenominator]);
 
   // Flatten parcel + building rows for the bottom-left compact table (auto-flows into multiple columns if > 11 rows)
+  const isBangkinang = isBangkinangProjectName(activeProjectName);
   const parcelTableBlocks = useMemo(() => {
     const allRows: {
       key: string;
@@ -2794,7 +2796,9 @@ export default function PetaBidangTanah({
     filteredRecords.forEach((r, i) => {
       const parentNoBid = r.NOBID || String(i + 1);
       const rawLuas = parseFloat(String(r.LUAS || '0').replace(',', '.'));
-      const luasRounded = Number.isFinite(rawLuas) && rawLuas > 0 ? String(Math.round(rawLuas)) : '';
+      const luasFormatted = Number.isFinite(rawLuas) && rawLuas > 0
+        ? (isBangkinang ? rawLuas.toFixed(2) : String(Math.round(rawLuas)))
+        : '';
       const rawPenutup = (r.PENUTUP_LAHAN || '').trim();
       const penutupDisplay = rawPenutup && rawPenutup !== '-' ? rawPenutup.toUpperCase() : '';
       allRows.push({
@@ -2802,7 +2806,7 @@ export default function PetaBidangTanah({
         noBidang: parentNoBid,
         pihak: (r.NAMA || '').trim().toUpperCase(),
         obyek: penutupDisplay,
-        luasInt: luasRounded,
+        luasInt: luasFormatted,
         record: r,
         isBuilding: false
       });
@@ -2810,14 +2814,18 @@ export default function PetaBidangTanah({
       const buildings = getRecordBuildings(r);
       buildings.forEach((b, bIdx) => {
         const letter = String.fromCharCode(97 + bIdx);
-        const rawBLuas = parseFloat(String(b.luas || '0').replace(',', '.'));
-        const bLuasRounded = Number.isFinite(rawBLuas) && rawBLuas > 0 ? String(Math.round(rawBLuas)) : '';
+        const rawBLuasStr = String(b.luas || '').trim();
+        const isPureNum = /^-?\d+(?:[.,]\d+)?$/.test(rawBLuasStr);
+        const rawBLuas = isPureNum ? parseFloat(rawBLuasStr.replace(',', '.')) : NaN;
+        const bLuasFormatted = Number.isFinite(rawBLuas) && rawBLuas > 0
+          ? (isBangkinang ? rawBLuas.toFixed(2) : String(Math.round(rawBLuas)))
+          : rawBLuasStr;
         allRows.push({
           key: `${r.ID_UNIK || i}-bld-${bIdx}`,
           noBidang: `${parentNoBid}${letter}`,
           pihak: '',
           obyek: b.bentuk,
-          luasInt: bLuasRounded,
+          luasInt: bLuasFormatted,
           record: r,
           isBuilding: true
         });
@@ -2848,7 +2856,7 @@ export default function PetaBidangTanah({
       blocks.push(currentCol);
     }
     return blocks;
-  }, [filteredRecords]);
+  }, [filteredRecords, isBangkinang]);
 
   // All available (Desa, Span) combinations across project for Batch Export
   const allBatchSpanPairs = useMemo(() => {
@@ -3770,7 +3778,9 @@ export default function PetaBidangTanah({
                 </span>
                 {selectedFeature.record?.LUAS && (
                   <span className="text-[10px] text-slate-300 bg-slate-800 px-1.5 py-0.5 rounded">
-                    Luas: {Math.round(parseFloat(String(selectedFeature.record.LUAS).replace(',', '.')) || 0)} m²
+                    Luas: {isBangkinang
+                      ? (parseFloat(String(selectedFeature.record.LUAS).replace(',', '.')) || 0).toFixed(2)
+                      : Math.round(parseFloat(String(selectedFeature.record.LUAS).replace(',', '.')) || 0)} m²
                   </span>
                 )}
               </div>

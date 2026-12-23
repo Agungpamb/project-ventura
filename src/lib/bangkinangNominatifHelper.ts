@@ -346,7 +346,10 @@ export function exportBangkinangNominatifExcel(opts: ExportBangkinangNominatifOp
     parcelBlocks.push({ startRow, endRow, jumlahRow });
 
     const luasTanahNum = parseFloat((r.LUAS || '0').toString().replace(',', '.'));
-    const luasTanahVal: string | number = !isNaN(luasTanahNum) && (r.LUAS || '').trim() !== '' ? luasTanahNum : (r.LUAS || '');
+    const luasTanahVal: string | number =
+      !isNaN(luasTanahNum) && (r.LUAS || '').trim() !== ''
+        ? Math.round(luasTanahNum * 100) / 100
+        : (r.LUAS || '');
 
     let totalPlantsParcel = 0;
     activePlants.forEach(p => {
@@ -381,8 +384,9 @@ export function exportBangkinangNominatifExcel(opts: ExportBangkinangNominatifOp
       if (building) {
         row[9] = getBangkinangBuildingLabel(building);
         const bLuasRaw = (building.luas || '').trim();
-        const bLuasNum = bLuasRaw ? parseFloat(bLuasRaw.replace(',', '.')) : NaN;
-        row[10] = bLuasRaw ? (!isNaN(bLuasNum) ? bLuasNum : bLuasRaw) : '';
+        const isPureNum = /^-?\d+(?:[.,]\d+)?$/.test(bLuasRaw);
+        const bLuasNum = isPureNum ? parseFloat(bLuasRaw.replace(',', '.')) : NaN;
+        row[10] = bLuasRaw ? (!isNaN(bLuasNum) ? Math.round(bLuasNum * 100) / 100 : bLuasRaw) : '';
       }
 
       if (isJumlahRow) {
@@ -545,6 +549,7 @@ export function exportBangkinangNominatifExcel(opts: ExportBangkinangNominatifOp
             bold: (isJumlah && isTanamanCol),
             color: { rgb: '000000' }
           },
+          ...((c === 7 || c === 10) && typeof ws[ref].v === 'number' ? { numFmt: '0.00' } : {}),
           alignment: {
             horizontal: hAlign,
             vertical: vAlign,
@@ -673,7 +678,11 @@ export function exportBangkinangNominatifCSV(opts: ExportBangkinangNominatifOpti
         isFirst ? (r.NOBID || '-') : '',
         idItem ? `${idItem.label} : ${idItem.value}` : '',
         isFirst ? (r.PENUTUP_LAHAN || '-') : '',
-        isFirst ? (r.LUAS || '0') : '',
+        isFirst ? (() => {
+          const s = (r.LUAS || '').trim();
+          const n = parseFloat(s.replace(',', '.'));
+          return s && Number.isFinite(n) ? n.toFixed(2) : (r.LUAS || '0.00');
+        })() : '',
         isFirst ? buktiStr : '',
         building ? getBangkinangBuildingLabel(building) : '',
         building?.luas || '',
