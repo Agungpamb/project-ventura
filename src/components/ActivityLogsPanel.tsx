@@ -5,15 +5,26 @@ import {
 import { db } from '../lib/firebase';
 import { 
   Clock, Search, User, FileText, CheckCircle2, AlertTriangle, 
-  MapPin, RefreshCw, Calendar, ArrowUpDown, ChevronDown, ListFilter, Trash2,
-  ShieldCheck, ShieldAlert, Database, Layers, GitCompare
+  RefreshCw, Calendar, ArrowUpDown, ListFilter,
+  ShieldCheck, ShieldAlert, Database, GitCompare, FileSpreadsheet, ExternalLink, Loader2
 } from 'lucide-react';
 import { type DataIntegrityLog, type ActivityLog } from '../types';
-import { getLocalActivityLogs, getLocalIntegrityLogs } from '../lib/activityStorage';
+import {
+  getLocalActivityLogs,
+  getLocalIntegrityLogs,
+  fetchAllProjectActivityLogs
+} from '../lib/activityStorage';
+import {
+  ACTIVITY_LOG_SHEET_TAB_NAME,
+  syncActivityLogsToGoogleSheet
+} from '../lib/googleApi';
 
 interface ActivityLogsPanelProps {
   activeProjectId: string;
-  projects: { id: string; name: string }[];
+  activeSpreadsheetId?: string;
+  projects: { id: string; name: string; spreadsheetId?: string }[];
+  accessToken?: string | null;
+  onRequestGoogleAuth?: () => Promise<string | null>;
   latestIntegrityLog?: DataIntegrityLog | null;
   onForceSyncMaster?: () => void;
   onOpenDiffModal?: () => void;
@@ -22,7 +33,10 @@ interface ActivityLogsPanelProps {
 
 export default function ActivityLogsPanel({ 
   activeProjectId, 
+  activeSpreadsheetId,
   projects,
+  accessToken,
+  onRequestGoogleAuth,
   latestIntegrityLog,
   onForceSyncMaster,
   onOpenDiffModal,
@@ -40,6 +54,13 @@ export default function ActivityLogsPanel({
   const [operatorFilter, setOperatorFilter] = useState<string>('ALL');
   const [actionFilter, setActionFilter] = useState<string>('ALL');
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
+  const [isLoadingFullHistory, setIsLoadingFullHistory] = useState<boolean>(false);
+  const [isSyncingToSheets, setIsSyncingToSheets] = useState<boolean>(false);
+  const [sheetSyncFeedback, setSheetSyncFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    sheetUrl?: string;
+  } | null>(null);
 
   // Real-time subscribe to activity logs and integrity logs with local fallback
   useEffect(() => {
@@ -202,6 +223,130 @@ export default function ActivityLogsPanel({
           : a.timestamp - b.timestamp;
       });
   }, [logs, projectFilter, activeProjectId, operatorFilter, actionFilter, searchQuery, sortOrder]);
+
+  const resolvedTargetProjectId = useMemo(() => {
+    if (projectFilter === 'active') return activeProjectId;
+    if (projectFilter === 'all') return 'ALL';
+    return projectFilter;
+  }, [projectFilter, activeProjectId]);
+
+  const resolvedTargetProject = useMemo(() => {
+    if (resolvedTargetProjectId === 'ALL') return null;
+    return projects.find(p => p.id === resolvedTargetProjectId) || null;
+  }, [projects, resolvedTargetProjectId]);
+
+  const resolvedSpreadsheetId = useMemo(() => {
+    if (resolvedTargetProjectId === 'ALL') return '';
+    if (resolvedTargetProject?.spreadsheetId && resolvedTargetProject.spreadsheetId !== 'guest_bypass') {
+      return resolvedTargetProject.spreadsheetId;
+    }
+    if (resolvedTargetProjectId === activeProjectId && activeSpreadsheetId && activeSpreadsheetId !== 'guest_bypass') {
+      return activeSpreadsheetId;
+    }
+    return '';
+  }, [resolvedTargetProjectId, resolvedTargetProject, activeProjectId, activeSpreadsheetId]);
+
+  // Muat seluruh histori proyek langsung dari Firestore (tidak terpotong limit 250 global)
+  const handleLoadFullHistory = async () => {
+    if (isLoadingFullHistory) return;
+    setIsLoadingFullHistory(true);
+    setSheetSyncFeedback(null);
+    try {
+      const fullLogs = await fetchAllProjectActivityLogs(resolvedTargetProjectId, 5000);
+      setLogs((prev) => {
+        const merged = [...prev];
+        fullLogs.forEach((item) => {
+          if (!merged.some(m => m.id === item.id)) {
+            merged.push(item);
+          }
+        });
+        merged.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        return merged;
+      });
+      setSheetSyncFeedback({
+        type: 'success',
+        text: `Berhasil memuat total ${fullLogs.length} riwayat log dari Firestore untuk ${
+          resolvedTargetProjectId === 'ALL' ? 'Semua Proyek' : (resolvedTargetProject?.name || resolvedTargetProjectId)
+        }.`
+      });
+    } catch (err: any) {
+      setSheetSyncFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal memuat seluruh histori log dari Firestore.'
+      });
+    } finally {
+      setIsLoadingFullHistory(false);
+    }
+  };
+
+  // Opsi B: Sync On-Demand seluruh log proyek ke tab LOG_AKTIVITAS di Google Spreadsheet (hemat token)
+  const handleSyncLogsToGoogleSheets = async () => {
+    if (isSyncingToSheets) return;
+    if (resolvedTargetProjectId === 'ALL') {
+      setSheetSyncFeedback({
+        type: 'error',
+        text: 'Pilih "Jalur Aktif Saja" atau salah satu jalur proyek terlebih dahulu (setiap proyek memiliki workbook Google Spreadsheet masing-masing).'
+      });
+      return;
+    }
+    if (!resolvedSpreadsheetId) {
+      setSheetSyncFeedback({
+        type: 'error',
+        text: 'Spreadsheet ID proyek ini belum dikonfigurasi. Atur terlebih dahulu di Manajemen Proyek.'
+      });
+      return;
+    }
+
+    setIsSyncingToSheets(true);
+    setSheetSyncFeedback(null);
+    try {
+      let validToken =
+        accessToken && accessToken !== 'GUEST_BYPASS' && accessToken !== 'IFRAME_OPERATOR_BYPASS'
+          ? accessToken
+          : null;
+
+      if (!validToken && onRequestGoogleAuth) {
+        validToken = await onRequestGoogleAuth();
+      }
+      if (!validToken || validToken === 'GUEST_BYPASS' || validToken === 'IFRAME_OPERATOR_BYPASS') {
+        throw new Error('Koneksi Google belum aktif. Silakan izinkan akses Google terlebih dahulu untuk menulis ke Spreadsheet.');
+      }
+
+      // Tarik seluruh histori log proyek dari Firestore + cache lokal agar tidak ada yang terlewat batas 250 UI
+      const projectLogs = await fetchAllProjectActivityLogs(resolvedTargetProjectId, 5000);
+      if (projectLogs.length === 0) {
+        setSheetSyncFeedback({
+          type: 'success',
+          text: `Belum ada log aktivitas untuk proyek "${resolvedTargetProject?.name || resolvedTargetProjectId}".`
+        });
+        return;
+      }
+
+      const res = await syncActivityLogsToGoogleSheet({
+        accessToken: validToken,
+        spreadsheetId: resolvedSpreadsheetId,
+        logs: projectLogs,
+        fallbackProjectName: resolvedTargetProject?.name || ''
+      });
+
+      const sheetUrl = `https://docs.google.com/spreadsheets/d/${resolvedSpreadsheetId}`;
+      setSheetSyncFeedback({
+        type: 'success',
+        text:
+          res.appendedCount > 0
+            ? `Berhasil sync ${res.appendedCount} log baru ke tab "${ACTIVITY_LOG_SHEET_TAB_NAME}" Google Sheets (${res.skippedCount} log lama sudah ada / dilewati). Total baris log di Sheets: ${res.totalSheetRows}.`
+            : `Semua ${res.skippedCount} log proyek ini sudah tersinkron di tab "${ACTIVITY_LOG_SHEET_TAB_NAME}" Google Sheets (tidak ada log baru yang tertinggal).`,
+        sheetUrl
+      });
+    } catch (err: any) {
+      setSheetSyncFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal menyinkronkan log aktivitas ke Google Spreadsheet.'
+      });
+    } finally {
+      setIsSyncingToSheets(false);
+    }
+  };
 
   // Format date helper
   const formatLogDate = (timestamp: number) => {
@@ -551,6 +696,75 @@ export default function ActivityLogsPanel({
                 Urutan: {sortOrder === 'desc' ? 'Terbaru' : 'Terlama'}
               </button>
             </div>
+
+            {/* Opsi B Action Bar: Load Full Firestore History + Sync On-Demand ke Google Sheets */}
+            <div className="pt-3 border-t border-white/10 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="text-[11px] text-slate-400 leading-relaxed">
+                Menampilkan real-time <strong className="text-slate-200">250 log global terakhir</strong> (data lama tetap aman permanen di Firestore). Klik tombol di kanan bila ingin memuat histori penuh proyek atau mem-backup semua log ke tab <code className="text-amber-300 font-mono">{ACTIVITY_LOG_SHEET_TAB_NAME}</code> Spreadsheet.
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleLoadFullHistory}
+                  disabled={isLoadingFullHistory || isSyncingToSheets}
+                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl border border-white/15 flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  title="Tarik hingga 5.000 log proyek langsung dari Firestore (hemat kuota: hanya dijalankan saat diklik)"
+                >
+                  {isLoadingFullHistory ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                  ) : (
+                    <Database className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span>{isLoadingFullHistory ? 'Memuat Histori...' : 'Muat Semua Histori Firestore'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleSyncLogsToGoogleSheets}
+                  disabled={isSyncingToSheets || isLoadingFullHistory}
+                  className="px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-xs font-black rounded-xl shadow-md shadow-emerald-600/20 border border-emerald-400/35 flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                  title="Hemat Token (On-Demand): Sync seluruh log proyek ke tab LOG_AKTIVITAS Google Spreadsheet dengan anti-duplikat"
+                >
+                  {isSyncingToSheets ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isSyncingToSheets ? 'Menyinkronkan ke Sheets...' : `Sync Log ke Sheets (${ACTIVITY_LOG_SHEET_TAB_NAME})`}</span>
+                </button>
+              </div>
+            </div>
+
+            {sheetSyncFeedback && (
+              <div
+                className={`p-3 rounded-xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                  sheetSyncFeedback.type === 'success'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {sheetSyncFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{sheetSyncFeedback.text}</span>
+                </div>
+                {sheetSyncFeedback.sheetUrl && (
+                  <a
+                    href={sheetSyncFeedback.sheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition shrink-0"
+                  >
+                    <span>Buka Spreadsheet</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 3. Log Output */}

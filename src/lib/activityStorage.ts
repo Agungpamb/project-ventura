@@ -1,4 +1,4 @@
-import { collection, addDoc, getDocs, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
+import { collection, addDoc, getDocs, query, orderBy, limit, where } from 'firebase/firestore';
 import { db } from './firebase';
 import { type ActivityLog, type DataIntegrityLog } from '../types';
 
@@ -59,6 +59,54 @@ export async function saveActivityLog(log: Omit<ActivityLog, 'id'>): Promise<Act
   }
 
   return newLog;
+}
+
+export async function fetchAllProjectActivityLogs(
+  projectId: string | 'ALL',
+  maxLimit: number = 5000
+): Promise<ActivityLog[]> {
+  const logsRef = collection(db, 'activity_logs');
+  const q =
+    projectId && projectId !== 'ALL'
+      ? query(logsRef, where('projectId', '==', projectId), limit(maxLimit))
+      : query(logsRef, orderBy('timestamp', 'desc'), limit(maxLimit));
+
+  const snap = await getDocs(q);
+  const remoteLogs: ActivityLog[] = [];
+  snap.forEach((doc) => {
+    const data = doc.data();
+    remoteLogs.push({
+      id: doc.id,
+      projectId: data.projectId || '',
+      projectName: data.projectName || '',
+      timestamp: data.timestamp || 0,
+      userEmail: data.userEmail || '',
+      operatorName: data.operatorName || '',
+      userRole: data.userRole || '',
+      actionType: data.actionType || 'UPDATE',
+      details: data.details || '',
+      recordCode: data.recordCode || ''
+    });
+  });
+
+  const localLogs = getLocalActivityLogs().filter(
+    (l) => !projectId || projectId === 'ALL' || l.projectId === projectId
+  );
+  const merged = [...remoteLogs];
+  localLogs.forEach((loc) => {
+    if (
+      !merged.some(
+        (r) =>
+          r.id === loc.id ||
+          (r.recordCode === loc.recordCode && Math.abs((r.timestamp || 0) - (loc.timestamp || 0)) < 5000)
+      )
+    ) {
+      merged.push(loc);
+    }
+  });
+
+  merged.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  return merged;
 }
 
 /**

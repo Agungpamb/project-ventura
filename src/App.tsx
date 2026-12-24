@@ -6862,7 +6862,10 @@ export default function App() {
                 {activeMenu === 'logs' && role === 'ADMIN' && (
                   <ActivityLogsPanel 
                     activeProjectId={activeProjectId} 
+                    activeSpreadsheetId={spreadsheetId}
                     projects={projects}
+                    accessToken={token}
+                    onRequestGoogleAuth={handleRefreshGoogleAuth}
                     latestIntegrityLog={integrityStatus}
                     onForceSyncMaster={handleManualSync}
                     onOpenDiffModal={handleOpenDiffModal}

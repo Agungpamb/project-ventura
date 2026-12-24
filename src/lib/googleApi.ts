@@ -3,6 +3,7 @@ import {
   type DataIntegrityLog, 
   type VillageResume, 
   type AgencyLetter, 
+  type ActivityLog,
   getSheetHeaders, 
   getAgencyLetterSheetHeaders, 
   recordToRow, 
@@ -5114,6 +5115,223 @@ export async function batchSyncMismatchedParcelFolders(
     linkedCount: res.linkedExistingCount,
     recreatedCount: res.createdFromZeroCount,
     failedCount: res.failedCount
+  };
+}
+
+export const ACTIVITY_LOG_SHEET_TAB_NAME = 'LOG_AKTIVITAS';
+
+const ACTIVITY_LOG_SHEET_HEADERS = [
+  'LOG_ID',
+  'WAKTU',
+  'TIMESTAMP_MS',
+  'OPERATOR',
+  'EMAIL',
+  'ROLE',
+  'TINDAKAN',
+  'KODE_LAHAN',
+  'RINCIAN_AKTIVITAS',
+  'PROYEK'
+];
+
+/**
+ * Ensures the dedicated LOG_AKTIVITAS tab exists in the project's Google Spreadsheet
+ * without touching the main Daftar Nominatif tab.
+ */
+export async function ensureActivityLogSheetTab(accessToken: string, spreadsheetId: string): Promise<boolean> {
+  const metaRes = await fetchWithTimeout(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    12000
+  );
+  if (!metaRes.ok) {
+    const errText = await metaRes.text().catch(() => '');
+    throw new Error(`Gagal memeriksa tab Spreadsheet (${metaRes.status}): ${errText || metaRes.statusText}`);
+  }
+  const metaData = await metaRes.json();
+  const sheets: any[] = metaData.sheets || [];
+  const exists = sheets.some((s: any) => s.properties?.title === ACTIVITY_LOG_SHEET_TAB_NAME);
+
+  if (!exists) {
+    const addRes = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  title: ACTIVITY_LOG_SHEET_TAB_NAME,
+                  tabColor: { red: 0.96, green: 0.62, blue: 0.04 }
+                }
+              }
+            }
+          ]
+        })
+      },
+      12000
+    );
+    if (!addRes.ok) {
+      const errText = await addRes.text().catch(() => '');
+      throw new Error(`Gagal membuat tab "${ACTIVITY_LOG_SHEET_TAB_NAME}" (${addRes.status}): ${errText || addRes.statusText}`);
+    }
+
+    const hdrRes = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/'${encodeURIComponent(ACTIVITY_LOG_SHEET_TAB_NAME)}'!A1?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          values: [ACTIVITY_LOG_SHEET_HEADERS]
+        })
+      },
+      12000
+    );
+    if (!hdrRes.ok) {
+      const errText = await hdrRes.text().catch(() => '');
+      throw new Error(`Gagal menulis header tab "${ACTIVITY_LOG_SHEET_TAB_NAME}" (${hdrRes.status}): ${errText || hdrRes.statusText}`);
+    }
+  }
+
+  return true;
+}
+
+/**
+ * On-demand batch sync of ActivityLogs into the dedicated LOG_AKTIVITAS tab of a Google Spreadsheet.
+ * Deduplicates by LOG_ID as well as (timestamp + recordCode + actionType) so repeated syncs never duplicate rows.
+ */
+export async function syncActivityLogsToGoogleSheet(params: {
+  accessToken: string;
+  spreadsheetId: string;
+  logs: ActivityLog[];
+  fallbackProjectName?: string;
+}): Promise<{
+  appendedCount: number;
+  skippedCount: number;
+  totalSheetRows: number;
+}> {
+  const { accessToken, spreadsheetId, logs, fallbackProjectName = '' } = params;
+  if (!accessToken || accessToken === 'GUEST_BYPASS' || accessToken === 'IFRAME_OPERATOR_BYPASS') {
+    throw new Error('Token Google OAuth tidak tersedia atau sudah berakhir. Silakan login Google terlebih dahulu.');
+  }
+  if (!spreadsheetId || spreadsheetId === 'guest_bypass') {
+    throw new Error('Spreadsheet ID untuk proyek ini belum dikonfigurasi.');
+  }
+
+  await ensureActivityLogSheetTab(accessToken, spreadsheetId);
+
+  // Read existing LOG_ID (Col A), TIMESTAMP_MS (Col C), TINDAKAN (Col G), KODE_LAHAN (Col H) for anti-duplicate checks
+  const existingRange = encodeURIComponent(`'${ACTIVITY_LOG_SHEET_TAB_NAME}'!A2:H`);
+  const existingRes = await fetchWithTimeout(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${existingRange}?valueRenderOption=UNFORMATTED_VALUE`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    15000
+  );
+  if (!existingRes.ok) {
+    const errText = await existingRes.text().catch(() => '');
+    throw new Error(`Gagal membaca log lama di Sheets (${existingRes.status}): ${errText || existingRes.statusText}`);
+  }
+  const existingData = await existingRes.json();
+  const existingRows: any[][] = Array.isArray(existingData.values) ? existingData.values : [];
+
+  const existingIds = new Set<string>();
+  const existingSigs = new Set<string>();
+  existingRows.forEach((row) => {
+    const rowId = String(row[0] ?? '').trim();
+    const rowTs = String(row[2] ?? '').trim();
+    const rowAction = String(row[6] ?? '').trim().toUpperCase();
+    const rowCode = String(row[7] ?? '').trim().toUpperCase();
+    if (rowId) existingIds.add(rowId);
+    if (rowTs) existingSigs.add(`${rowTs}|${rowCode}|${rowAction}`);
+  });
+
+  // Append oldest -> newest so rows stay chronological inside the sheet
+  const sortedChrono = [...logs].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  const pendingLogs: ActivityLog[] = [];
+  let skippedCount = 0;
+
+  sortedChrono.forEach((log) => {
+    const logId = String(log.id || '').trim();
+    const tsStr = String(log.timestamp || 0);
+    const sig = `${tsStr}|${String(log.recordCode || '').trim().toUpperCase()}|${String(log.actionType || 'UPDATE').trim().toUpperCase()}`;
+    if ((logId && existingIds.has(logId)) || existingSigs.has(sig)) {
+      skippedCount++;
+      return;
+    }
+    if (logId) existingIds.add(logId);
+    existingSigs.add(sig);
+    pendingLogs.push(log);
+  });
+
+  if (pendingLogs.length === 0) {
+    return {
+      appendedCount: 0,
+      skippedCount,
+      totalSheetRows: existingRows.length
+    };
+  }
+
+  const formatTsIndo = (ts: number) => {
+    try {
+      return new Date(ts).toLocaleString('id-ID', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      });
+    } catch {
+      return String(ts);
+    }
+  };
+
+  const rowsToAppend = pendingLogs.map((l) => [
+    l.id || `log-${l.timestamp}`,
+    formatTsIndo(l.timestamp),
+    l.timestamp || 0,
+    l.operatorName && l.operatorName !== 'unknown' ? l.operatorName : (l.userEmail ? l.userEmail.split('@')[0] : '-'),
+    l.userEmail || '-',
+    l.userRole || '-',
+    l.actionType || 'UPDATE',
+    l.recordCode || '-',
+    l.details || '',
+    l.projectName || fallbackProjectName || '-'
+  ]);
+
+  const CHUNK_SIZE = 500;
+  const appendUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`'${ACTIVITY_LOG_SHEET_TAB_NAME}'!A:J`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+  for (let i = 0; i < rowsToAppend.length; i += CHUNK_SIZE) {
+    const chunk = rowsToAppend.slice(i, i + CHUNK_SIZE);
+    const appendRes = await fetchWithTimeout(
+      appendUrl,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ values: chunk })
+      },
+      20000
+    );
+    if (!appendRes.ok) {
+      const errText = await appendRes.text().catch(() => '');
+      throw new Error(`Gagal menulis log ke tab "${ACTIVITY_LOG_SHEET_TAB_NAME}" (${appendRes.status}): ${errText || appendRes.statusText}`);
+    }
+  }
+
+  return {
+    appendedCount: rowsToAppend.length,
+    skippedCount,
+    totalSheetRows: existingRows.length + rowsToAppend.length
   };
 }
 
