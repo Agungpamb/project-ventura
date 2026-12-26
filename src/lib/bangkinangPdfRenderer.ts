@@ -575,10 +575,10 @@ async function renderCogSketchMapCanvas(
 
       const props = feat.properties || {};
       const fNobid =
-        (customMapping?.nobid && props[customMapping.nobid] !== undefined
+        (customMapping?.nobid && !/^nobiddc$/i.test(customMapping.nobid) && props[customMapping.nobid] !== undefined
           ? String(props[customMapping.nobid])
           : '') ||
-        findPropFuzzy(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']);
+        findPropFuzzy(props, ['nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']);
 
       neighborDrawList.push({
         feat,
@@ -865,10 +865,10 @@ async function renderCogSketchMapCanvas(
       });
     } else {
       const fNobid =
-        (customMapping?.nobid && props[customMapping.nobid] !== undefined
+        (customMapping?.nobid && !/^nobiddc$/i.test(customMapping.nobid) && props[customMapping.nobid] !== undefined
           ? String(props[customMapping.nobid])
           : '') ||
-        findPropFuzzy(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']) ||
+        findPropFuzzy(props, ['nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_bid', 'persil', 'nomor', 'nomer', 'nib']) ||
         '-';
       const fSpan =
         (customMapping?.span && props[customMapping.span] !== undefined

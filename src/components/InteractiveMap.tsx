@@ -136,11 +136,12 @@ const getSpanOfBidang = (properties: any, layer?: LoadedGeoJSON) => {
 };
 
 const getNobidOfBidang = (properties: any, layer?: LoadedGeoJSON) => {
-  if (layer?.fieldMapping?.nobid && properties[layer.fieldMapping.nobid] !== undefined) {
-    return String(properties[layer.fieldMapping.nobid] || '').trim();
+  if (layer?.fieldMapping?.nobid && !/^nobiddc$/i.test(layer.fieldMapping.nobid) && properties[layer.fieldMapping.nobid] !== undefined) {
+    const mapped = String(properties[layer.fieldMapping.nobid] || '').trim();
+    if (mapped) return mapped;
   }
   const found = findPropertyCaseInsensitive(properties, [
-    'nobiddc', 'nobiddis', 'nobidis', 'nobid', 'no_bidang', 'no_bid', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer'
+    'nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_bid', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer'
   ]);
   if (found) return found;
 

@@ -701,12 +701,12 @@ const extractSpanFromProps = (props: any, layer?: LoadedGeoJSON): string => {
 
 const extractNobidFromProps = (props: any, layer?: LoadedGeoJSON): string => {
   if (!props || typeof props !== 'object') return '';
-  if (layer?.fieldMapping?.nobid && props[layer.fieldMapping.nobid] !== undefined && props[layer.fieldMapping.nobid] !== null) {
+  if (layer?.fieldMapping?.nobid && !/^nobiddc$/i.test(layer.fieldMapping.nobid) && props[layer.fieldMapping.nobid] !== undefined && props[layer.fieldMapping.nobid] !== null) {
     const mapped = String(props[layer.fieldMapping.nobid]).trim();
     if (mapped) return mapped;
   }
   const direct = findPropCaseInsensitive(props, [
-    'nobiddc', 'nobiddis', 'nobidis', 'nobid', 'no_bidang', 'no_persil', 'no_bid', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer'
+    'nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_persil', 'no_bid', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer'
   ]);
   if (direct) return direct;
 

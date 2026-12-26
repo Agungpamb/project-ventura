@@ -426,8 +426,11 @@ const extractFeatureMatchFields = (props: any, cMapping?: any) => {
   if (!featSpan) featSpan = findPropInObj(props, ['nama_span', 'span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas']);
   if (!featSpan && compound?.span) featSpan = compound.span;
 
-  let featNobid = cMapping?.nobid && props[cMapping.nobid] !== undefined ? String(props[cMapping.nobid] || '').trim() : '';
-  if (!featNobid) featNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'no_persil', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer']);
+  const mappedNobidKey = cMapping?.nobid ? String(cMapping.nobid).trim() : '';
+  let featNobid = mappedNobidKey && !/^nobiddc$/i.test(mappedNobidKey) && props[mappedNobidKey] !== undefined
+    ? String(props[mappedNobidKey] || '').trim()
+    : '';
+  if (!featNobid) featNobid = findPropInObj(props, ['nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_bid', 'no_persil', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer']);
   if (!featNobid && compound?.nobid) featNobid = compound.nobid;
 
   return { rawCode, compound, featDesa, featSpan, featNobid };
@@ -3123,11 +3126,11 @@ export async function generateInventoryPDF(
 
             // Extract NOBID label for unhighlighted polygon
             let fNobid = '';
-            if (customMapping && customMapping.nobid && props[customMapping.nobid] !== undefined) {
+            if (customMapping && customMapping.nobid && !/^nobiddc$/i.test(customMapping.nobid) && props[customMapping.nobid] !== undefined) {
               fNobid = String(props[customMapping.nobid] || '');
             }
             if (!fNobid) {
-              fNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'nib']);
+              fNobid = findPropInObj(props, ['nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_bid', 'nomor', 'nomer', 'nib']);
             }
             if (!fNobid && towerVal) {
               fNobid = `T.${towerVal}`;

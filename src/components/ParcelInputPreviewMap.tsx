@@ -882,9 +882,12 @@ export default function ParcelInputPreviewMap({
         const extractedSpan = extractValidSpanFromFeatureProps(props, fm);
         const spanRaw = extractedSpan.spanRaw || parsedCompound?.spanRaw || '';
 
-        let nobidRaw = fm.nobid
+        let nobidRaw = fm.nobid && !/^nobiddc$/i.test(fm.nobid)
           ? String(props[fm.nobid] || '').trim()
-          : findPropCaseInsensitive(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_persil', 'no_bid', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer', 'no', 'bidang']);
+          : '';
+        if (!nobidRaw) {
+          nobidRaw = findPropCaseInsensitive(props, ['nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_persil', 'no_bid', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer', 'no', 'bidang']);
+        }
         if (!nobidRaw && parsedCompound?.nobid) {
           nobidRaw = parsedCompound.nobid;
         }

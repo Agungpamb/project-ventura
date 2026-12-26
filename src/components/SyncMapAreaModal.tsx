@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
 import {
   X,
   CheckCircle2,
@@ -371,8 +371,11 @@ function extractFeatureMatchFields(props: any, cMapping?: LoadedGeoJSONLayerLike
   if (!featSpan) featSpan = findPropInObj(props, ['nama_span', 'span', 'no_span', 'span_tower', 'section', 'segmen', 'ruas']);
   if (!featSpan && compound?.span) featSpan = compound.span;
 
-  let featNobid = cMapping?.nobid && props[cMapping.nobid] !== undefined ? String(props[cMapping.nobid] || '').trim() : '';
-  if (!featNobid) featNobid = findPropInObj(props, ['nobid', 'nobiddc', 'nobiddis', 'nobidis', 'no_bidang', 'no_bid', 'no_persil', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer']);
+  const mappedNobidKey = cMapping?.nobid ? String(cMapping.nobid).trim() : '';
+  let featNobid = mappedNobidKey && !/^nobiddc$/i.test(mappedNobidKey) && props[mappedNobidKey] !== undefined
+    ? String(props[mappedNobidKey] || '').trim()
+    : '';
+  if (!featNobid) featNobid = findPropInObj(props, ['nobiddis', 'nobidis', 'nobid', 'nobiddc', 'no_bidang', 'no_bid', 'no_persil', 'persil', 'nomorbidang', 'nomerbidang', 'nib', 'nomor', 'nomer']);
   if (!featNobid && compound?.nobid) featNobid = compound.nobid;
 
   return { rawCode, compound, featDesa, featSpan, featNobid };
@@ -419,8 +422,11 @@ export default function SyncMapAreaModal({
   const [isApplying, setIsApplying] = useState<boolean>(false);
   const [isRefreshingGeo, setIsRefreshingGeo] = useState<boolean>(false);
   const [resultFeedback, setResultFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const prevOpenRef = useRef<boolean>(false);
 
   useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = isOpen;
     if (!isOpen) return;
     setDesaFilter(initialDesa || '__ALL__');
     setSearchQuery('');
@@ -429,7 +435,15 @@ export default function SyncMapAreaModal({
     setResultFeedback(null);
     setUseTwoDecimals(true);
     setSelectedInjectUids(new Set());
-  }, [isOpen, initialDesa]);
+
+    // Selalu tarik data PostGIS live terbaru setiap modal baru dibuka agar tidak memakai cache lama
+    if (!wasOpen && onRefreshSupabaseGeo) {
+      setIsRefreshingGeo(true);
+      onRefreshSupabaseGeo()
+        .catch(() => {})
+        .finally(() => setIsRefreshingGeo(false));
+    }
+  }, [isOpen, initialDesa, onRefreshSupabaseGeo]);
 
   const bidangLayers = useMemo(() => {
     return (Array.isArray(loadedGeoJSONs) ? loadedGeoJSONs : []).filter(

@@ -204,6 +204,10 @@ export function loadCachedSupabaseLayer(
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SavedGeoJSONLayer;
     if (parsed && Array.isArray(parsed.data?.features) && parsed.data.features.length > 0) {
+      const freshMapping = detectFieldMappingFromFeatures(parsed.data.features, type);
+      if (freshMapping && Object.keys(freshMapping).length > 0) {
+        parsed.fieldMapping = { ...(parsed.fieldMapping || {}), ...freshMapping };
+      }
       return parsed;
     }
     return null;
@@ -250,7 +254,7 @@ function detectFieldMappingFromFeatures(features: any[], type: 'bidang' | 'jalur
   if (type === 'bidang') {
     const mapping: Record<string, string> = {};
     const code = findKey(['DRIVEN', 'CODE', 'code', 'id_unik', 'kode']);
-    const nobid = findKey(['NOBIDDC', 'nobiddis', 'nobid', 'no_bidang', 'nib']);
+    const nobid = findKey(['nobiddis', 'nobidis', 'nobid', 'NOBIDDC', 'no_bidang', 'nib']);
     const span = findKey(['Nama_Span', 'SPAN', 'span', 'nama_span']);
     const desa = findKey(['desa', 'DESA', 'kelurahan']);
     const rotasi = findKey(['ROTATE', 'rotasi', 'rotate', 'rotation']);
