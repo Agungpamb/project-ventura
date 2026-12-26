@@ -13,7 +13,8 @@ import {
   Info,
   PlusCircle,
   UploadCloud,
-  RefreshCw
+  RefreshCw,
+  ArrowLeft
 } from 'lucide-react';
 import {
   type LandRecord,
@@ -25,7 +26,9 @@ import { calculateGeometryArea } from '../lib/geoUtils';
 import {
   DEFAULT_BANGKINANG_SUPABASE_TABLE,
   isBangkinangProjectName,
-  syncPostgisNamaFinal
+  fetchPostgisEditableColumns,
+  syncPostgisCustomField,
+  type PostgisEditableColumn
 } from '../lib/supabaseGeoStorage';
 import { getRecordUniqueKey } from '../lib/parcelManagement';
 
@@ -56,10 +59,10 @@ interface SyncMapAreaModalProps {
   onSaveUpdatedRecords: (updatedRecords: LandRecord[], logDetails: string) => Promise<void>;
 }
 
-type ModalMode = 'AREA_TO_DANOM' | 'INJECT_NEW_PARCELS' | 'INJECT_NAMES_TO_POSTGIS';
+type ModalMode = 'AREA_TO_DANOM' | 'INJECT_NEW_PARCELS' | 'INJECT_CUSTOM_TO_POSTGIS';
 type MatchStatus = 'DIFF' | 'FORMAT_ONLY' | 'SAME' | 'UNMATCHED';
 type AreaFilterTab = 'NEEDS_UPDATE' | 'SAME' | 'UNMATCHED' | 'ALL';
-type NameFilterTab = 'DIFF_NAME' | 'SAME_NAME' | 'ALL';
+type PostgisSyncFilterTab = 'DIFF_VALUE' | 'SAME_VALUE' | 'ALL';
 
 interface AreaSyncRow {
   record: LandRecord;
@@ -99,7 +102,7 @@ interface InjectParcelCandidate {
   hasValidIdentity: boolean;
 }
 
-interface PostgisNameSyncRow {
+interface PostgisCustomSyncRow {
   uid: string;
   postgisId: number;
   record: LandRecord;
@@ -107,11 +110,124 @@ interface PostgisNameSyncRow {
   desa: string;
   span: string;
   nobid: string;
-  danomNama: string;
-  postgisNamaAwal: string;
-  postgisNamaFinal: string;
-  status: 'DIFF_NAME' | 'SAME_NAME';
+  currentShpVal: string;
+  composedNewVal: string;
+  status: 'DIFF_VALUE' | 'SAME_VALUE';
 }
+
+interface DbFieldDefinition {
+  key: string;
+  label: string;
+  shortLabel: string;
+  group: 'Identitas' | 'Tanah & Batas' | 'Alas Hak' | 'Bangunan & Tanaman' | 'Status & QC';
+  extract: (r: LandRecord) => string;
+}
+
+const DB_INJECTABLE_FIELDS: DbFieldDefinition[] = [
+  // Identitas
+  { key: 'NAMA', label: 'Nama Pemilik Update', shortLabel: 'Nama', group: 'Identitas', extract: r => String(r.NAMA || '').trim() },
+  { key: 'NIK', label: 'NIK Pemilik', shortLabel: 'NIK', group: 'Identitas', extract: r => String(r.NIK || '').trim() },
+  { key: 'TTL', label: 'Tempat/Tgl Lahir', shortLabel: 'TTL', group: 'Identitas', extract: r => String(r.TTL || '').trim() },
+  { key: 'PEKERJAAN', label: 'Pekerjaan', shortLabel: 'Pekerjaan', group: 'Identitas', extract: r => String(r.PEKERJAAN || '').trim() },
+  {
+    key: 'ALAMAT_LENGKAP',
+    label: 'Alamat KTP Lengkap',
+    shortLabel: 'Alamat',
+    group: 'Identitas',
+    extract: r =>
+      [r.ALAMAT_KTP_BARIS_1, r.ALAMAT_KTP_BARIS_2, r.ALAMAT_KTP_BARIS_3, r.ALAMAT_KTP_BARIS_4]
+        .map(s => String(s || '').trim())
+        .filter(s => s && s !== '-')
+        .join(', ')
+  },
+  // Tanah & Batas
+  { key: 'LUAS', label: 'Luas Tanah (m²)', shortLabel: 'Luas Tanah', group: 'Tanah & Batas', extract: r => String(r.LUAS || '').trim() },
+  { key: 'PENUTUP_LAHAN', label: 'Penutup Lahan / Jenis Tanah', shortLabel: 'Penutup Lahan', group: 'Tanah & Batas', extract: r => String(r.PENUTUP_LAHAN || '').trim() },
+  { key: 'STATUS_PENUTUP_LAHAN', label: 'Status Penutup Lahan', shortLabel: 'Status Tanah', group: 'Tanah & Batas', extract: r => String(r.STATUS_PENUTUP_LAHAN || '').trim() },
+  { key: 'STATUS_KEPEMILIKAN', label: 'Status Kepemilikan', shortLabel: 'Kepemilikan', group: 'Tanah & Batas', extract: r => String(r.STATUS_KEPEMILIKAN || '').trim() },
+  { key: 'KECAMATAN', label: 'Kecamatan', shortLabel: 'Kecamatan', group: 'Tanah & Batas', extract: r => String(r.KECAMATAN || '').trim() },
+  { key: 'KABUPATEN', label: 'Kabupaten', shortLabel: 'Kabupaten', group: 'Tanah & Batas', extract: r => String(r.KABUPATEN || '').trim() },
+  { key: 'BATAS_UTARA', label: 'Batas Utara', shortLabel: 'Utara', group: 'Tanah & Batas', extract: r => String(r.BATAS_UTARA || '').trim() },
+  { key: 'BATAS_TIMUR', label: 'Batas Timur', shortLabel: 'Timur', group: 'Tanah & Batas', extract: r => String(r.BATAS_TIMUR || '').trim() },
+  { key: 'BATAS_SELATAN', label: 'Batas Selatan', shortLabel: 'Selatan', group: 'Tanah & Batas', extract: r => String(r.BATAS_SELATAN || '').trim() },
+  { key: 'BATAS_BARAT', label: 'Batas Barat', shortLabel: 'Barat', group: 'Tanah & Batas', extract: r => String(r.BATAS_BARAT || '').trim() },
+  // Alas Hak
+  { key: 'JENIS_ALAS_HAK', label: 'Jenis Alas Hak', shortLabel: 'Alas Hak', group: 'Alas Hak', extract: r => String(r.JENIS_ALAS_HAK || '').trim() },
+  { key: 'NOMER_HAK', label: 'Nomor Alas Hak', shortLabel: 'No. Hak', group: 'Alas Hak', extract: r => String(r.NOMER_HAK || '').trim() },
+  { key: 'NAMA_ALAS_HAK', label: 'Nama pada Alas Hak', shortLabel: 'Nama Alas Hak', group: 'Alas Hak', extract: r => String(r.NAMA_ALAS_HAK || '').trim() },
+  { key: 'LUAS_YANG_ADA_PADA_ALAS_HAK', label: 'Luas pada Alas Hak', shortLabel: 'Luas Alas Hak', group: 'Alas Hak', extract: r => String(r.LUAS_YANG_ADA_PADA_ALAS_HAK || '').trim() },
+  { key: 'JENIS_PERALIHAN_HAK', label: 'Peralihan Hak', shortLabel: 'Peralihan', group: 'Alas Hak', extract: r => String(r.JENIS_PERALIHAN_HAK || '').trim() },
+  // Bangunan & Tanaman
+  {
+    key: 'RINGKASAN_BANGUNAN',
+    label: 'Ringkasan Bangunan (Jenis & Luas)',
+    shortLabel: 'Bangunan',
+    group: 'Bangunan & Tanaman',
+    extract: r =>
+      (Array.isArray(r.buildings) ? r.buildings : [])
+        .filter(isBuildingSlotOccupied)
+        .map(b => `${(b.jenis || b.bentuk || 'Bangunan').trim()}${b.luas ? ` (${b.luas} m²)` : ''}`)
+        .join(', ')
+  },
+  {
+    key: 'TOTAL_LUAS_BANGUNAN',
+    label: 'Total Luas Bangunan (m²)',
+    shortLabel: 'Luas Bangunan',
+    group: 'Bangunan & Tanaman',
+    extract: r => {
+      let tot = 0;
+      (Array.isArray(r.buildings) ? r.buildings : []).forEach(b => {
+        if (!isBuildingSlotOccupied(b)) return;
+        const n = parseFloat(String(b.luas || '').replace(',', '.'));
+        if (Number.isFinite(n) && n > 0) tot += n;
+      });
+      return tot > 0 ? tot.toFixed(2) : '';
+    }
+  },
+  {
+    key: 'RINGKASAN_TANAMAN',
+    label: 'Ringkasan Tanaman (Jenis & Jumlah)',
+    shortLabel: 'Tanaman',
+    group: 'Bangunan & Tanaman',
+    extract: r =>
+      (Array.isArray(r.plants) ? r.plants : [])
+        .filter(isPlantSlotOccupied)
+        .map(p => {
+          const sum =
+            (parseInt(p.sudah_menghasilkan || '0', 10) || 0) +
+            (parseInt(p.belum_menghasilkan || '0', 10) || 0) +
+            (parseInt(p.besar || '0', 10) || 0) +
+            (parseInt(p.sedang || '0', 10) || 0) +
+            (parseInt(p.kecil || '0', 10) || 0);
+          return `${(p.jenis || '').trim()} (${sum})`;
+        })
+        .join(', ')
+  },
+  // Status & QC
+  { key: 'QC_STATUS', label: 'Status QC', shortLabel: 'QC', group: 'Status & QC', extract: r => String(r.QC_STATUS || '').trim() },
+  { key: 'STATUS_KELENGKAPAN_BERKAS', label: 'Kelengkapan Berkas', shortLabel: 'Berkas', group: 'Status & QC', extract: r => String(r.STATUS_KELENGKAPAN_BERKAS || '').trim() },
+  { key: 'PROGRES_PEMBERKASAN', label: 'Progres Pemberkasan', shortLabel: 'Progres', group: 'Status & QC', extract: r => String(r.PROGRES_PEMBERKASAN || '').trim() },
+  { key: 'PROGRES_UPLOAD_TRABAS', label: 'Progres Upload Trabas', shortLabel: 'Trabas', group: 'Status & QC', extract: r => String(r.PROGRES_UPLOAD_TRABAS || '').trim() },
+  { key: 'KETERANGAN', label: 'Keterangan', shortLabel: 'Ket', group: 'Status & QC', extract: r => String(r.KETERANGAN || '').trim() }
+];
+
+const SEPARATOR_PRESETS: Array<{ id: string; label: string; value: string }> = [
+  { id: 'COMMA', label: 'Koma (, )', value: ', ' },
+  { id: 'PIPE', label: 'Garis Tegak ( | )', value: ' | ' },
+  { id: 'DASH', label: 'Strip ( - )', value: ' - ' },
+  { id: 'SEMI', label: 'Titik Koma (; )', value: '; ' },
+  { id: 'SLASH', label: 'Garis Miring ( / )', value: ' / ' },
+  { id: 'NEWLINE', label: 'Baris Baru (Enter)', value: '\n' },
+  { id: 'SPACE', label: 'Spasi ( )', value: ' ' },
+  { id: 'CUSTOM', label: 'Ketik Sendiri (Custom)', value: 'CUSTOM' }
+];
+
+const PROTECTED_SHP_COLUMNS_LOWER = new Set([
+  'id', 'gid', 'geom', 'the_geom', 'shape',
+  'code', 'driven', 'nobid', 'nobiddc', 'nobiddis', 'nobidis',
+  'desa', 'nama_desa', 'kel_desa', 'span', 'nama_span', 'no_span', 'span_no',
+  'shape_area', 'shape_leng'
+]);
 
 function normalizeDesa(v: any): string {
   return String(v || '')
@@ -264,9 +380,9 @@ function extractFeatureMatchFields(props: any, cMapping?: LoadedGeoJSONLayerLike
 
 /**
  * Menu khusus Admin untuk sinkronisasi 2 arah antara Peta (GeoJSON / Supabase PostGIS) & Database Daftar Nominatif:
- * 1) Luas Peta -> Danom (update LUAS record yang sudah ada sesuai geometri poligon)
- * 2) Inject Bidang Baru (Peta -> Danom, wajib dicentang, auto-calculate luas)
- * 3) Suntik Nama Update (Danom -> PostGIS kolom namafinal)
+ * 1) Inject Bidang Baru (Peta -> Danom, wajib dicentang, auto-calculate luas)
+ * 2) Suntik Data Database -> Kolom Custom SHP PostGIS (pilih field SHP non-kunci + gabung >1 kolom DB + pemisah bebas)
+ * 3) Luas Peta -> Danom (update LUAS record yang sudah ada sesuai geometri poligon)
  */
 export default function SyncMapAreaModal({
   isOpen,
@@ -284,12 +400,21 @@ export default function SyncMapAreaModal({
   const [desaFilter, setDesaFilter] = useState<string>(initialDesa || '__ALL__');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [areaTab, setAreaTab] = useState<AreaFilterTab>('NEEDS_UPDATE');
-  const [nameTab, setNameTab] = useState<NameFilterTab>('DIFF_NAME');
+  const [postgisTab, setPostgisTab] = useState<PostgisSyncFilterTab>('DIFF_VALUE');
   const [onlyNamedAndDesaCandidates, setOnlyNamedAndDesaCandidates] = useState<boolean>(true);
+
+  // Mode 2 (Custom SHP PostGIS Injector) states
+  const [editablePostgisCols, setEditablePostgisCols] = useState<PostgisEditableColumn[]>([]);
+  const [targetShpColumn, setTargetShpColumn] = useState<string>('namafinal');
+  const [selectedDbFieldKeys, setSelectedDbFieldKeys] = useState<string[]>(['NAMA']);
+  const [separatorPresetId, setSeparatorPresetId] = useState<string>('PIPE');
+  const [customSeparator, setCustomSeparator] = useState<string>(' | ');
+  const [includeFieldLabels, setIncludeFieldLabels] = useState<boolean>(false);
+  const [skipEmptyComposed, setSkipEmptyComposed] = useState<boolean>(true);
 
   const [selectedAreaKeys, setSelectedAreaKeys] = useState<Set<string>>(new Set());
   const [selectedInjectUids, setSelectedInjectUids] = useState<Set<string>>(new Set());
-  const [selectedNameUids, setSelectedNameUids] = useState<Set<string>>(new Set());
+  const [selectedPostgisUids, setSelectedPostgisUids] = useState<Set<string>>(new Set());
 
   const [isApplying, setIsApplying] = useState<boolean>(false);
   const [isRefreshingGeo, setIsRefreshingGeo] = useState<boolean>(false);
@@ -300,7 +425,7 @@ export default function SyncMapAreaModal({
     setDesaFilter(initialDesa || '__ALL__');
     setSearchQuery('');
     setAreaTab('NEEDS_UPDATE');
-    setNameTab('DIFF_NAME');
+    setPostgisTab('DIFF_VALUE');
     setResultFeedback(null);
     setUseTwoDecimals(true);
     setSelectedInjectUids(new Set());
@@ -321,6 +446,60 @@ export default function SyncMapAreaModal({
     if (isBangkinang) return DEFAULT_BANGKINANG_SUPABASE_TABLE;
     return null;
   }, [supabaseBidangLayer, isBangkinang]);
+
+  // Fetch exact editable PostGIS column metadata (falls back to properties keys if RPC unavailable)
+  useEffect(() => {
+    if (!isOpen || !activeSupabaseTable) {
+      setEditablePostgisCols([]);
+      return;
+    }
+    let cancelled = false;
+    fetchPostgisEditableColumns({ tableName: activeSupabaseTable })
+      .then((cols) => {
+        if (cancelled) return;
+        if (cols.length > 0) {
+          setEditablePostgisCols(cols);
+          if (!cols.some(c => c.column_name === targetShpColumn)) {
+            const pref = cols.find(c => c.column_name === 'namafinal') || cols[0];
+            if (pref) setTargetShpColumn(pref.column_name);
+          }
+        }
+      })
+      .catch(() => {
+        // Fallback derives from layer feature properties below
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeSupabaseTable]);
+
+  // Fallback column options from loaded PostGIS/GeoJSON feature properties
+  const availableTargetColumns = useMemo<PostgisEditableColumn[]>(() => {
+    if (editablePostgisCols.length > 0) return editablePostgisCols;
+    const sampleLayer = supabaseBidangLayer || bidangLayers[0];
+    const sampleProps = sampleLayer?.data?.features?.[0]?.properties;
+    if (!sampleProps || typeof sampleProps !== 'object') {
+      return [{ column_name: 'namafinal', data_type: 'character varying', is_numeric: false }];
+    }
+    return Object.keys(sampleProps)
+      .filter(k => !PROTECTED_SHP_COLUMNS_LOWER.has(k.toLowerCase()))
+      .map(k => ({
+        column_name: k,
+        data_type: typeof sampleProps[k] === 'number' ? 'double precision' : 'character varying',
+        is_numeric: ['luas', 'field', 'rotate', 'urut', 'x', 'y'].includes(k.toLowerCase())
+      }));
+  }, [editablePostgisCols, supabaseBidangLayer, bidangLayers]);
+
+  const activeTargetColMeta = useMemo(
+    () => availableTargetColumns.find(c => c.column_name === targetShpColumn) || null,
+    [availableTargetColumns, targetShpColumn]
+  );
+
+  const effectiveSeparator = useMemo(() => {
+    const preset = SEPARATOR_PRESETS.find(p => p.id === separatorPresetId);
+    if (!preset || preset.value === 'CUSTOM') return customSeparator;
+    return preset.value;
+  }, [separatorPresetId, customSeparator]);
 
   const desaOptions = useMemo(() => {
     const set = new Set<string>();
@@ -375,7 +554,6 @@ export default function SyncMapAreaModal({
     });
   }, [bidangLayers]);
 
-  // Check if a LandRecord matches a feature meta
   const doesRecordMatchFeature = (rec: LandRecord, fm: (typeof indexedLayers)[0]['features'][0]): boolean => {
     const recCodeUpper = String(rec.CODE || '').trim().toUpperCase();
     const recCodeComp = parseCompoundDriven(recCodeUpper);
@@ -406,8 +584,25 @@ export default function SyncMapAreaModal({
     return false;
   };
 
-  // Compute Area Sync rows + Unmatched map features (candidates for Injection!) + PostGIS Name Sync rows
-  const { areaRows, unmatchedFeatures, nameSyncRows } = useMemo(() => {
+  // Helper to compose custom string from selected DB fields + separator
+  const composeRecordValue = useMemo(() => {
+    const fieldDefs = selectedDbFieldKeys
+      .map(k => DB_INJECTABLE_FIELDS.find(f => f.key === k))
+      .filter((d): d is DbFieldDefinition => Boolean(d));
+
+    return (rec: LandRecord): string => {
+      if (fieldDefs.length === 0) return '';
+      const parts: string[] = [];
+      fieldDefs.forEach((def) => {
+        const raw = def.extract(rec);
+        if (!raw || raw === '-') return;
+        parts.push(includeFieldLabels ? `${def.shortLabel}: ${raw}` : raw);
+      });
+      return parts.join(effectiveSeparator);
+    };
+  }, [selectedDbFieldKeys, effectiveSeparator, includeFieldLabels]);
+
+  const { areaRows, unmatchedFeatures, postgisSyncRows } = useMemo(() => {
     const usedFeatureUids = new Set<string>();
     const postgisMatchesByFeatureUid = new Map<string, { rec: LandRecord; recKey: string }>();
 
@@ -518,14 +713,13 @@ export default function SyncMapAreaModal({
       };
     });
 
-    // Mode 2: Any polygon feature in primary layer(s) not matched by any existing record
+    // Mode 1: Inject New Parcels
     const injectCandidates: InjectParcelCandidate[] = [];
     const seenCandidateKeys = new Set<string>();
 
     indexedLayers.forEach((layer) => {
       layer.features.forEach((fm) => {
         if (usedFeatureUids.has(fm.uid)) return;
-        // Double check against records directly in case another layer claimed the record
         const hitsAnyRecord = records.some((r) => doesRecordMatchFeature(r, fm));
         if (hitsAnyRecord) return;
 
@@ -576,8 +770,8 @@ export default function SyncMapAreaModal({
       });
     });
 
-    // Mode 3: Matched PostGIS rows with integer `id` vs Danom `record.NAMA`
-    const computedNameRows: PostgisNameSyncRow[] = [];
+    // Mode 2: Custom Multi-Column Sync -> PostGIS Target Column
+    const computedCustomRows: PostgisCustomSyncRow[] = [];
     const seenPostgisIds = new Set<number>();
 
     indexedLayers.forEach((layer) => {
@@ -588,15 +782,15 @@ export default function SyncMapAreaModal({
         if (!match) return;
         if (seenPostgisIds.has(fm.postgisId)) return;
 
-        const danomNama = String(match.rec.NAMA || '').trim().toUpperCase();
-        if (!danomNama || danomNama === '-') return;
+        const composedNewVal = composeRecordValue(match.rec).trim();
+        if (skipEmptyComposed && !composedNewVal) return;
 
         seenPostgisIds.add(fm.postgisId);
-        const pgNamaAwal = findPropExactCaseInsensitive(fm.props, ['namaawal', 'nama_awal']).toUpperCase();
-        const pgNamaFinal = findPropExactCaseInsensitive(fm.props, ['namafinal', 'nama_final']).toUpperCase();
-        const isSame = danomNama === pgNamaFinal;
+        const rawCur = findPropExactCaseInsensitive(fm.props, [targetShpColumn]);
+        const currentShpVal = rawCur ? String(rawCur).trim() : '';
+        const isSame = currentShpVal.toUpperCase() === composedNewVal.toUpperCase();
 
-        computedNameRows.push({
+        computedCustomRows.push({
           uid: fm.uid,
           postgisId: fm.postgisId,
           record: match.rec,
@@ -604,10 +798,9 @@ export default function SyncMapAreaModal({
           desa: String(match.rec.DESA || fm.desa || '-'),
           span: String(match.rec.SPAN || fm.span || '-'),
           nobid: String(match.rec.NOBID || fm.nobid || '-'),
-          danomNama,
-          postgisNamaAwal: pgNamaAwal,
-          postgisNamaFinal: pgNamaFinal,
-          status: isSame ? 'SAME_NAME' : 'DIFF_NAME'
+          currentShpVal,
+          composedNewVal,
+          status: isSame ? 'SAME_VALUE' : 'DIFF_VALUE'
         });
       });
     });
@@ -615,11 +808,11 @@ export default function SyncMapAreaModal({
     return {
       areaRows: computedAreaRows,
       unmatchedFeatures: injectCandidates,
-      nameSyncRows: computedNameRows
+      postgisSyncRows: computedCustomRows
     };
-  }, [records, indexedLayers, useTwoDecimals, supabaseBidangLayer]);
+  }, [records, indexedLayers, useTwoDecimals, supabaseBidangLayer, targetShpColumn, composeRecordValue, skipEmptyComposed]);
 
-  // Scoped Mode 1 rows
+  // Scoped Mode 3 (Area) rows
   const scopedAreaRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return areaRows.filter((r) => {
@@ -632,7 +825,6 @@ export default function SyncMapAreaModal({
     });
   }, [areaRows, desaFilter, searchQuery]);
 
-  // Auto-select mismatched non-zero-asset rows in Mode 1
   useEffect(() => {
     if (!isOpen) return;
     const autoKeys = scopedAreaRows
@@ -658,7 +850,7 @@ export default function SyncMapAreaModal({
     return scopedAreaRows;
   }, [scopedAreaRows, areaTab]);
 
-  // Scoped Mode 2 rows (Inject new parcels)
+  // Scoped Mode 1 (Inject new parcels) rows
   const scopedInjectRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return unmatchedFeatures
@@ -680,14 +872,14 @@ export default function SyncMapAreaModal({
       });
   }, [unmatchedFeatures, onlyNamedAndDesaCandidates, desaFilter, searchQuery]);
 
-  // Scoped Mode 3 rows (Name sync to PostGIS)
-  const scopedNameRows = useMemo(() => {
+  // Scoped Mode 2 (PostGIS custom field sync) rows
+  const scopedPostgisRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return nameSyncRows
+    return postgisSyncRows
       .filter((r) => {
         if (desaFilter !== '__ALL__' && !isSameDesaName(r.desa, desaFilter)) return false;
         if (q) {
-          const hay = `${r.desa} ${r.span} ${r.nobid} ${r.danomNama} ${r.postgisNamaFinal} ${r.postgisNamaAwal}`.toLowerCase();
+          const hay = `${r.desa} ${r.span} ${r.nobid} ${r.currentShpVal} ${r.composedNewVal}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -699,27 +891,27 @@ export default function SyncMapAreaModal({
         if (sc !== 0) return sc;
         return a.nobid.localeCompare(b.nobid, undefined, { numeric: true, sensitivity: 'base' });
       });
-  }, [nameSyncRows, desaFilter, searchQuery]);
+  }, [postgisSyncRows, desaFilter, searchQuery]);
 
   useEffect(() => {
     if (!isOpen) return;
-    setSelectedNameUids(new Set(scopedNameRows.filter(r => r.status === 'DIFF_NAME').map(r => r.uid)));
-  }, [isOpen, desaFilter, scopedNameRows.length]);
+    setSelectedPostgisUids(new Set(scopedPostgisRows.filter(r => r.status === 'DIFF_VALUE').map(r => r.uid)));
+  }, [isOpen, desaFilter, targetShpColumn, selectedDbFieldKeys, effectiveSeparator, includeFieldLabels, scopedPostgisRows.length]);
 
-  const nameCounts = useMemo(() => {
+  const postgisCounts = useMemo(() => {
     let diff = 0, same = 0;
-    scopedNameRows.forEach((r) => {
-      if (r.status === 'DIFF_NAME') diff++;
+    scopedPostgisRows.forEach((r) => {
+      if (r.status === 'DIFF_VALUE') diff++;
       else same++;
     });
-    return { diff, same, total: scopedNameRows.length };
-  }, [scopedNameRows]);
+    return { diff, same, total: scopedPostgisRows.length };
+  }, [scopedPostgisRows]);
 
-  const visibleNameRows = useMemo(() => {
-    if (nameTab === 'DIFF_NAME') return scopedNameRows.filter(r => r.status === 'DIFF_NAME');
-    if (nameTab === 'SAME_NAME') return scopedNameRows.filter(r => r.status === 'SAME_NAME');
-    return scopedNameRows;
-  }, [scopedNameRows, nameTab]);
+  const visiblePostgisRows = useMemo(() => {
+    if (postgisTab === 'DIFF_VALUE') return scopedPostgisRows.filter(r => r.status === 'DIFF_VALUE');
+    if (postgisTab === 'SAME_VALUE') return scopedPostgisRows.filter(r => r.status === 'SAME_VALUE');
+    return scopedPostgisRows;
+  }, [scopedPostgisRows, postgisTab]);
 
   if (!isOpen) return null;
 
@@ -729,8 +921,25 @@ export default function SyncMapAreaModal({
   const selectableInjectVisible = scopedInjectRows.filter(c => c.hasValidIdentity);
   const selectedInjectCount = unmatchedFeatures.filter(c => selectedInjectUids.has(c.uid) && c.hasValidIdentity).length;
 
-  const selectableNameVisible = visibleNameRows;
-  const selectedNameCount = nameSyncRows.filter(r => selectedNameUids.has(r.uid)).length;
+  const selectablePostgisVisible = visiblePostgisRows;
+  const selectedPostgisCount = postgisSyncRows.filter(r => selectedPostgisUids.has(r.uid)).length;
+
+  const toggleDbField = (key: string) => {
+    setSelectedDbFieldKeys((prev) =>
+      prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]
+    );
+  };
+
+  const moveDbField = (idx: number, dir: -1 | 1) => {
+    setSelectedDbFieldKeys((prev) => {
+      const targetIdx = idx + dir;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(targetIdx, 0, item);
+      return copy;
+    });
+  };
 
   const handleRefreshGeo = async () => {
     if (!onRefreshSupabaseGeo || isRefreshingGeo) return;
@@ -752,7 +961,6 @@ export default function SyncMapAreaModal({
     }
   };
 
-  // Mode 1 Apply: Area Map -> Danom
   const handleApplyAreaSync = async () => {
     if (isApplying || selectedAreaCount === 0) return;
     const updateMap = new Map<string, string>();
@@ -794,7 +1002,6 @@ export default function SyncMapAreaModal({
     }
   };
 
-  // Mode 2 Apply: Inject New Map Parcels -> Danom
   const handleApplyInjectNewParcels = async () => {
     if (isApplying || selectedInjectCount === 0) return;
     const chosen = unmatchedFeatures.filter(c => selectedInjectUids.has(c.uid) && c.hasValidIdentity);
@@ -851,7 +1058,7 @@ export default function SyncMapAreaModal({
       setSelectedInjectUids(new Set());
       setResultFeedback({
         type: 'success',
-        text: `Berhasil meng-inject ${newRecords.length} bidang baru (lengkap dengan Nama Awal, Desa, Span, No.Bid, DRIVEN & Luas otomatis) ke Database & Google Sheets!`
+        text: `Berhasil meng-inject ${newRecords.length} bidang baru (Nama Awal, Desa, Span, No.Bid, DRIVEN & Luas otomatis) ke Database & Google Sheets!`
       });
     } catch (err: any) {
       setResultFeedback({ type: 'error', text: err?.message || 'Gagal inject bidang baru ke database.' });
@@ -860,14 +1067,26 @@ export default function SyncMapAreaModal({
     }
   };
 
-  // Mode 3 Apply: Inject Danom NAMA -> PostGIS `namafinal`
-  const handleApplyNameToPostgis = async () => {
-    if (isApplying || selectedNameCount === 0 || !activeSupabaseTable) return;
-    const chosen = nameSyncRows.filter(r => selectedNameUids.has(r.uid));
+  const handleApplyCustomToPostgis = async () => {
+    if (isApplying || selectedPostgisCount === 0 || !activeSupabaseTable || !targetShpColumn) return;
+    if (selectedDbFieldKeys.length === 0) {
+      setResultFeedback({ type: 'error', text: 'Pilih minimal 1 kolom database sumber terlebih dahulu.' });
+      return;
+    }
+
+    const chosen = postgisSyncRows.filter(r => selectedPostgisUids.has(r.uid));
     if (chosen.length === 0) return;
 
+    if (activeTargetColMeta?.is_numeric && selectedDbFieldKeys.length > 1) {
+      setResultFeedback({
+        type: 'error',
+        text: `Kolom SHP "${targetShpColumn}" bertipe angka (${activeTargetColMeta.data_type}), jadi hanya bisa menerima 1 kolom nilai numerik (bukan gabungan multi-kolom teks). Pilih kolom teks seperti "ket", "namafinal", "jenisbang", atau "Ket_Batas".`
+      });
+      return;
+    }
+
     if (!window.confirm(
-      `Suntikkan ${chosen.length} nama pemilik terbaru dari Database Web ke kolom "namafinal" pada tabel Supabase PostGIS "${activeSupabaseTable}"?`
+      `Suntikkan data (${selectedDbFieldKeys.join(' + ')}) ke kolom SHP "${targetShpColumn}" pada ${chosen.length} baris di Supabase PostGIS "${activeSupabaseTable}"?`
     )) {
       return;
     }
@@ -877,10 +1096,11 @@ export default function SyncMapAreaModal({
     try {
       const updates = chosen.map((r) => ({
         id: r.postgisId,
-        namafinal: r.danomNama
+        val: r.composedNewVal
       }));
-      const res = await syncPostgisNamaFinal({
+      const res = await syncPostgisCustomField({
         tableName: activeSupabaseTable,
+        targetColumn: targetShpColumn,
         updates
       });
       if (onRefreshSupabaseGeo) {
@@ -888,10 +1108,10 @@ export default function SyncMapAreaModal({
       }
       setResultFeedback({
         type: 'success',
-        text: `Berhasil menyuntikkan ${res.updated_count} nama update ke kolom "namafinal" tabel "${activeSupabaseTable}" di Supabase PostGIS!`
+        text: `Berhasil menyuntikkan ${res.updated_count} baris ke kolom SHP "${res.target_column || targetShpColumn}" pada tabel "${activeSupabaseTable}" di Supabase PostGIS!`
       });
     } catch (err: any) {
-      setResultFeedback({ type: 'error', text: err?.message || 'Gagal menyuntikkan namafinal ke Supabase PostGIS.' });
+      setResultFeedback({ type: 'error', text: err?.message || `Gagal menyuntikkan data ke kolom "${targetShpColumn}" PostGIS.` });
     } finally {
       setIsApplying(false);
     }
@@ -911,7 +1131,7 @@ export default function SyncMapAreaModal({
                 Sinkronisasi 2 Arah: Peta PostGIS ↔ Database Nominatif (Admin)
               </h3>
               <p className="text-xs text-slate-400 truncate">
-                Sesuaikan luas dari peta, inject bidang hasil pemotongan baru ke DB web, &amp; suntik nama update ke PostGIS <code className="text-emerald-300">namafinal</code>.
+                Inject bidang hasil pemotongan baru ke DB web, suntik data custom (multi-kolom + pemisah) ke kolom SHP PostGIS, &amp; samakan luas dari peta.
               </p>
             </div>
           </div>
@@ -960,17 +1180,17 @@ export default function SyncMapAreaModal({
 
           <button
             type="button"
-            onClick={() => { setModalMode('INJECT_NAMES_TO_POSTGIS'); setResultFeedback(null); }}
+            onClick={() => { setModalMode('INJECT_CUSTOM_TO_POSTGIS'); setResultFeedback(null); }}
             className={`px-3.5 py-2 rounded-t-xl text-xs font-black flex items-center gap-2 border-b-2 transition cursor-pointer ${
-              modalMode === 'INJECT_NAMES_TO_POSTGIS'
+              modalMode === 'INJECT_CUSTOM_TO_POSTGIS'
                 ? 'bg-slate-900 text-sky-400 border-sky-400'
                 : 'text-slate-400 hover:text-slate-200 border-transparent'
             }`}
           >
             <UploadCloud className="w-4 h-4" />
-            <span>2. Suntik Nama Update (DB Web → PostGIS namafinal)</span>
+            <span>2. Suntik Data Custom ke SHP PostGIS</span>
             <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 text-[10px] font-mono">
-              {nameSyncRows.filter(r => r.status === 'DIFF_NAME').length}
+              {postgisSyncRows.filter(r => r.status === 'DIFF_VALUE').length}
             </span>
           </button>
 
@@ -992,7 +1212,7 @@ export default function SyncMapAreaModal({
         </div>
 
         {/* Filter & Controls Bar */}
-        <div className="p-4 bg-slate-900/90 border-b border-white/10 space-y-3">
+        <div className="p-4 bg-slate-900/90 border-b border-white/10 space-y-3 overflow-y-auto max-h-[42vh]">
           <div className="flex flex-wrap items-center gap-3">
             <select
               value={desaFilter}
@@ -1016,7 +1236,7 @@ export default function SyncMapAreaModal({
               />
             </div>
 
-            {modalMode !== 'INJECT_NAMES_TO_POSTGIS' && (
+            {modalMode !== 'INJECT_CUSTOM_TO_POSTGIS' && (
               <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-white/15 text-xs text-slate-200 font-semibold cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -1041,7 +1261,217 @@ export default function SyncMapAreaModal({
             )}
           </div>
 
-          {/* Sub-tabs / Mode-specific summary */}
+          {/* Mode 2: Custom SHP Column + Multi-Column DB Field Picker + Separator Builder */}
+          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
+            <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-sky-500/25 space-y-3">
+              {/* Row A: Target SHP Column, Quick Preset, Separator, Options */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                <div>
+                  <label className="block text-[10px] font-extrabold text-sky-300 uppercase tracking-wider mb-1">
+                    1. Kolom Tujuan di SHP PostGIS (Non-Kunci)
+                  </label>
+                  <select
+                    value={targetShpColumn}
+                    onChange={(e) => setTargetShpColumn(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-sky-500/40 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-sky-400"
+                  >
+                    {availableTargetColumns.map((col) => (
+                      <option key={col.column_name} value={col.column_name}>
+                        {col.column_name} {col.is_numeric ? '[Angka]' : '[Teks]'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-extrabold text-sky-300 uppercase tracking-wider mb-1">
+                    2. Pemisah Antar Kolom (Separator)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={separatorPresetId}
+                      onChange={(e) => setSeparatorPresetId(e.target.value)}
+                      className="flex-1 px-3 py-1.5 bg-slate-900 border border-white/15 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-sky-400"
+                    >
+                      {SEPARATOR_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>{p.label}</option>
+                      ))}
+                    </select>
+                    {separatorPresetId === 'CUSTOM' && (
+                      <input
+                        type="text"
+                        value={customSeparator}
+                        onChange={(e) => setCustomSeparator(e.target.value)}
+                        placeholder="mis.  • "
+                        className="w-24 px-2.5 py-1.5 bg-slate-900 border border-sky-500/40 rounded-xl text-xs font-mono text-white focus:outline-none"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTargetShpColumn('namafinal');
+                      setSelectedDbFieldKeys(['NAMA']);
+                      setIncludeFieldLabels(false);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-[11px] font-bold cursor-pointer"
+                    title="Preset cepat isi kolom namafinal dengan NAMA pemilik terbaru"
+                  >
+                    Preset: namafinal ← NAMA
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-[11px] text-slate-200 font-semibold cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={includeFieldLabels}
+                      onChange={(e) => setIncludeFieldLabels(e.target.checked)}
+                      className="accent-sky-500 cursor-pointer"
+                    />
+                    <span>Pakai Label Kolom</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-[11px] text-slate-200 font-semibold cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={skipEmptyComposed}
+                      onChange={(e) => setSkipEmptyComposed(e.target.checked)}
+                      className="accent-sky-500 cursor-pointer"
+                    />
+                    <span>Lewati Jika Kosong</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Row B: Ordered Active DB Fields */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">
+                  <span>3. Kolom Database Sumber ({selectedDbFieldKeys.length} Dipilih — Klik Chip di Bawah untuk Tambah/Hapus)</span>
+                  {selectedDbFieldKeys.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDbFieldKeys([])}
+                      className="text-rose-400 hover:text-rose-300 underline cursor-pointer"
+                    >
+                      Kosongkan Pilihan
+                    </button>
+                  )}
+                </div>
+
+                {selectedDbFieldKeys.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-slate-900/90 border border-sky-500/25">
+                    {selectedDbFieldKeys.map((k, idx) => {
+                      const def = DB_INJECTABLE_FIELDS.find(f => f.key === k);
+                      if (!def) return null;
+                      return (
+                        <div
+                          key={k}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 text-[11px] font-bold"
+                        >
+                          <span className="text-[10px] font-mono text-amber-300">{idx + 1}.</span>
+                          <span>{def.shortLabel}</span>
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => moveDbField(idx, -1)}
+                              className="p-0.5 hover:text-white cursor-pointer"
+                              title="Geser ke kiri"
+                            >
+                              <ArrowLeft className="w-3 h-3" />
+                            </button>
+                          )}
+                          {idx < selectedDbFieldKeys.length - 1 && (
+                            <button
+                              type="button"
+                              onClick={() => moveDbField(idx, 1)}
+                              className="p-0.5 hover:text-white cursor-pointer"
+                              title="Geser ke kanan"
+                            >
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleDbField(k)}
+                            className="p-0.5 text-rose-300 hover:text-rose-200 cursor-pointer"
+                            title="Hapus kolom ini"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Selectable Field Pool */}
+                <div className="flex flex-wrap gap-1.5">
+                  {DB_INJECTABLE_FIELDS.map((def) => {
+                    const active = selectedDbFieldKeys.includes(def.key);
+                    return (
+                      <button
+                        key={def.key}
+                        type="button"
+                        onClick={() => toggleDbField(def.key)}
+                        className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold border transition cursor-pointer ${
+                          active
+                            ? 'bg-sky-500 text-slate-950 border-sky-300 font-black'
+                            : 'bg-slate-900 text-slate-300 border-white/10 hover:border-sky-400/50 hover:text-white'
+                        }`}
+                      >
+                        {active ? '✓ ' : '+ '}
+                        {def.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Filter tabs for PostGIS sync rows */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPostgisTab('DIFF_VALUE')}
+                    className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                      postgisTab === 'DIFF_VALUE'
+                        ? 'bg-sky-500 text-slate-950 border-sky-400'
+                        : 'bg-slate-900 text-sky-300 border-sky-500/25 hover:bg-slate-800'
+                    }`}
+                  >
+                    Siap Suntik / Berbeda ({postgisCounts.diff})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPostgisTab('SAME_VALUE')}
+                    className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                      postgisTab === 'SAME_VALUE'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                        : 'bg-slate-900 text-emerald-300 border-emerald-500/25 hover:bg-slate-800'
+                    }`}
+                  >
+                    Sudah Sama ({postgisCounts.same})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPostgisTab('ALL')}
+                    className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                      postgisTab === 'ALL'
+                        ? 'bg-white text-slate-950 border-white'
+                        : 'bg-slate-900 text-slate-300 border-white/15 hover:bg-slate-800'
+                    }`}
+                  >
+                    Semua ({postgisCounts.total})
+                  </button>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-slate-300 font-mono">
+                  Tabel: <strong className="text-sky-300">{activeSupabaseTable || 'Tidak terhubung'}</strong>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Mode 3 Sub-tabs */}
           {modalMode === 'AREA_TO_DANOM' && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1097,6 +1527,7 @@ export default function SyncMapAreaModal({
             </div>
           )}
 
+          {/* Mode 1 Sub-header */}
           {modalMode === 'INJECT_NEW_PARCELS' && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-medium">
@@ -1106,67 +1537,22 @@ export default function SyncMapAreaModal({
                 </span>
               </div>
               {selectableInjectVisible.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = new Set(selectedInjectUids);
-                      const allChecked = selectableInjectVisible.every(c => next.has(c.uid));
-                      if (allChecked) selectableInjectVisible.forEach(c => next.delete(c.uid));
-                      else selectableInjectVisible.forEach(c => next.add(c.uid));
-                      setSelectedInjectUids(next);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30 font-bold cursor-pointer"
-                  >
-                    {selectableInjectVisible.every(c => selectedInjectUids.has(c.uid))
-                      ? 'Batal Centang Semua'
-                      : `Centang Semua Tampil (${selectableInjectVisible.length})`}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = new Set(selectedInjectUids);
+                    const allChecked = selectableInjectVisible.every(c => next.has(c.uid));
+                    if (allChecked) selectableInjectVisible.forEach(c => next.delete(c.uid));
+                    else selectableInjectVisible.forEach(c => next.add(c.uid));
+                    setSelectedInjectUids(next);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30 font-bold cursor-pointer"
+                >
+                  {selectableInjectVisible.every(c => selectedInjectUids.has(c.uid))
+                    ? 'Batal Centang Semua'
+                    : `Centang Semua Tampil (${selectableInjectVisible.length})`}
+                </button>
               )}
-            </div>
-          )}
-
-          {modalMode === 'INJECT_NAMES_TO_POSTGIS' && (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setNameTab('DIFF_NAME')}
-                  className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
-                    nameTab === 'DIFF_NAME'
-                      ? 'bg-sky-500 text-slate-950 border-sky-400'
-                      : 'bg-slate-950 text-sky-300 border-sky-500/25 hover:bg-slate-800'
-                  }`}
-                >
-                  Nama Berbeda / Kosong di namafinal ({nameCounts.diff})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNameTab('SAME_NAME')}
-                  className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
-                    nameTab === 'SAME_NAME'
-                      ? 'bg-emerald-500 text-slate-950 border-emerald-400'
-                      : 'bg-slate-950 text-emerald-300 border-emerald-500/25 hover:bg-slate-800'
-                  }`}
-                >
-                  Sudah Sama ({nameCounts.same})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNameTab('ALL')}
-                  className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
-                    nameTab === 'ALL'
-                      ? 'bg-white text-slate-950 border-white'
-                      : 'bg-slate-950 text-slate-300 border-white/15 hover:bg-slate-800'
-                  }`}
-                >
-                  Semua ({nameCounts.total})
-                </button>
-              </div>
-              <span className="px-2.5 py-1 rounded-lg bg-slate-950 border border-white/10 text-slate-300 font-mono">
-                Target PostGIS: <strong className="text-sky-300">{activeSupabaseTable || 'Tidak terhubung'}</strong>
-              </span>
             </div>
           )}
 
@@ -1286,18 +1672,18 @@ export default function SyncMapAreaModal({
             </table>
           )}
 
-          {modalMode === 'INJECT_NAMES_TO_POSTGIS' && (
+          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-900 text-slate-300 text-[10px] uppercase tracking-wider z-10 border-b border-white/15">
                 <tr>
                   <th className="py-2 px-2.5 w-10 text-center">
-                    {selectableNameVisible.length > 0 && (
+                    {selectablePostgisVisible.length > 0 && (
                       <button
                         type="button"
                         onClick={() => {
-                          const keys = selectableNameVisible.map(r => r.uid);
-                          const allSel = keys.every(k => selectedNameUids.has(k));
-                          setSelectedNameUids((prev) => {
+                          const keys = selectablePostgisVisible.map(r => r.uid);
+                          const allSel = keys.every(k => selectedPostgisUids.has(k));
+                          setSelectedPostgisUids((prev) => {
                             const next = new Set(prev);
                             if (allSel) keys.forEach(k => next.delete(k));
                             else keys.forEach(k => next.add(k));
@@ -1306,7 +1692,7 @@ export default function SyncMapAreaModal({
                         }}
                         className="text-sky-400 hover:text-sky-300 cursor-pointer inline-flex items-center justify-center"
                       >
-                        {selectableNameVisible.every(r => selectedNameUids.has(r.uid)) ? (
+                        {selectablePostgisVisible.every(r => selectedPostgisUids.has(r.uid)) ? (
                           <CheckSquare className="w-4 h-4" />
                         ) : (
                           <Square className="w-4 h-4" />
@@ -1315,28 +1701,29 @@ export default function SyncMapAreaModal({
                     )}
                   </th>
                   <th className="py-2 px-2">ID / Desa / Span / No.</th>
-                  <th className="py-2 px-2">Nama Awal (Peta)</th>
-                  <th className="py-2 px-2">Nama Final PostGIS Saat Ini</th>
+                  <th className="py-2 px-2">Nilai SHP (<span className="text-amber-300">{targetShpColumn}</span>) Saat Ini</th>
                   <th className="py-2 px-2 text-center w-8"></th>
-                  <th className="py-2 px-2">Nama Update (DB Web) → namafinal</th>
+                  <th className="py-2 px-2">Hasil Gabungan Data DB → <span className="text-sky-300">{targetShpColumn}</span></th>
                   <th className="py-2 px-2 text-right">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {visibleNameRows.length === 0 ? (
+                {visiblePostgisRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-10 text-center text-slate-500 text-xs">
-                      Tidak ada baris PostGIS yang cocok pada filter ini (pastikan layer PostGIS live Supabase aktif).
+                    <td colSpan={6} className="py-10 text-center text-slate-500 text-xs">
+                      {selectedDbFieldKeys.length === 0
+                        ? 'Pilih minimal 1 kolom database sumber di panel atas.'
+                        : 'Tidak ada baris PostGIS yang cocok pada filter ini.'}
                     </td>
                   </tr>
                 ) : (
-                  visibleNameRows.map((row) => {
-                    const isChecked = selectedNameUids.has(row.uid);
+                  visiblePostgisRows.map((row) => {
+                    const isChecked = selectedPostgisUids.has(row.uid);
                     return (
                       <tr
                         key={row.uid}
                         onClick={() => {
-                          setSelectedNameUids((prev) => {
+                          setSelectedPostgisUids((prev) => {
                             const next = new Set(prev);
                             if (next.has(row.uid)) next.delete(row.uid);
                             else next.add(row.uid);
@@ -1353,24 +1740,21 @@ export default function SyncMapAreaModal({
                             className="accent-sky-500 cursor-pointer"
                           />
                         </td>
-                        <td className="py-2 px-2 font-mono">
+                        <td className="py-2 px-2 font-mono whitespace-nowrap">
                           <div className="font-bold text-white">No. {row.nobid} <span className="text-[10px] text-slate-400">(PG #{row.postgisId})</span></div>
                           <div className="text-[10px] text-slate-400">{row.desa} &bull; {row.span}</div>
                         </td>
-                        <td className="py-2 px-2 text-slate-400 text-[11px]">
-                          {row.postgisNamaAwal || '-'}
-                        </td>
-                        <td className="py-2 px-2 text-slate-300">
-                          {row.postgisNamaFinal || <span className="text-slate-500 italic">Kosong</span>}
+                        <td className="py-2 px-2 text-slate-300 max-w-[260px] whitespace-pre-wrap break-words">
+                          {row.currentShpVal || <span className="text-slate-500 italic">Kosong</span>}
                         </td>
                         <td className="py-2 px-2 text-center text-slate-500">
                           <ArrowRight className="w-3.5 h-3.5 inline" />
                         </td>
-                        <td className="py-2 px-2 font-bold text-sky-300">
-                          {row.danomNama}
+                        <td className="py-2 px-2 font-semibold text-sky-300 max-w-[340px] whitespace-pre-wrap break-words">
+                          {row.composedNewVal || <span className="text-slate-500 italic">Kosong (Akan di-NULL-kan)</span>}
                         </td>
-                        <td className="py-2 px-2 text-right">
-                          {row.status === 'DIFF_NAME' ? (
+                        <td className="py-2 px-2 text-right whitespace-nowrap">
+                          {row.status === 'DIFF_VALUE' ? (
                             <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px] font-bold">
                               Siap Suntik
                             </span>
@@ -1533,9 +1917,9 @@ export default function SyncMapAreaModal({
                 <strong className="text-white">{selectedInjectCount}</strong> bidang baru dicentang untuk di-inject ke Database Web.
               </span>
             )}
-            {modalMode === 'INJECT_NAMES_TO_POSTGIS' && (
+            {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
               <span>
-                <strong className="text-white">{selectedNameCount}</strong> nama update dipilih untuk disuntik ke PostGIS <code className="text-sky-300">namafinal</code>.
+                <strong className="text-white">{selectedPostgisCount}</strong> baris siap disuntik ke kolom <code className="text-sky-300">{targetShpColumn}</code> PostGIS.
               </span>
             )}
             {modalMode === 'AREA_TO_DANOM' && (
@@ -1576,11 +1960,11 @@ export default function SyncMapAreaModal({
               </button>
             )}
 
-            {modalMode === 'INJECT_NAMES_TO_POSTGIS' && (
+            {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
               <button
                 type="button"
-                onClick={handleApplyNameToPostgis}
-                disabled={isApplying || selectedNameCount === 0 || !activeSupabaseTable}
+                onClick={handleApplyCustomToPostgis}
+                disabled={isApplying || selectedPostgisCount === 0 || !activeSupabaseTable || selectedDbFieldKeys.length === 0}
                 className="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-slate-950 text-xs font-black shadow-lg shadow-sky-500/20 flex items-center gap-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {isApplying ? (
@@ -1591,7 +1975,7 @@ export default function SyncMapAreaModal({
                 ) : (
                   <>
                     <UploadCloud className="w-4 h-4" />
-                    <span>Suntik {selectedNameCount} Nama ke namafinal PostGIS</span>
+                    <span>Suntik {selectedPostgisCount} Baris ke "{targetShpColumn}"</span>
                   </>
                 )}
               </button>

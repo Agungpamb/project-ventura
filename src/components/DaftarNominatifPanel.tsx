@@ -1215,184 +1215,190 @@ export default function DaftarNominatifPanel({
           </div>
         )}
 
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2.5 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20">
+        <div className="space-y-3.5 min-w-0">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="p-2.5 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20 shrink-0">
                 <FileSpreadsheet className="w-6 h-6" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <span className="text-[10px] font-extrabold text-emerald-400 uppercase tracking-widest block font-mono">
                   DOKUMEN RESMI INVENTARISASI ROW
                 </span>
-                <h1 className="text-lg md:text-xl font-black text-white tracking-tight font-sans">
+                <h1 className="text-lg md:text-xl font-black text-white tracking-tight font-sans break-words">
                   Daftar Nominatif Ground Inventory (1 Bidang = 1 Baris)
                 </h1>
               </div>
             </div>
-            <p className="text-xs text-slate-400 max-w-3xl font-sans">
+            <p className="text-xs text-slate-400 max-w-4xl font-sans leading-relaxed">
               Menampilkan rincian nominatif lengkap tanah, identitas pemilik, alas hak, penutup lahan, data bangunan, serta daftar tanaman secara komprehensif per bidang lahan.
             </p>
           </div>
 
-          {/* Top Action Buttons */}
-          <div className="flex flex-wrap items-center gap-2 self-start md:self-auto shrink-0">
-            {/* Tombol Khusus Admin: Generate Folder Inject, Pindah Folder, & Cek Sinkronisasi Folder Drive */}
-            {role === 'ADMIN' && (
+          {/* Top Action Buttons - Rapi, responsif multi-baris agar tidak terpotong di layar laptop */}
+          <div className="p-2.5 rounded-2xl bg-slate-950/55 border border-white/10 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 min-w-0">
+            {/* Grup Kiri: Alat Admin & Mutasi Bidang */}
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              {/* Tombol Khusus Admin: Generate Folder Inject, Pindah Folder, & Cek Sinkronisasi Folder Drive */}
+              {role === 'ADMIN' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDriveSyncInitialSelectedCodes(undefined);
+                    setDriveSyncOpenMovePanel(false);
+                    setIsDriveSyncModalOpen(true);
+                  }}
+                  className="px-3 py-1.5 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 text-xs font-black rounded-xl transition-all shadow-md shadow-amber-500/20 border border-amber-300/40 flex items-center gap-1.5 cursor-pointer"
+                  title="Khusus Admin: Buat otomatis folder Drive, pindahkan folder antar Desa/Span, & cek kesesuaian nama folder Drive dengan Database"
+                >
+                  <FolderSync className="w-3.5 h-3.5 text-slate-950 shrink-0" />
+                  <span>Otomatisasi &amp; Cek Folder Drive</span>
+                  {records.filter(r => !(r.DRIVE_FOLDER_ID || '').trim()).length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full bg-slate-950 text-amber-300 text-[10px] font-black leading-none">
+                      {records.filter(r => !(r.DRIVE_FOLDER_ID || '').trim()).length} Kosong
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {/* Tombol Khusus Admin: Reverse Workflow Tarik & Petakan Link File Drive -> Database */}
+              {role === 'ADMIN' && (
+                <button
+                  type="button"
+                  onClick={() => setIsReverseSyncModalOpen(true)}
+                  className="px-3 py-1.5 bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-500 hover:to-sky-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-sky-600/20 border border-sky-400/35 flex items-center gap-1.5 cursor-pointer"
+                  title="Khusus Admin: Scan file yang diunggah langsung ke folder Google Drive tapi belum nempel di database, auto-rekomendasi kategori, rapikan/rename, dan tempelkan linknya ke database"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-white-keep shrink-0" />
+                  <span>Reverse Sync Link Drive</span>
+                </button>
+              )}
+
+              {/* Tombol Khusus Admin: Sinkronisasi 2 Arah Peta PostGIS <-> Danom */}
+              {role === 'ADMIN' && (
+                <button
+                  type="button"
+                  onClick={() => setIsSyncMapAreaModalOpen(true)}
+                  className="px-3 py-1.5 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-teal-600/20 border border-teal-400/35 flex items-center gap-1.5 cursor-pointer"
+                  title="Khusus Admin: Inject bidang baru dari peta PostGIS, suntik kolom custom/namafinal ke SHP PostGIS, & samakan luas dari peta"
+                >
+                  <Layers className="w-3.5 h-3.5 text-white-keep shrink-0" />
+                  <span>Sinkron Peta ↔ Danom</span>
+                </button>
+              )}
+
+              {/* Tombol Gabung Bidang (Merge) */}
               <button
-                type="button"
                 onClick={() => {
-                  setDriveSyncInitialSelectedCodes(undefined);
-                  setDriveSyncOpenMovePanel(false);
-                  setIsDriveSyncModalOpen(true);
+                  if (selectedRecordCodes.size === 2) {
+                    const keys = Array.from(selectedRecordCodes);
+                    const recA = records.find(r => getRecordUniqueKey(r) === keys[0]);
+                    const recB = records.find(r => getRecordUniqueKey(r) === keys[1]);
+                    if (recA && recB) {
+                      const desaA = (recA.DESA || '').trim().toUpperCase();
+                      const desaB = (recB.DESA || '').trim().toUpperCase();
+                      const spanA = (recA.SPAN || '').trim().toUpperCase();
+                      const spanB = (recB.SPAN || '').trim().toUpperCase();
+                      if (desaA === desaB && spanA === spanB) {
+                        setMergePair([recA, recB]);
+                        setIsMergeModalOpen(true);
+                        return;
+                      }
+                    }
+                  }
+                  setQuickPickerMode('MERGE');
+                  setIsQuickPickerOpen(true);
                 }}
-                className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-400 hover:to-yellow-400 text-slate-950 text-xs font-black rounded-xl transition-all shadow-md shadow-amber-500/20 border border-amber-300/40 flex items-center gap-2 cursor-pointer"
-                title="Khusus Admin: Buat otomatis folder Drive, pindahkan folder antar Desa/Span, & cek kesesuaian nama folder Drive dengan Database"
+                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-emerald-700/20 border border-emerald-500/30 flex items-center gap-1.5 cursor-pointer"
+                title="Gabung 2 Bidang Tanah dan sesuaikan nomor urut n-1"
               >
-                <FolderSync className="w-4 h-4 text-slate-950" />
-                <span>Otomatisasi & Cek Folder Drive</span>
-                {records.filter(r => !(r.DRIVE_FOLDER_ID || '').trim()).length > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-full bg-slate-950 text-amber-300 text-[10px] font-black">
-                    {records.filter(r => !(r.DRIVE_FOLDER_ID || '').trim()).length} Kosong
+                <GitMerge className="w-3.5 h-3.5 shrink-0" />
+                <span>Gabung Bidang</span>
+                {selectedRecordCodes.size === 2 && (
+                  <span className="w-4 h-4 rounded-full bg-white text-emerald-800 text-[10px] font-black flex items-center justify-center leading-none">
+                    2
                   </span>
                 )}
               </button>
-            )}
 
-            {/* Tombol Khusus Admin: Reverse Workflow Tarik & Petakan Link File Drive -> Database */}
-            {role === 'ADMIN' && (
+              {/* Tombol Pecah Bidang (Split) */}
               <button
-                type="button"
-                onClick={() => setIsReverseSyncModalOpen(true)}
-                className="px-3.5 py-2 bg-gradient-to-r from-indigo-600 to-sky-600 hover:from-indigo-500 hover:to-sky-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-sky-600/20 border border-sky-400/35 flex items-center gap-2 cursor-pointer"
-                title="Khusus Admin: Scan file yang diunggah langsung ke folder Google Drive tapi belum nempel di database, auto-rekomendasi kategori, rapikan/rename, dan tempelkan linknya ke database"
-              >
-                <Link2 className="w-4 h-4 text-white-keep" />
-                <span>Reverse Sync Link Drive</span>
-              </button>
-            )}
-
-            {/* Tombol Khusus Admin: Sinkronisasi 2 Arah Peta PostGIS <-> Danom */}
-            {role === 'ADMIN' && (
-              <button
-                type="button"
-                onClick={() => setIsSyncMapAreaModalOpen(true)}
-                className="px-3.5 py-2 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white-keep text-xs font-black rounded-xl transition-all shadow-md shadow-teal-600/20 border border-teal-400/35 flex items-center gap-2 cursor-pointer"
-                title="Khusus Admin: Inject bidang baru dari peta PostGIS (centang dulu + auto-hitung luas), suntik nama update Danom ke PostGIS namafinal, & samakan luas dari peta"
-              >
-                <Layers className="w-4 h-4 text-white-keep" />
-                <span>Sinkron Peta ↔ Danom</span>
-              </button>
-            )}
-
-            {/* Tombol Gabung Bidang (Merge) */}
-            <button
-              onClick={() => {
-                if (selectedRecordCodes.size === 2) {
-                  const keys = Array.from(selectedRecordCodes);
-                  const recA = records.find(r => getRecordUniqueKey(r) === keys[0]);
-                  const recB = records.find(r => getRecordUniqueKey(r) === keys[1]);
-                  if (recA && recB) {
-                    const desaA = (recA.DESA || '').trim().toUpperCase();
-                    const desaB = (recB.DESA || '').trim().toUpperCase();
-                    const spanA = (recA.SPAN || '').trim().toUpperCase();
-                    const spanB = (recB.SPAN || '').trim().toUpperCase();
-                    if (desaA === desaB && spanA === spanB) {
-                      setMergePair([recA, recB]);
-                      setIsMergeModalOpen(true);
+                onClick={() => {
+                  if (selectedRecordCodes.size === 1) {
+                    const key = Array.from(selectedRecordCodes)[0];
+                    const rec = records.find(r => getRecordUniqueKey(r) === key);
+                    if (rec) {
+                      setSplitTarget(rec);
+                      setIsSplitModalOpen(true);
                       return;
                     }
                   }
-                }
-                setQuickPickerMode('MERGE');
-                setIsQuickPickerOpen(true);
-              }}
-              className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-emerald-700/20 border border-emerald-500/30 flex items-center gap-2 cursor-pointer"
-              title="Gabung 2 Bidang Tanah dan sesuaikan nomor urut n-1"
-            >
-              <GitMerge className="w-4 h-4" />
-              <span>Gabung Bidang</span>
-              {selectedRecordCodes.size === 2 && (
-                <span className="w-4 h-4 rounded-full bg-white text-emerald-800 text-[10px] font-black flex items-center justify-center">
-                  2
-                </span>
-              )}
-            </button>
+                  setQuickPickerMode('SPLIT');
+                  setIsQuickPickerOpen(true);
+                }}
+                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-amber-600/20 border border-amber-500/30 flex items-center gap-1.5 cursor-pointer"
+                title="Pecah 1 Bidang Tanah menjadi nomor-nomor berurutan"
+              >
+                <Scissors className="w-3.5 h-3.5 shrink-0" />
+                <span>Pecah Bidang</span>
+                {selectedRecordCodes.size === 1 && (
+                  <span className="w-4 h-4 rounded-full bg-white text-amber-800 text-[10px] font-black flex items-center justify-center leading-none">
+                    1
+                  </span>
+                )}
+              </button>
+            </div>
 
-            {/* Tombol Pecah Bidang (Split) */}
-            <button
-              onClick={() => {
-                if (selectedRecordCodes.size === 1) {
-                  const key = Array.from(selectedRecordCodes)[0];
-                  const rec = records.find(r => getRecordUniqueKey(r) === key);
-                  if (rec) {
-                    setSplitTarget(rec);
-                    setIsSplitModalOpen(true);
+            {/* Grup Kanan: Cetak & Ekspor */}
+            <div className="flex flex-wrap items-center gap-2 min-w-0 xl:justify-end">
+              <button
+                onClick={handlePrint}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl transition-all shadow-md border border-white/10 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>Cetak / PDF</span>
+              </button>
+              <button
+                onClick={handleExportExcel}
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-emerald-600/20 border border-emerald-400/30 flex items-center gap-1.5 cursor-pointer"
+                title="Download Daftar Nominatif dalam bentuk Excel (.xlsx) dengan pemisahan baris per sel"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-white shrink-0" />
+                <span>Download Excel (.xlsx)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedRecordCodes.size === 0) {
+                    alert('Centang minimal 1 bidang pada kolom PILIH di tabel terlebih dahulu untuk melakukan Download ZIP atau Push Batch Form Invent.');
                     return;
                   }
-                }
-                setQuickPickerMode('SPLIT');
-                setIsQuickPickerOpen(true);
-              }}
-              className="px-3.5 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-amber-600/20 border border-amber-500/30 flex items-center gap-2 cursor-pointer"
-              title="Pecah 1 Bidang Tanah menjadi nomor-nomor berurutan"
-            >
-              <Scissors className="w-4 h-4" />
-              <span>Pecah Bidang</span>
-              {selectedRecordCodes.size === 1 && (
-                <span className="w-4 h-4 rounded-full bg-white text-amber-800 text-[10px] font-black flex items-center justify-center">
-                  1
-                </span>
-              )}
-            </button>
-
-            <button
-              onClick={handlePrint}
-              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-xl transition-all shadow-md border border-white/10 flex items-center gap-2 cursor-pointer"
-            >
-              <Printer className="w-4 h-4 text-sky-400" />
-              Cetak / PDF
-            </button>
-            <button
-              onClick={handleExportExcel}
-              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl transition-all shadow-md shadow-emerald-600/20 border border-emerald-400/30 flex items-center gap-2 cursor-pointer"
-              title="Download Daftar Nominatif dalam bentuk Excel (.xlsx) dengan pemisahan baris per sel"
-            >
-              <FileSpreadsheet className="w-4 h-4 text-white" />
-              Download Excel (.xlsx)
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (selectedRecordCodes.size === 0) {
-                  alert('Centang minimal 1 bidang pada kolom PILIH di tabel terlebih dahulu untuk melakukan Download ZIP atau Push Batch Form Invent.');
-                  return;
-                }
-                setIsBatchFormModalOpen(true);
-              }}
-              className={`px-3.5 py-2 text-xs font-bold rounded-xl transition-all shadow-md border flex items-center gap-2 cursor-pointer ${
-                selectedRecordCodes.size > 0
-                  ? 'bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white border-sky-400/40 shadow-sky-600/25'
-                  : 'bg-slate-800 hover:bg-slate-700 text-sky-300 border-sky-500/30'
-              }`}
-              title="Download batch Form Invent (.zip) atau Push batch ke folder Google Drive masing-masing bidang yang dicentang"
-            >
-              <Archive className="w-4 h-4" />
-              <span>Batch Form Invent</span>
-              {selectedRecordCodes.size > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-white text-sky-900 text-[10px] font-black leading-none">
-                  {selectedRecordCodes.size}
-                </span>
-              )}
-            </button>
-            <button
-              onClick={handleExportCSV}
-              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-xl transition-all shadow-md border border-white/10 flex items-center gap-1.5 cursor-pointer"
-              title="Download format CSV"
-            >
-              <Download className="w-4 h-4 text-emerald-400" />
-              CSV
-            </button>
+                  setIsBatchFormModalOpen(true);
+                }}
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl transition-all shadow-md border flex items-center gap-1.5 cursor-pointer ${
+                  selectedRecordCodes.size > 0
+                    ? 'bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 text-white border-sky-400/40 shadow-sky-600/25'
+                    : 'bg-slate-800 hover:bg-slate-700 text-sky-300 border-sky-500/30'
+                }`}
+                title="Download batch Form Invent (.zip) atau Push batch ke folder Google Drive masing-masing bidang yang dicentang"
+              >
+                <Archive className="w-3.5 h-3.5 shrink-0" />
+                <span>Batch Form Invent</span>
+                {selectedRecordCodes.size > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-white text-sky-900 text-[10px] font-black leading-none">
+                    {selectedRecordCodes.size}
+                  </span>
+                )}
+              </button>
+              <button
+                onClick={handleExportCSV}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-xl transition-all shadow-md border border-white/10 flex items-center gap-1.5 cursor-pointer"
+                title="Download format CSV"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>CSV</span>
+              </button>
+            </div>
           </div>
         </div>
 

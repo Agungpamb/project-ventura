@@ -333,6 +333,92 @@ export async function fetchSupabasePostgisGeoJSONLayer(params: {
   }
 }
 
+export interface PostgisEditableColumn {
+  column_name: string;
+  data_type: string;
+  is_numeric: boolean;
+}
+
+export async function fetchPostgisEditableColumns(params: {
+  supabaseUrl?: string;
+  publishableKey?: string;
+  tableName: string;
+  timeoutMs?: number;
+}): Promise<PostgisEditableColumn[]> {
+  const {
+    supabaseUrl = DEFAULT_SUPABASE_URL,
+    publishableKey = DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+    tableName,
+    timeoutMs = 15000,
+  } = params;
+
+  const cleanUrl = supabaseUrl.trim().replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(`${cleanUrl}/rest/v1/rpc/get_postgis_editable_columns`, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(publishableKey),
+      body: JSON.stringify({ layer_name: tableName }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Gagal memuat kolom PostGIS (${resp.status}): ${errText || resp.statusText}`);
+    }
+    const cols = await resp.json();
+    return Array.isArray(cols) ? cols : [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function syncPostgisCustomField(params: {
+  supabaseUrl?: string;
+  publishableKey?: string;
+  tableName: string;
+  targetColumn: string;
+  updates: Array<{ id: number; val: string }>;
+  timeoutMs?: number;
+}): Promise<{ updated_count: number; table_name?: string; target_column?: string; data_type?: string }> {
+  const {
+    supabaseUrl = DEFAULT_SUPABASE_URL,
+    publishableKey = DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+    tableName,
+    targetColumn,
+    updates,
+    timeoutMs = 20000,
+  } = params;
+
+  const cleanUrl = supabaseUrl.trim().replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(`${cleanUrl}/rest/v1/rpc/sync_postgis_custom_field`, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(publishableKey),
+      body: JSON.stringify({
+        layer_name: tableName,
+        target_column: targetColumn,
+        updates,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Supabase RPC sync_postgis_custom_field gagal (${resp.status}): ${errText || resp.statusText}`);
+    }
+
+    const resJson = await resp.json();
+    return resJson || { updated_count: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function syncPostgisNamaFinal(params: {
   supabaseUrl?: string;
   publishableKey?: string;
