@@ -56,6 +56,16 @@ import {
   getAgencyLetterSheetHeaders
 } from './types';
 import { saveActivityLog, saveIntegrityLog } from './lib/activityStorage';
+import {
+  upsertPresenceSession,
+  markPresenceOffline,
+  subscribeActiveSessions,
+  isSessionLiveOnline,
+  formatActiveMenuLabel,
+  resetSessionLoginTimestamp,
+  RECENT_SESSION_WINDOW_MS,
+  type ActiveUserSession
+} from './lib/presenceStorage';
 import CacheDiffModal from './components/CacheDiffModal';
 import ProjectPdfConfigModal from './components/ProjectPdfConfigModal';
 import BackgroundPdfToast from './components/BackgroundPdfToast';
@@ -372,6 +382,11 @@ export default function App() {
   });
   const [isFieldNotifOpen, setIsFieldNotifOpen] = useState(false);
   const [isQcNotifOpen, setIsQcNotifOpen] = useState(false);
+  const [isOnlineUsersPopoverOpen, setIsOnlineUsersPopoverOpen] = useState(false);
+  const [activeSessions, setActiveSessions] = useState<ActiveUserSession[]>([]);
+  const [presenceError, setPresenceError] = useState<string | null>(null);
+  const [logsPreferredTab, setLogsPreferredTab] = useState<'activity' | 'integrity' | 'online'>('activity');
+  const [presenceNowTick, setPresenceNowTick] = useState<number>(() => Date.now());
   const [selectedRecordForQcInspect, setSelectedRecordForQcInspect] = useState<LandRecord | null>(null);
   const [loginRole, setLoginRole] = useState<'ADMIN' | 'FIELD' | 'QC' | 'GUEST'>('ADMIN');
   const [pinInput, setPinInput] = useState('');
@@ -1448,6 +1463,7 @@ export default function App() {
   // Handle Logout action
   const handleLogout = async () => {
     try {
+      await markPresenceOffline();
       localStorage.removeItem('project_ventura_guest_bypass');
       await logout();
       setUser(null);
@@ -1455,6 +1471,8 @@ export default function App() {
       setSpreadsheetId(null);
       setRecords([]);
       setRole(null);
+      setActiveSessions([]);
+      setIsOnlineUsersPopoverOpen(false);
       setOperatorName('');
       setActiveOperatorUsername('');
       setOperatorAssignedDesas([]);
@@ -3220,6 +3238,7 @@ export default function App() {
     // 1. Check for built-in Admin login
     if (userLower === 'agung763' || userLower === 'admin') {
       if (passTrimmed === rolePins.ADMIN || passTrimmed === 'djancok123') {
+        resetSessionLoginTimestamp();
         setRole('ADMIN');
         setOperatorName('agung763');
         localStorage.setItem('project_ventura_role', 'ADMIN');
@@ -3255,6 +3274,7 @@ export default function App() {
     }
 
     // Success! Log them in
+    resetSessionLoginTimestamp();
     const opDesas =
       matchedOp.role === 'ADMIN'
         ? []
@@ -3316,6 +3336,7 @@ export default function App() {
         setPinError('PIN Tamu salah. Masukkan "tamu123" atau biarkan kosong.');
         return;
       }
+      resetSessionLoginTimestamp();
       setRole('GUEST');
       localStorage.setItem('project_ventura_role', 'GUEST');
       setActiveMenu('dashboard');
@@ -3330,6 +3351,7 @@ export default function App() {
 
     const expectedPin = rolePins[loginRole];
     if (pinInput === expectedPin) {
+      resetSessionLoginTimestamp();
       setRole(loginRole);
       localStorage.setItem('project_ventura_role', loginRole);
       setPinInput('');
@@ -3341,7 +3363,10 @@ export default function App() {
 
   // Switch role action (returns to role selection screen)
   const handleSwitchRole = () => {
+    void markPresenceOffline();
     setRole(null);
+    setActiveSessions([]);
+    setIsOnlineUsersPopoverOpen(false);
     setOperatorName('');
     setActiveOperatorUsername('');
     setOperatorAssignedDesas([]);
@@ -4233,6 +4258,124 @@ export default function App() {
     window.addEventListener('focus', onFocusRefresh);
     return () => window.removeEventListener('focus', onFocusRefresh);
   }, [activeProjectId, projects, supabaseGeoConfigs, syncSupabaseLayersForProject]);
+
+  // Real-Time Online Presence Broadcast (runs for all logged-in users) & Admin Live Monitor
+  useEffect(() => {
+    if (!user || !token) return;
+
+    const currentProj = projects.find(p => p.id === activeProjectId);
+    const effOperatorName =
+      (operatorName && operatorName.trim()) ||
+      user.displayName ||
+      (user.email ? user.email.split('@')[0] : '') ||
+      'Pengguna';
+    const effAuthMode: 'GOOGLE' | 'GUEST_BYPASS' =
+      token === 'GUEST_BYPASS' || token === 'IFRAME_OPERATOR_BYPASS' ? 'GUEST_BYPASS' : 'GOOGLE';
+
+    const sendHeartbeat = () => {
+      void upsertPresenceSession({
+        operatorName: effOperatorName,
+        operatorUsername: activeOperatorUsername || '',
+        userEmail: user.email || '-',
+        userPhotoUrl: user.photoURL || undefined,
+        role: role || 'PILIH_PERAN',
+        projectId: activeProjectId || '',
+        projectName: currentProj?.name || activeProjectId || '-',
+        activeMenu: role ? activeMenu : 'pilih_peran',
+        activeMenuLabel: role ? formatActiveMenuLabel(activeMenu) : 'Memilih Jalur / Peran',
+        assignedDesas: role === 'ADMIN' ? [] : operatorAssignedDesas,
+        authMode: effAuthMode,
+        lastSeenAt: Date.now(),
+        isOnline: true
+      });
+    };
+
+    sendHeartbeat();
+
+    const intervalId = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        sendHeartbeat();
+      }
+    }, 45000);
+
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        sendHeartbeat();
+      }
+    };
+    const onUnload = () => {
+      void markPresenceOffline();
+    };
+
+    document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+    };
+  }, [
+    user,
+    token,
+    role,
+    operatorName,
+    activeOperatorUsername,
+    activeProjectId,
+    activeMenu,
+    operatorAssignedDesas,
+    projects
+  ]);
+
+  useEffect(() => {
+    if (!user || !token || role !== 'ADMIN') {
+      setActiveSessions([]);
+      setPresenceError(null);
+      return;
+    }
+
+    setPresenceError(null);
+    const unsub = subscribeActiveSessions(
+      (sessions) => {
+        setActiveSessions(sessions);
+        setPresenceNowTick(Date.now());
+        setPresenceError(null);
+      },
+      (err) => {
+        const msg = String(err?.message || err?.code || '');
+        if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) {
+          setPresenceError('Izin baca koleksi active_sessions belum aktif di Firestore Rules. Deploy firestore.rules terbaru via Firebase CLI agar monitor pengguna online aktif di server.');
+        } else {
+          setPresenceError(`Gagal memuat daftar pengguna online: ${msg || 'koneksi terputus'}`);
+        }
+      }
+    );
+
+    const tickId = window.setInterval(() => setPresenceNowTick(Date.now()), 20000);
+    return () => {
+      unsub();
+      window.clearInterval(tickId);
+    };
+  }, [user, token, role]);
+
+  const recentSessions24h = useMemo(() => {
+    const cutoff = presenceNowTick - RECENT_SESSION_WINDOW_MS;
+    return activeSessions
+      .filter((s) => (s.lastSeenAt || 0) >= cutoff)
+      .sort((a, b) => {
+        const aOn = Number(isSessionLiveOnline(a, presenceNowTick));
+        const bOn = Number(isSessionLiveOnline(b, presenceNowTick));
+        if (aOn !== bOn) return bOn - aOn;
+        return (b.lastSeenAt || 0) - (a.lastSeenAt || 0);
+      });
+  }, [activeSessions, presenceNowTick]);
+
+  const liveOnlineSessions = useMemo(
+    () => recentSessions24h.filter((s) => isSessionLiveOnline(s, presenceNowTick)),
+    [recentSessions24h, presenceNowTick]
+  );
 
   const [isAutoCreatingSheet, setIsAutoCreatingSheet] = useState(false);
 
@@ -5167,6 +5310,110 @@ export default function App() {
                   );
                 })()}
 
+                {/* ADMIN-Only Live Online Users Pill + Quick Monitor Popover */}
+                {role === 'ADMIN' && (
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsOnlineUsersPopoverOpen(prev => !prev)}
+                      className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-black transition-all cursor-pointer shrink-0 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/35"
+                      title={`Pengguna Online Saat Ini: ${liveOnlineSessions.length} Online (${recentSessions24h.length} sesi 24 jam terakhir)`}
+                    >
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${liveOnlineSessions.length > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'}`}></span>
+                      <Users className="w-3.5 h-3.5 shrink-0" />
+                      <span>{liveOnlineSessions.length} Online</span>
+                    </button>
+
+                    {isOnlineUsersPopoverOpen && (
+                      <>
+                        <div
+                          className="fixed inset-0 z-40"
+                          onClick={() => setIsOnlineUsersPopoverOpen(false)}
+                        />
+                        <div className="absolute right-0 mt-2 w-80 sm:w-96 max-h-[70vh] flex flex-col bg-slate-900 border border-white/15 rounded-2xl shadow-2xl z-50 overflow-hidden">
+                          <div className="px-4 py-3 bg-slate-950/80 border-b border-white/10 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                              <span className="text-xs font-extrabold text-white">
+                                Pengguna Online ({liveOnlineSessions.length})
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setIsOnlineUsersPopoverOpen(false)}
+                              className="p-1 text-slate-400 hover:text-white rounded-md cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="overflow-y-auto divide-y divide-white/5 p-2 space-y-1 max-h-[360px]">
+                            {presenceError && (
+                              <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-[10px] text-amber-200">
+                                {presenceError}
+                              </div>
+                            )}
+                            {recentSessions24h.length === 0 ? (
+                              <div className="py-8 text-center text-[11px] text-slate-400">
+                                Belum ada sesi login terekam saat ini.
+                              </div>
+                            ) : (
+                              recentSessions24h.slice(0, 15).map((sess) => {
+                                const isLive = isSessionLiveOnline(sess, presenceNowTick);
+                                const roleLabel =
+                                  sess.role === 'ADMIN' ? 'Admin' :
+                                  sess.role === 'FIELD' ? 'Lapangan' :
+                                  sess.role === 'QC' ? 'QC' :
+                                  sess.role === 'QC_ONLY' ? 'QC Baru' :
+                                  sess.role === 'GUEST' ? 'Tamu' : 'Pilih Peran';
+                                const diffMin = Math.max(0, Math.floor((presenceNowTick - (sess.lastSeenAt || 0)) / 60000));
+                                return (
+                                  <div key={sess.sessionId} className={`p-2.5 rounded-xl ${isLive ? 'bg-emerald-950/20' : 'opacity-65'}`}>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className={`w-2 h-2 rounded-full shrink-0 ${isLive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`}></span>
+                                        <span className="text-[11px] font-black text-white uppercase truncate">
+                                          {sess.operatorName || sess.userEmail}
+                                        </span>
+                                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/10 text-amber-300 font-bold uppercase shrink-0">
+                                          {roleLabel}
+                                        </span>
+                                      </div>
+                                      <span className={`text-[9px] font-mono shrink-0 ${isLive ? 'text-emerald-300 font-bold' : 'text-slate-400'}`}>
+                                        {isLive ? 'Online' : `${diffMin} mnt lalu`}
+                                      </span>
+                                    </div>
+                                    <div className="text-[10px] text-slate-400 mt-1 truncate pl-4">
+                                      {sess.userEmail} &bull; {sess.activeMenuLabel}
+                                    </div>
+                                    <div className="text-[9px] text-amber-300/80 truncate pl-4">
+                                      {sess.projectName}
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+
+                          <div className="p-2.5 bg-slate-950/70 border-t border-white/10">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsOnlineUsersPopoverOpen(false);
+                                setLogsPreferredTab('online');
+                                setActiveMenu('logs');
+                              }}
+                              className="w-full py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-black cursor-pointer transition-all"
+                            >
+                              Buka Monitor Lengkap Pengguna Online →
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {/* Role Badge and Switch */}
                 <div className="flex items-center gap-2 pl-2.5 border-l border-white/10 shrink-0">
                   {operatorName && (
@@ -5865,6 +6112,7 @@ export default function App() {
             {role === 'ADMIN' && (
               <button
                 onClick={() => {
+                  setLogsPreferredTab('activity');
                   setActiveMenu('logs');
                   if (!isSidebarPinned) setIsSidebarHovered(false);
                 }}
@@ -6870,6 +7118,9 @@ export default function App() {
                     onForceSyncMaster={handleManualSync}
                     onOpenDiffModal={handleOpenDiffModal}
                     isSyncingMaster={isLoadingData}
+                    onlineSessions={recentSessions24h}
+                    presenceError={presenceError}
+                    initialTab={logsPreferredTab}
                   />
                 )}
                 </Suspense>

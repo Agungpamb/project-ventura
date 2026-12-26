@@ -1,6 +1,86 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (active_sessions)
+    // ===============================================================
+    // Collection: active_sessions
+    // Document ID: {sessionId} (client session identifier, e.g. sess_<ts>_<rand>)
+    // Fields:
+    //   - sessionId: string (required when isOnline == true, must match doc ID, <= 128 chars)
+    //   - operatorName: string (required when isOnline == true, <= 200 chars)
+    //   - operatorUsername: string (required when isOnline == true, <= 128 chars)
+    //   - userEmail: string (required when isOnline == true, <= 254 chars)
+    //   - userPhotoUrl: string | null (optional, <= 2048 chars)
+    //   - role: string (required when isOnline == true, <= 64 chars)
+    //   - projectId: string (required when isOnline == true, <= 128 chars)
+    //   - projectName: string (required when isOnline == true, <= 256 chars)
+    //   - activeMenu: string (required when isOnline == true, <= 64 chars)
+    //   - activeMenuLabel: string (required when isOnline == true, <= 128 chars)
+    //   - assignedDesas: list (required when isOnline == true, <= 200 items)
+    //   - authMode: string (required when isOnline == true, 'GOOGLE' | 'GUEST_BYPASS')
+    //   - loginAt: number (required when isOnline == true, > 0)
+    //   - lastSeenAt: number (required, > 0)
+    //   - isOnline: bool (required)
+    //
+    // Note: App supports Google OAuth, PIN-login, and Guest Bypass modes where
+    // Firebase Auth (`request.auth`) may be null, matching `registered_operators`
+    // and `form_invent_print_queue`.
+    // ===============================================================
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function isValidOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalPhotoUrl(data) {
+      return !('userPhotoUrl' in data) ||
+        data.userPhotoUrl == null ||
+        (data.userPhotoUrl is string && data.userPhotoUrl.size() <= 2048);
+    }
+
+    function isValidActiveSession(data, sessionId) {
+      let allowedFields = [
+        'sessionId', 'operatorName', 'operatorUsername', 'userEmail',
+        'userPhotoUrl', 'role', 'projectId', 'projectName',
+        'activeMenu', 'activeMenuLabel', 'assignedDesas',
+        'authMode', 'loginAt', 'lastSeenAt', 'isOnline'
+      ];
+      let fullSessionFields = [
+        'sessionId', 'operatorName', 'operatorUsername', 'userEmail',
+        'role', 'projectId', 'projectName',
+        'activeMenu', 'activeMenuLabel', 'assignedDesas',
+        'authMode', 'loginAt', 'lastSeenAt', 'isOnline'
+      ];
+
+      return hasOnlyAllowedFields(data, allowedFields) &&
+        hasRequiredFields(data, ['lastSeenAt', 'isOnline']) &&
+        data.lastSeenAt is number && data.lastSeenAt > 0 &&
+        data.isOnline is bool &&
+        (data.isOnline == false || hasRequiredFields(data, fullSessionFields)) &&
+        (!('sessionId' in data) || (data.sessionId is string && data.sessionId == sessionId && data.sessionId.size() > 0 && data.sessionId.size() <= 128)) &&
+        isValidOptionalBoundedString(data, 'operatorName', 200) &&
+        isValidOptionalBoundedString(data, 'operatorUsername', 128) &&
+        isValidOptionalBoundedString(data, 'userEmail', 254) &&
+        isValidOptionalPhotoUrl(data) &&
+        isValidOptionalBoundedString(data, 'role', 64) &&
+        isValidOptionalBoundedString(data, 'projectId', 128) &&
+        isValidOptionalBoundedString(data, 'projectName', 256) &&
+        isValidOptionalBoundedString(data, 'activeMenu', 64) &&
+        isValidOptionalBoundedString(data, 'activeMenuLabel', 128) &&
+        (!('assignedDesas' in data) || (data.assignedDesas is list && data.assignedDesas.size() <= 200)) &&
+        (!('authMode' in data) || (data.authMode is string && data.authMode in ['GOOGLE', 'GUEST_BYPASS'])) &&
+        (!('loginAt' in data) || (data.loginAt is number && data.loginAt > 0));
+    }
     
     // Catch-all default deny
     match /{document=**} {
@@ -61,6 +141,14 @@ service cloud.firestore {
     // form_invent_print_queue collection
     match /form_invent_print_queue/{jobId} {
       allow read, write: if true;
+    }
+
+    // active_sessions collection (presence heartbeat & online operator monitoring)
+    match /active_sessions/{sessionId} {
+      allow read, delete: if true;
+      allow create: if isValidActiveSession(request.resource.data, sessionId);
+      allow update: if isValidActiveSession(request.resource.data, sessionId) &&
+                       (!('sessionId' in resource.data) || request.resource.data.sessionId == resource.data.sessionId);
     }
   }
 }
