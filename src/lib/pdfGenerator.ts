@@ -396,9 +396,25 @@ const canonicalSpanForMatch = (val: string): string => {
   return normalizeSpan(val);
 };
 
+const normalizeCodeCompactForMatch = (raw: any): string =>
+  String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
 const parseCompoundDrivenForMatch = (raw: string): { desa: string; span: string; nobid: string } | null => {
   const s = String(raw || '').trim();
   if (!s || (!s.includes('_') && !s.includes('/'))) return null;
+
+  const compoundRegex =
+    /^(.+?)[_\s\/]+((?:(?:T|TWR|TOWER|BP|TW|KP|P|BB|GI)[.\s_]*)?(?:[A-Z0-9]{1,8}[.\s_]*){0,2}\d+[A-Z]?[_\s]*[-–—][_\s]*(?:(?:T|TWR|TOWER|BP|TW|KP|P|BB|GI)[.\s_]*)?(?:[A-Z0-9]{1,8}[.\s_]*){0,2}\d+[A-Z]?)[_\s\/]+(\d+[A-Z]*)$/i;
+  const rm = s.replace(/_+/g, '_').match(compoundRegex);
+  if (rm) {
+    const cleanDesa = rm[1].replace(/[_\s]+/g, ' ').trim();
+    const cleanSpan = rm[2].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    const cleanNobid = rm[3].trim();
+    if (parseSpanEndpoints(cleanSpan).length === 2 && cleanDesa && cleanNobid) {
+      return { desa: cleanDesa, span: cleanSpan, nobid: cleanNobid };
+    }
+  }
+
   const parts = s.split(/[\/_]+/).map(p => p.trim()).filter(Boolean);
   if (parts.length < 3) return null;
   const spanIdx = parts.findIndex(p => parseSpanEndpoints(p).length === 2);
@@ -496,7 +512,10 @@ function findMatchedBidangFeature(
       if (!props) continue;
       const { rawCode, compound } = extractFeatureMatchFields(props, cMapping);
       if (recCodeUpper && rawCode) {
-        if (rawCode.toUpperCase() === recCodeUpper) {
+        if (
+          rawCode.toUpperCase() === recCodeUpper ||
+          normalizeCodeCompactForMatch(rawCode) === normalizeCodeCompactForMatch(recCodeUpper)
+        ) {
           return { matchedFeat: f, geojsonData: candidate.data, mapping: cMapping };
         }
         if (compound && recDesaNorm && recSpanCanon && recNobidNorm) {

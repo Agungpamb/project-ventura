@@ -380,9 +380,27 @@ function findPropExactCaseInsensitive(props: any, keys: string[]): string {
   return '';
 }
 
+function normalizeCodeCompact(raw: any): string {
+  return String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
 function parseCompoundDriven(raw: string): { desa: string; span: string; nobid: string } | null {
   const s = String(raw || '').trim();
   if (!s || (!s.includes('_') && !s.includes('/'))) return null;
+
+  // Match full-underscore or mixed-underscore codes e.g. "BUKIT_SEMBILAN_BP_41_-_BP_42_3" or "DESA_T.10_-_T.11_5A"
+  const compoundRegex =
+    /^(.+?)[_\s\/]+((?:(?:T|TWR|TOWER|BP|TW|KP|P|BB|GI)[.\s_]*)?(?:[A-Z0-9]{1,8}[.\s_]*){0,2}\d+[A-Z]?[_\s]*[-–—][_\s]*(?:(?:T|TWR|TOWER|BP|TW|KP|P|BB|GI)[.\s_]*)?(?:[A-Z0-9]{1,8}[.\s_]*){0,2}\d+[A-Z]?)[_\s\/]+(\d+[A-Z]*)$/i;
+  const rm = s.replace(/_+/g, '_').match(compoundRegex);
+  if (rm) {
+    const cleanDesa = rm[1].replace(/[_\s]+/g, ' ').trim();
+    const cleanSpan = rm[2].replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    const cleanNobid = rm[3].trim();
+    if (parseSpanEndpoints(cleanSpan).length >= 2 && cleanDesa && cleanNobid) {
+      return { desa: cleanDesa, span: cleanSpan, nobid: cleanNobid };
+    }
+  }
+
   const parts = s.split(/[\/_]+/).map(p => p.trim()).filter(Boolean);
   if (parts.length < 3) return null;
   const spanIdx = parts.findIndex(p => parseSpanEndpoints(p).length >= 2);
@@ -672,7 +690,12 @@ export default function SyncMapAreaModal({
     const recNobidNorm = normalizeNobid(recCodeComp?.nobid || rec.NOBID || '');
 
     if (recCodeUpper && fm.rawCodeUpper) {
-      if (fm.rawCodeUpper === recCodeUpper) return true;
+      if (
+        fm.rawCodeUpper === recCodeUpper ||
+        normalizeCodeCompact(fm.rawCodeUpper) === normalizeCodeCompact(recCodeUpper)
+      ) {
+        return true;
+      }
       if (fm.compound && recDesa && recSpanCanon && recNobidNorm) {
         if (
           isSameDesaName(fm.compound.desa, recDesa) &&
@@ -731,7 +754,12 @@ export default function SyncMapAreaModal({
         const pass1 = recCodeUpper
           ? landOnly.filter((fm) => {
               if (!fm.rawCodeUpper) return false;
-              if (fm.rawCodeUpper === recCodeUpper) return true;
+              if (
+                fm.rawCodeUpper === recCodeUpper ||
+                normalizeCodeCompact(fm.rawCodeUpper) === normalizeCodeCompact(recCodeUpper)
+              ) {
+                return true;
+              }
               if (fm.compound && recDesa && recSpanCanon && recNobidNorm) {
                 return (
                   isSameDesaName(fm.compound.desa, recDesa) &&
@@ -1023,10 +1051,15 @@ export default function SyncMapAreaModal({
         return;
       }
 
-      // Pass 1: exact CODE match within the same village/span
+      // Pass 1: exact CODE match within the same village/span (tahan spasi vs underscore)
       if (recCodeUpper) {
+        const recCodeCompact = normalizeCodeCompact(recCodeUpper);
         const codeMatch = spanPolys.find(
-          fm => !claimedPolyUids.has(fm.uid) && fm.rawCodeUpper && fm.rawCodeUpper === recCodeUpper
+          fm =>
+            !claimedPolyUids.has(fm.uid) &&
+            fm.rawCodeUpper &&
+            (fm.rawCodeUpper === recCodeUpper ||
+              (recCodeCompact && normalizeCodeCompact(fm.rawCodeUpper) === recCodeCompact))
         );
         if (codeMatch && codeMatch.nobid) {
           claimedPolyUids.add(codeMatch.uid);
