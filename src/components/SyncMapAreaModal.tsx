@@ -14,7 +14,9 @@ import {
   PlusCircle,
   UploadCloud,
   RefreshCw,
-  ArrowLeft
+  ArrowLeft,
+  ShieldCheck,
+  SlidersHorizontal
 } from 'lucide-react';
 import {
   type LandRecord,
@@ -59,10 +61,47 @@ interface SyncMapAreaModalProps {
   onSaveUpdatedRecords: (updatedRecords: LandRecord[], logDetails: string) => Promise<void>;
 }
 
-type ModalMode = 'AREA_TO_DANOM' | 'INJECT_NEW_PARCELS' | 'INJECT_CUSTOM_TO_POSTGIS';
+type ModalMode =
+  | 'AREA_TO_DANOM'
+  | 'INJECT_NEW_PARCELS'
+  | 'INJECT_CUSTOM_TO_POSTGIS'
+  | 'SYNC_NOBID_FROM_MAP';
 type MatchStatus = 'DIFF' | 'FORMAT_ONLY' | 'SAME' | 'UNMATCHED';
 type AreaFilterTab = 'NEEDS_UPDATE' | 'SAME' | 'UNMATCHED' | 'ALL';
 type PostgisSyncFilterTab = 'DIFF_VALUE' | 'SAME_VALUE' | 'ALL';
+type NobidSyncStatus =
+  | 'PROTECTED_MANUAL_ALPHA'
+  | 'MATCHED'
+  | 'MISMATCH_BY_CODE'
+  | 'SUGGESTED_RENAME'
+  | 'UNMATCHED_ORPHAN';
+type NobidFilterTab = 'NEEDS_SYNC' | 'PROTECTED_ALPHA' | 'MATCHED' | 'ORPHAN' | 'ALL';
+
+interface NobidSpanOption {
+  uid: string;
+  nobid: string;
+  driven: string;
+  nama: string;
+  area: number;
+}
+
+interface NobidSyncRow {
+  record: LandRecord;
+  recordKey: string;
+  desa: string;
+  span: string;
+  currentNobid: string;
+  currentCode: string;
+  nama: string;
+  currentLuasStr: string;
+  suggestedNobid: string | null;
+  suggestedDriven: string | null;
+  suggestedMapNama: string | null;
+  suggestedMapArea: number | null;
+  confidenceLabel: string;
+  status: NobidSyncStatus;
+  spanCandidates: NobidSpanOption[];
+}
 
 interface AreaSyncRow {
   record: LandRecord;
@@ -357,6 +396,44 @@ function parseCompoundDriven(raw: string): { desa: string; span: string; nobid: 
   return null;
 }
 
+function isBuildingPolygonProps(props: any): boolean {
+  if (!props || typeof props !== 'object') return false;
+  const sym = findPropExactCaseInsensitive(props, [
+    'symbology', 'simbologi', 'symbol', 'sym', 'ket_objek', 'objek', 'obyek', 'kategori'
+  ]);
+  return Boolean(sym && /bangunan/i.test(sym));
+}
+
+function isManualAlphaSuffixNobid(nobidRaw: any): boolean {
+  const norm = normalizeNobid(nobidRaw);
+  return /^\d+[A-Z]+$/i.test(norm);
+}
+
+function normalizePersonNameForMatch(raw: any): string {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/\((?:ALM|ALMH)\)/gi, ' ')
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function computeNameSimilarityScore(aRaw: any, bRaw: any): number {
+  const a = normalizePersonNameForMatch(aRaw);
+  const b = normalizePersonNameForMatch(bRaw);
+  if (!a || !b || a === 'KOSONG' || b === 'KOSONG') return 0;
+  if (a === b) return 70;
+  if ((a.length >= 4 && b.includes(a)) || (b.length >= 4 && a.includes(b))) return 52;
+  const tokA = a.split(' ').filter(t => t.length >= 2);
+  const tokB = new Set(b.split(' ').filter(t => t.length >= 2));
+  if (tokA.length === 0 || tokB.size === 0) return 0;
+  let shared = 0;
+  tokA.forEach(t => { if (tokB.has(t)) shared++; });
+  if (shared === 0) return 0;
+  const unionSize = new Set([...tokA, ...tokB]).size;
+  return Math.round((shared / Math.max(unionSize, 1)) * 55);
+}
+
 function extractFeatureMatchFields(props: any, cMapping?: LoadedGeoJSONLayerLike['fieldMapping']) {
   const rawCode = cMapping?.code && props[cMapping.code] !== undefined
     ? String(props[cMapping.code] || '').trim()
@@ -404,6 +481,7 @@ export default function SyncMapAreaModal({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [areaTab, setAreaTab] = useState<AreaFilterTab>('NEEDS_UPDATE');
   const [postgisTab, setPostgisTab] = useState<PostgisSyncFilterTab>('DIFF_VALUE');
+  const [nobidTab, setNobidTab] = useState<NobidFilterTab>('NEEDS_SYNC');
   const [onlyNamedAndDesaCandidates, setOnlyNamedAndDesaCandidates] = useState<boolean>(true);
 
   // Mode 2 (Custom SHP PostGIS Injector) states
@@ -414,10 +492,17 @@ export default function SyncMapAreaModal({
   const [customSeparator, setCustomSeparator] = useState<string>(' | ');
   const [includeFieldLabels, setIncludeFieldLabels] = useState<boolean>(false);
   const [skipEmptyComposed, setSkipEmptyComposed] = useState<boolean>(true);
+  const [isPostgisPreviewConfirmed, setIsPostgisPreviewConfirmed] = useState<boolean>(false);
+
+  // Mode 4 (NOBID Sync Map -> DB) states
+  const [syncNobidAlsoUpdateCode, setSyncNobidAlsoUpdateCode] = useState<boolean>(true);
+  const [syncNobidAlsoUpdateArea, setSyncNobidAlsoUpdateArea] = useState<boolean>(false);
+  const [manualTargetNobidByKey, setManualTargetNobidByKey] = useState<Record<string, string>>({});
 
   const [selectedAreaKeys, setSelectedAreaKeys] = useState<Set<string>>(new Set());
   const [selectedInjectUids, setSelectedInjectUids] = useState<Set<string>>(new Set());
   const [selectedPostgisUids, setSelectedPostgisUids] = useState<Set<string>>(new Set());
+  const [selectedNobidKeys, setSelectedNobidKeys] = useState<Set<string>>(new Set());
 
   const [isApplying, setIsApplying] = useState<boolean>(false);
   const [isRefreshingGeo, setIsRefreshingGeo] = useState<boolean>(false);
@@ -432,9 +517,12 @@ export default function SyncMapAreaModal({
     setSearchQuery('');
     setAreaTab('NEEDS_UPDATE');
     setPostgisTab('DIFF_VALUE');
+    setNobidTab('NEEDS_SYNC');
     setResultFeedback(null);
     setUseTwoDecimals(true);
     setSelectedInjectUids(new Set());
+    setIsPostgisPreviewConfirmed(false);
+    setManualTargetNobidByKey({});
 
     // Selalu tarik data PostGIS live terbaru setiap modal baru dibuka agar tidak memakai cache lama
     if (!wasOpen && onRefreshSupabaseGeo) {
@@ -546,10 +634,15 @@ export default function SyncMapAreaModal({
           const numericId = rawId !== undefined && rawId !== null && /^\d+$/.test(String(rawId).trim())
             ? parseInt(String(rawId).trim(), 10)
             : null;
+          const namaAwal = findPropExactCaseInsensitive(props, ['namaawal', 'nama_awal']);
+          const namaFinal = findPropExactCaseInsensitive(props, ['namafinal', 'nama_final']);
+          const namaFallback = findPropExactCaseInsensitive(props, ['nama', 'nama_pemilik', 'pemilik']);
+          const resolvedNama = (namaFinal || namaAwal || namaFallback || '').trim().toUpperCase();
           return {
             uid: `${layer.id || layerIdx}_${fIdx}`,
             postgisId: numericId,
             isSupabase: layer.source === 'supabase' || Boolean(layer.supabaseTable),
+            isBuildingOverlay: isBuildingPolygonProps(props),
             layerName: layer.name || 'Layer Peta Bidang',
             props,
             area,
@@ -560,7 +653,10 @@ export default function SyncMapAreaModal({
             span: fields.featSpan,
             spanCanon: canonicalSpanForMatch(fields.featSpan),
             nobid: fields.featNobid,
-            nobidNorm: normalizeNobid(fields.featNobid)
+            nobidNorm: normalizeNobid(fields.featNobid),
+            namaAwal: namaAwal.toUpperCase(),
+            namaFinal: namaFinal.toUpperCase(),
+            nama: resolvedNama
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -616,7 +712,7 @@ export default function SyncMapAreaModal({
     };
   }, [selectedDbFieldKeys, effectiveSeparator, includeFieldLabels]);
 
-  const { areaRows, unmatchedFeatures, postgisSyncRows } = useMemo(() => {
+  const { areaRows, unmatchedFeatures, scrappedBuildingCount, postgisSyncRows, nobidSyncRows } = useMemo(() => {
     const usedFeatureUids = new Set<string>();
     const postgisMatchesByFeatureUid = new Map<string, { rec: LandRecord; recKey: string }>();
 
@@ -631,8 +727,9 @@ export default function SyncMapAreaModal({
       let matchedFeatures: Array<(typeof indexedLayers)[0]['features'][0]> = [];
 
       for (const layer of indexedLayers) {
+        const landOnly = layer.features.filter(fm => !fm.isBuildingOverlay);
         const pass1 = recCodeUpper
-          ? layer.features.filter((fm) => {
+          ? landOnly.filter((fm) => {
               if (!fm.rawCodeUpper) return false;
               if (fm.rawCodeUpper === recCodeUpper) return true;
               if (fm.compound && recDesa && recSpanCanon && recNobidNorm) {
@@ -652,7 +749,7 @@ export default function SyncMapAreaModal({
         }
 
         if (recNobidNorm && recSpanCanon && recDesa) {
-          const pass2 = layer.features.filter((fm) =>
+          const pass2 = landOnly.filter((fm) =>
             fm.nobidNorm === recNobidNorm &&
             fm.spanCanon === recSpanCanon &&
             isSameDesaName(fm.desa, recDesa)
@@ -727,12 +824,17 @@ export default function SyncMapAreaModal({
       };
     });
 
-    // Mode 1: Inject New Parcels
+    // Mode 1: Inject New Parcels (scrap poligon bangunan seperti 9A / symbology BANGUNAN)
     const injectCandidates: InjectParcelCandidate[] = [];
     const seenCandidateKeys = new Set<string>();
+    let buildingScrapCount = 0;
 
     indexedLayers.forEach((layer) => {
       layer.features.forEach((fm) => {
+        if (fm.isBuildingOverlay) {
+          buildingScrapCount++;
+          return;
+        }
         if (usedFeatureUids.has(fm.uid)) return;
         const hitsAnyRecord = records.some((r) => doesRecordMatchFeature(r, fm));
         if (hitsAnyRecord) return;
@@ -819,10 +921,287 @@ export default function SyncMapAreaModal({
       });
     });
 
+    // Mode 4: Sinkron No. Bidang Peta -> DB (tanpa hapus data + lindungi sisipan alfabet manual bangunan/tanaman)
+    type PolyFeat = (typeof indexedLayers)[0]['features'][0];
+    const allLandFeatures: PolyFeat[] = [];
+    indexedLayers.forEach((layer) => {
+      layer.features.forEach((fm) => {
+        if (!fm.isBuildingOverlay) allLandFeatures.push(fm);
+      });
+    });
+
+    // Deduplicate land polygons per (desa|span|nobid) keeping first / Supabase layer
+    const dedupedLandFeatures: PolyFeat[] = [];
+    const seenPolyIdentity = new Set<string>();
+    allLandFeatures.forEach((fm) => {
+      const k = fm.desa && fm.spanCanon && fm.nobidNorm
+        ? `${normalizeDesa(fm.desa)}|${fm.spanCanon}|${fm.nobidNorm}`
+        : fm.uid;
+      if (seenPolyIdentity.has(k)) return;
+      seenPolyIdentity.add(k);
+      dedupedLandFeatures.push(fm);
+    });
+
+    const polysBySpanBucket = new Map<string, PolyFeat[]>();
+    dedupedLandFeatures.forEach((fm) => {
+      if (!fm.desa || !fm.spanCanon) return;
+      const bucketKey = `${normalizeDesa(fm.desa)}|${fm.spanCanon}`;
+      const arr = polysBySpanBucket.get(bucketKey) || [];
+      arr.push(fm);
+      polysBySpanBucket.set(bucketKey, arr);
+    });
+
+    // Group span candidate options cleanly sorted by nobid
+    const spanOptionsByBucket = new Map<string, NobidSpanOption[]>();
+    polysBySpanBucket.forEach((feats, bKey) => {
+      const opts = feats
+        .filter(f => Boolean(f.nobid))
+        .map(f => ({
+          uid: f.uid,
+          nobid: f.nobid,
+          driven: f.rawCode || `${String(f.desa).toUpperCase()}_${String(f.span).toUpperCase()}_${f.nobid}`,
+          nama: f.nama || '-',
+          area: f.area
+        }))
+        .sort((a, b) => a.nobid.localeCompare(b.nobid, undefined, { numeric: true, sensitivity: 'base' }));
+      spanOptionsByBucket.set(bKey, opts);
+    });
+
+    const claimedPolyUids = new Set<string>();
+    const nobidRowDrafts = new Map<string, NobidSyncRow>();
+    const unmatchedNormalRecords: Array<{
+      rec: LandRecord;
+      recKey: string;
+      desa: string;
+      span: string;
+      bucketKey: string;
+      currentNobid: string;
+      currentCode: string;
+      currentLuasNum: number;
+      spanOpts: NobidSpanOption[];
+    }> = [];
+
+    // Pass 1 & 0: Manual alpha protection + exact CODE / exact NOBID matches
+    records.forEach((rec) => {
+      const recKey = getRecordUniqueKey(rec);
+      const recDesa = String(rec.DESA || '').trim();
+      const recSpan = String(rec.SPAN || '').trim();
+      const recSpanCanon = canonicalSpanForMatch(recSpan);
+      const recNobidRaw = String(rec.NOBID || '').trim();
+      const recNobidNorm = normalizeNobid(recNobidRaw);
+      const recCode = String(rec.CODE || '').trim();
+      const recCodeUpper = recCode.toUpperCase();
+      const bucketKey = `${normalizeDesa(recDesa)}|${recSpanCanon}`;
+      const spanPolys = polysBySpanBucket.get(bucketKey) || [];
+      const spanOpts = spanOptionsByBucket.get(bucketKey) || [];
+
+      const hasOccupiedAsset =
+        (Array.isArray(rec.plants) && rec.plants.some(isPlantSlotOccupied)) ||
+        (Array.isArray(rec.buildings) && rec.buildings.some(isBuildingSlotOccupied));
+      const isZeroAssetOnly = String(rec.LUAS || '').trim() === '0' && hasOccupiedAsset;
+
+      if (isManualAlphaSuffixNobid(recNobidRaw) || isZeroAssetOnly) {
+        nobidRowDrafts.set(recKey, {
+          record: rec,
+          recordKey: recKey,
+          desa: recDesa || '-',
+          span: recSpan || '-',
+          currentNobid: recNobidRaw || '-',
+          currentCode: recCode,
+          nama: String(rec.NAMA || '-'),
+          currentLuasStr: String(rec.LUAS || '').trim(),
+          suggestedNobid: null,
+          suggestedDriven: null,
+          suggestedMapNama: null,
+          suggestedMapArea: null,
+          confidenceLabel: isManualAlphaSuffixNobid(recNobidRaw)
+            ? 'Sisipan Alfabet (Bangunan/Tanaman Manual) — Dilindungi'
+            : 'Pemilik Bangunan/Tanaman Saja (Luas 0) — Dilindungi',
+          status: 'PROTECTED_MANUAL_ALPHA',
+          spanCandidates: spanOpts
+        });
+        return;
+      }
+
+      // Pass 1: exact CODE match within the same village/span
+      if (recCodeUpper) {
+        const codeMatch = spanPolys.find(
+          fm => !claimedPolyUids.has(fm.uid) && fm.rawCodeUpper && fm.rawCodeUpper === recCodeUpper
+        );
+        if (codeMatch && codeMatch.nobid) {
+          claimedPolyUids.add(codeMatch.uid);
+          const sameNum = codeMatch.nobidNorm === recNobidNorm;
+          nobidRowDrafts.set(recKey, {
+            record: rec,
+            recordKey: recKey,
+            desa: recDesa || '-',
+            span: recSpan || '-',
+            currentNobid: recNobidRaw || '-',
+            currentCode: recCode,
+            nama: String(rec.NAMA || '-'),
+            currentLuasStr: String(rec.LUAS || '').trim(),
+            suggestedNobid: sameNum ? null : codeMatch.nobid,
+            suggestedDriven: sameNum ? null : (codeMatch.rawCode || null),
+            suggestedMapNama: codeMatch.nama || null,
+            suggestedMapArea: codeMatch.area,
+            confidenceLabel: sameNum ? 'Sudah Sinkron (CODE & No. Bidang Sama)' : 'Kode DRIVEN Cocok (No. Bidang Berubah)',
+            status: sameNum ? 'MATCHED' : 'MISMATCH_BY_CODE',
+            spanCandidates: spanOpts
+          });
+          return;
+        }
+      }
+
+      // Pass 2: exact NOBID match in same Desa & Span
+      if (recNobidNorm) {
+        const numMatch = spanPolys.find(
+          fm => !claimedPolyUids.has(fm.uid) && fm.nobidNorm === recNobidNorm
+        );
+        if (numMatch) {
+          claimedPolyUids.add(numMatch.uid);
+          nobidRowDrafts.set(recKey, {
+            record: rec,
+            recordKey: recKey,
+            desa: recDesa || '-',
+            span: recSpan || '-',
+            currentNobid: recNobidRaw || '-',
+            currentCode: recCode,
+            nama: String(rec.NAMA || '-'),
+            currentLuasStr: String(rec.LUAS || '').trim(),
+            suggestedNobid: null,
+            suggestedDriven: null,
+            suggestedMapNama: numMatch.nama || null,
+            suggestedMapArea: numMatch.area,
+            confidenceLabel: 'Sudah Sinkron (No. Bidang Cocok di Peta)',
+            status: 'MATCHED',
+            spanCandidates: spanOpts
+          });
+          return;
+        }
+      }
+
+      const curLuasNum = parseFloat(String(rec.LUAS || '').replace(',', '.'));
+      unmatchedNormalRecords.push({
+        rec,
+        recKey,
+        desa: recDesa || '-',
+        span: recSpan || '-',
+        bucketKey,
+        currentNobid: recNobidRaw || '-',
+        currentCode: recCode,
+        currentLuasNum: Number.isFinite(curLuasNum) ? curLuasNum : 0,
+        spanOpts
+      });
+    });
+
+    // Pass 3: Greedy 1-to-1 Area + Name similarity matching per (DESA, SPAN) for mismatched/renumbered rows
+    const pairs: Array<{
+      orphanIdx: number;
+      poly: PolyFeat;
+      score: number;
+      reason: string;
+    }> = [];
+
+    unmatchedNormalRecords.forEach((item, orphanIdx) => {
+      const freePolys = (polysBySpanBucket.get(item.bucketKey) || []).filter(
+        fm => !claimedPolyUids.has(fm.uid) && Boolean(fm.nobid)
+      );
+      freePolys.forEach((fm) => {
+        const nameScore = computeNameSimilarityScore(item.rec.NAMA, fm.nama || fm.namaFinal || fm.namaAwal);
+        let areaScore = 0;
+        let areaNote = '';
+        if (item.currentLuasNum > 0 && fm.area > 0) {
+          const absDiff = Math.abs(item.currentLuasNum - fm.area);
+          const relDiff = absDiff / Math.max(fm.area, 1);
+          if (relDiff <= 0.015 || absDiff <= 1.0) {
+            areaScore = 60;
+            areaNote = `Luas ${(relDiff * 100).toFixed(2)}%`;
+          } else if (relDiff <= 0.04) {
+            areaScore = 48;
+            areaNote = `Luas ${(relDiff * 100).toFixed(2)}%`;
+          } else if (relDiff <= 0.08) {
+            areaScore = 30;
+            areaNote = `Luas ~${(relDiff * 100).toFixed(1)}%`;
+          } else if (relDiff <= 0.15) {
+            areaScore = 15;
+          } else if (relDiff > 0.35) {
+            areaScore = -40;
+          }
+        }
+        const total = nameScore + areaScore;
+        if (total >= 40) {
+          const reasons: string[] = [];
+          if (nameScore >= 40) reasons.push('Nama Cocok');
+          if (areaNote) reasons.push(areaNote);
+          pairs.push({
+            orphanIdx,
+            poly: fm,
+            score: total,
+            reason: reasons.join(' + ') || 'Kecocokan Atribut'
+          });
+        }
+      });
+    });
+
+    pairs.sort((a, b) => b.score - a.score);
+    const pairedOrphans = new Set<number>();
+    pairs.forEach((p) => {
+      if (pairedOrphans.has(p.orphanIdx) || claimedPolyUids.has(p.poly.uid)) return;
+      pairedOrphans.add(p.orphanIdx);
+      claimedPolyUids.add(p.poly.uid);
+      const item = unmatchedNormalRecords[p.orphanIdx];
+      nobidRowDrafts.set(item.recKey, {
+        record: item.rec,
+        recordKey: item.recKey,
+        desa: item.desa,
+        span: item.span,
+        currentNobid: item.currentNobid,
+        currentCode: item.currentCode,
+        nama: String(item.rec.NAMA || '-'),
+        currentLuasStr: String(item.rec.LUAS || '').trim(),
+        suggestedNobid: p.poly.nobid,
+        suggestedDriven: p.poly.rawCode || `${item.desa.toUpperCase()}_${item.span.toUpperCase()}_${p.poly.nobid}`,
+        suggestedMapNama: p.poly.nama || null,
+        suggestedMapArea: p.poly.area,
+        confidenceLabel: p.reason,
+        status: 'SUGGESTED_RENAME',
+        spanCandidates: item.spanOpts
+      });
+    });
+
+    unmatchedNormalRecords.forEach((item, idx) => {
+      if (pairedOrphans.has(idx)) return;
+      nobidRowDrafts.set(item.recKey, {
+        record: item.rec,
+        recordKey: item.recKey,
+        desa: item.desa,
+        span: item.span,
+        currentNobid: item.currentNobid,
+        currentCode: item.currentCode,
+        nama: String(item.rec.NAMA || '-'),
+        currentLuasStr: String(item.rec.LUAS || '').trim(),
+        suggestedNobid: null,
+        suggestedDriven: null,
+        suggestedMapNama: null,
+        suggestedMapArea: null,
+        confidenceLabel: item.spanOpts.length > 0
+          ? 'No. Tidak Ada di Peta — Pilih Target Manual Jika Perlu'
+          : 'Span Belum Terhubung Poligon Peta',
+        status: 'UNMATCHED_ORPHAN',
+        spanCandidates: item.spanOpts
+      });
+    });
+
+    const computedNobidRows: NobidSyncRow[] = records
+      .map(r => nobidRowDrafts.get(getRecordUniqueKey(r)))
+      .filter((x): x is NobidSyncRow => Boolean(x));
+
     return {
       areaRows: computedAreaRows,
       unmatchedFeatures: injectCandidates,
-      postgisSyncRows: computedCustomRows
+      scrappedBuildingCount: buildingScrapCount,
+      postgisSyncRows: computedCustomRows,
+      nobidSyncRows: computedNobidRows
     };
   }, [records, indexedLayers, useTwoDecimals, supabaseBidangLayer, targetShpColumn, composeRecordValue, skipEmptyComposed]);
 
@@ -927,6 +1306,66 @@ export default function SyncMapAreaModal({
     return scopedPostgisRows;
   }, [scopedPostgisRows, postgisTab]);
 
+  // Scoped Mode 4 (NOBID Sync Map -> DB) rows
+  const scopedNobidRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return nobidSyncRows
+      .filter((r) => {
+        if (desaFilter !== '__ALL__' && !isSameDesaName(r.desa, desaFilter)) return false;
+        if (q) {
+          const hay = `${r.desa} ${r.span} ${r.currentNobid} ${r.suggestedNobid || ''} ${r.nama} ${r.suggestedMapNama || ''} ${r.currentCode}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const dc = a.desa.localeCompare(b.desa, 'id-ID');
+        if (dc !== 0) return dc;
+        const sc = a.span.localeCompare(b.span, undefined, { numeric: true, sensitivity: 'base' });
+        if (sc !== 0) return sc;
+        return a.currentNobid.localeCompare(b.currentNobid, undefined, { numeric: true, sensitivity: 'base' });
+      });
+  }, [nobidSyncRows, desaFilter, searchQuery]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const autoKeys = scopedNobidRows
+      .filter(r => r.status === 'MISMATCH_BY_CODE' || r.status === 'SUGGESTED_RENAME')
+      .map(r => r.recordKey);
+    setSelectedNobidKeys(new Set(autoKeys));
+  }, [isOpen, desaFilter, scopedNobidRows.length]);
+
+  const nobidCounts = useMemo(() => {
+    let needsSync = 0, protectedAlpha = 0, matched = 0, orphan = 0;
+    scopedNobidRows.forEach((r) => {
+      if (r.status === 'PROTECTED_MANUAL_ALPHA') protectedAlpha++;
+      else if (r.status === 'MATCHED') matched++;
+      else if (r.status === 'MISMATCH_BY_CODE' || r.status === 'SUGGESTED_RENAME') needsSync++;
+      else orphan++;
+    });
+    return { needsSync, protectedAlpha, matched, orphan, total: scopedNobidRows.length };
+  }, [scopedNobidRows]);
+
+  const visibleNobidRows = useMemo(() => {
+    if (nobidTab === 'NEEDS_SYNC') {
+      return scopedNobidRows.filter(
+        r => r.status === 'MISMATCH_BY_CODE' || r.status === 'SUGGESTED_RENAME' || Boolean(manualTargetNobidByKey[r.recordKey])
+      );
+    }
+    if (nobidTab === 'PROTECTED_ALPHA') return scopedNobidRows.filter(r => r.status === 'PROTECTED_MANUAL_ALPHA');
+    if (nobidTab === 'MATCHED') return scopedNobidRows.filter(r => r.status === 'MATCHED');
+    if (nobidTab === 'ORPHAN') return scopedNobidRows.filter(r => r.status === 'UNMATCHED_ORPHAN');
+    return scopedNobidRows;
+  }, [scopedNobidRows, nobidTab, manualTargetNobidByKey]);
+
+  // Helper sample preview for Tab 2 Step 1 (before confirming preview)
+  const postgisSamplePreview = useMemo(() => {
+    for (const r of postgisSyncRows) {
+      if (r.composedNewVal) return r;
+    }
+    return postgisSyncRows[0] || null;
+  }, [postgisSyncRows]);
+
   if (!isOpen) return null;
 
   const selectableAreaVisible = visibleAreaRows.filter(r => r.targetLuasStr !== null && (r.status === 'DIFF' || r.status === 'FORMAT_ONLY'));
@@ -937,6 +1376,33 @@ export default function SyncMapAreaModal({
 
   const selectablePostgisVisible = visiblePostgisRows;
   const selectedPostgisCount = postgisSyncRows.filter(r => selectedPostgisUids.has(r.uid)).length;
+
+  const resolveEffectiveNobidTarget = (row: NobidSyncRow): { nobid: string; driven: string; area: number | null } | null => {
+    if (row.status === 'PROTECTED_MANUAL_ALPHA') return null;
+    const manualChoice = manualTargetNobidByKey[row.recordKey];
+    if (manualChoice !== undefined) {
+      if (!manualChoice) return null;
+      const cand = row.spanCandidates.find(c => c.nobid === manualChoice);
+      return {
+        nobid: manualChoice,
+        driven: cand?.driven || `${row.desa.toUpperCase()}_${row.span.toUpperCase()}_${manualChoice}`,
+        area: cand?.area ?? null
+      };
+    }
+    if (row.suggestedNobid) {
+      return {
+        nobid: row.suggestedNobid,
+        driven: row.suggestedDriven || `${row.desa.toUpperCase()}_${row.span.toUpperCase()}_${row.suggestedNobid}`,
+        area: row.suggestedMapArea
+      };
+    }
+    return null;
+  };
+
+  const selectableNobidVisible = visibleNobidRows.filter(r => resolveEffectiveNobidTarget(r) !== null);
+  const selectedNobidCount = nobidSyncRows.filter(
+    r => selectedNobidKeys.has(r.recordKey) && resolveEffectiveNobidTarget(r) !== null
+  ).length;
 
   const toggleDbField = (key: string) => {
     setSelectedDbFieldKeys((prev) =>
@@ -1131,6 +1597,69 @@ export default function SyncMapAreaModal({
     }
   };
 
+  const handleApplyNobidSync = async () => {
+    if (isApplying || selectedNobidCount === 0) return;
+
+    const updateByKey = new Map<string, { nobid: string; driven: string; areaStr: string | null }>();
+    nobidSyncRows.forEach((row) => {
+      if (!selectedNobidKeys.has(row.recordKey)) return;
+      if (row.status === 'PROTECTED_MANUAL_ALPHA') return;
+      const target = resolveEffectiveNobidTarget(row);
+      if (!target || !target.nobid) return;
+      const areaRounded = target.area !== null
+        ? (useTwoDecimals ? (Math.round(target.area * 100) / 100).toFixed(2) : String(Math.round(target.area)))
+        : null;
+      updateByKey.set(row.recordKey, {
+        nobid: target.nobid,
+        driven: target.driven,
+        areaStr: areaRounded
+      });
+    });
+
+    if (updateByKey.size === 0) return;
+
+    const scopeLabel = desaFilter === '__ALL__' ? 'Semua Desa' : `Desa ${desaFilter}`;
+    if (!window.confirm(
+      `Sinkronkan Nomor Bidang (${updateByKey.size} baris, ${scopeLabel}) mengikuti Peta tanpa menghapus data pemilik/berkas?\n\n` +
+      `• Baris sisipan alfabet manual (mis. 9A, bangunan/tanaman saja) tetap DILINDUNGI dan tidak diubah.\n` +
+      `• Update CODE/DRIVEN: ${syncNobidAlsoUpdateCode ? 'YA' : 'TIDAK'}\n` +
+      `• Sesuaikan LUAS: ${syncNobidAlsoUpdateArea ? 'YA' : 'TIDAK'}`
+    )) {
+      return;
+    }
+
+    setIsApplying(true);
+    setResultFeedback(null);
+    try {
+      const nextRecords = records.map((rec) => {
+        const key = getRecordUniqueKey(rec);
+        const upd = updateByKey.get(key);
+        if (!upd) return rec;
+        return {
+          ...rec,
+          NOBID: upd.nobid,
+          ...(syncNobidAlsoUpdateCode && upd.driven ? { CODE: upd.driven } : {}),
+          ...(syncNobidAlsoUpdateArea && upd.areaStr !== null ? { LUAS: upd.areaStr } : {}),
+          _lastModified: Date.now()
+        };
+      });
+
+      await onSaveUpdatedRecords(
+        nextRecords,
+        `Sinkron No. Bidang <- Peta (${updateByKey.size} bidang, ${scopeLabel}, tanpa hapus data)`
+      );
+      setManualTargetNobidByKey({});
+      setResultFeedback({
+        type: 'success',
+        text: `Berhasil menyinkronkan Nomor Bidang untuk ${updateByKey.size} data tanpa menghapus data pemilik/berkas (baris sisipan alfabet manual tetap terlindungi)!`
+      });
+    } catch (err: any) {
+      setResultFeedback({ type: 'error', text: err?.message || 'Gagal menyinkronkan nomor bidang.' });
+    } finally {
+      setIsApplying(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-[120] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
       <div className="w-full max-w-6xl max-h-[92vh] bg-slate-900 border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
@@ -1174,19 +1703,19 @@ export default function SyncMapAreaModal({
           </div>
         </div>
 
-        {/* 3-Mode Top Tabs */}
+        {/* 4-Mode Top Tabs */}
         <div className="px-4 pt-3 bg-slate-950/70 border-b border-white/10 flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => { setModalMode('INJECT_NEW_PARCELS'); setResultFeedback(null); }}
-            className={`px-3.5 py-2 rounded-t-xl text-xs font-black flex items-center gap-2 border-b-2 transition cursor-pointer ${
+            onClick={() => { setModalMode('INJECT_NEW_PARCELS'); setResultFeedback(null); setIsPostgisPreviewConfirmed(false); }}
+            className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
               modalMode === 'INJECT_NEW_PARCELS'
                 ? 'bg-slate-900 text-emerald-400 border-emerald-400'
                 : 'text-slate-400 hover:text-slate-200 border-transparent'
             }`}
           >
-            <PlusCircle className="w-4 h-4" />
-            <span>1. Inject Bidang Baru (Peta → DB Web)</span>
+            <PlusCircle className="w-4 h-4 shrink-0" />
+            <span>1. Inject Bidang Baru</span>
             <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-mono">
               {unmatchedFeatures.filter(c => c.hasValidIdentity).length}
             </span>
@@ -1194,15 +1723,15 @@ export default function SyncMapAreaModal({
 
           <button
             type="button"
-            onClick={() => { setModalMode('INJECT_CUSTOM_TO_POSTGIS'); setResultFeedback(null); }}
-            className={`px-3.5 py-2 rounded-t-xl text-xs font-black flex items-center gap-2 border-b-2 transition cursor-pointer ${
+            onClick={() => { setModalMode('INJECT_CUSTOM_TO_POSTGIS'); setResultFeedback(null); setIsPostgisPreviewConfirmed(false); }}
+            className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
               modalMode === 'INJECT_CUSTOM_TO_POSTGIS'
                 ? 'bg-slate-900 text-sky-400 border-sky-400'
                 : 'text-slate-400 hover:text-slate-200 border-transparent'
             }`}
           >
-            <UploadCloud className="w-4 h-4" />
-            <span>2. Suntik Data Custom ke SHP PostGIS</span>
+            <UploadCloud className="w-4 h-4 shrink-0" />
+            <span>2. Suntik Data ke SHP PostGIS</span>
             <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 text-[10px] font-mono">
               {postgisSyncRows.filter(r => r.status === 'DIFF_VALUE').length}
             </span>
@@ -1210,23 +1739,39 @@ export default function SyncMapAreaModal({
 
           <button
             type="button"
-            onClick={() => { setModalMode('AREA_TO_DANOM'); setResultFeedback(null); }}
-            className={`px-3.5 py-2 rounded-t-xl text-xs font-black flex items-center gap-2 border-b-2 transition cursor-pointer ${
+            onClick={() => { setModalMode('AREA_TO_DANOM'); setResultFeedback(null); setIsPostgisPreviewConfirmed(false); }}
+            className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
               modalMode === 'AREA_TO_DANOM'
                 ? 'bg-slate-900 text-amber-400 border-amber-400'
                 : 'text-slate-400 hover:text-slate-200 border-transparent'
             }`}
           >
-            <Layers className="w-4 h-4" />
-            <span>3. Sesuaikan Luas Danom ← Peta</span>
+            <Layers className="w-4 h-4 shrink-0" />
+            <span>3. Luas Danom ← Peta</span>
             <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-mono">
               {areaRows.filter(r => r.status === 'DIFF' || r.status === 'FORMAT_ONLY').length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => { setModalMode('SYNC_NOBID_FROM_MAP'); setResultFeedback(null); setIsPostgisPreviewConfirmed(false); }}
+            className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
+              modalMode === 'SYNC_NOBID_FROM_MAP'
+                ? 'bg-slate-900 text-violet-400 border-violet-400'
+                : 'text-slate-400 hover:text-slate-200 border-transparent'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>4. Sinkron No. Bidang ← Peta</span>
+            <span className="px-1.5 py-0.5 rounded-full bg-violet-500/20 text-violet-300 text-[10px] font-mono">
+              {nobidSyncRows.filter(r => r.status === 'MISMATCH_BY_CODE' || r.status === 'SUGGESTED_RENAME').length}
             </span>
           </button>
         </div>
 
         {/* Filter & Controls Bar */}
-        <div className="p-4 bg-slate-900/90 border-b border-white/10 space-y-3 overflow-y-auto max-h-[42vh]">
+        <div className="px-4 py-3 bg-slate-900/90 border-b border-white/10 space-y-2.5 shrink-0">
           <div className="flex flex-wrap items-center gap-3">
             <select
               value={desaFilter}
@@ -1239,16 +1784,18 @@ export default function SyncMapAreaModal({
               ))}
             </select>
 
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari Desa, Span, No. Bidang, Nama, DRIVEN..."
-                className="w-full pl-8 pr-3 py-1.5 bg-slate-950 border border-white/15 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
-              />
-            </div>
+            {!(modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && !isPostgisPreviewConfirmed) && (
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Cari Desa, Span, No. Bidang, Nama, DRIVEN..."
+                  className="w-full pl-8 pr-3 py-1.5 bg-slate-950 border border-white/15 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+            )}
 
             {modalMode !== 'INJECT_CUSTOM_TO_POSTGIS' && (
               <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-white/15 text-xs text-slate-200 font-semibold cursor-pointer select-none">
@@ -1273,213 +1820,160 @@ export default function SyncMapAreaModal({
                 <span>Hanya yang Lengkap Desa/Span/NoBid</span>
               </label>
             )}
+
+            {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
+              <span className="ml-auto px-2.5 py-1 rounded-lg bg-slate-950 border border-white/10 text-[11px] text-slate-300 font-mono">
+                Tabel PostGIS: <strong className="text-sky-300">{activeSupabaseTable || 'Tidak terhubung'}</strong>
+              </span>
+            )}
           </div>
 
-          {/* Mode 2: Custom SHP Column + Multi-Column DB Field Picker + Separator Builder */}
-          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
-            <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-sky-500/25 space-y-3">
-              {/* Row A: Target SHP Column, Quick Preset, Separator, Options */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
-                <div>
-                  <label className="block text-[10px] font-extrabold text-sky-300 uppercase tracking-wider mb-1">
-                    1. Kolom Tujuan di SHP PostGIS (Non-Kunci)
-                  </label>
-                  <select
-                    value={targetShpColumn}
-                    onChange={(e) => setTargetShpColumn(e.target.value)}
-                    className="w-full px-3 py-1.5 bg-slate-900 border border-sky-500/40 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-sky-400"
-                  >
-                    {availableTargetColumns.map((col) => (
-                      <option key={col.column_name} value={col.column_name}>
-                        {col.column_name} {col.is_numeric ? '[Angka]' : '[Teks]'}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-extrabold text-sky-300 uppercase tracking-wider mb-1">
-                    2. Pemisah Antar Kolom (Separator)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={separatorPresetId}
-                      onChange={(e) => setSeparatorPresetId(e.target.value)}
-                      className="flex-1 px-3 py-1.5 bg-slate-900 border border-white/15 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-sky-400"
-                    >
-                      {SEPARATOR_PRESETS.map((p) => (
-                        <option key={p.id} value={p.id}>{p.label}</option>
-                      ))}
-                    </select>
-                    {separatorPresetId === 'CUSTOM' && (
-                      <input
-                        type="text"
-                        value={customSeparator}
-                        onChange={(e) => setCustomSeparator(e.target.value)}
-                        placeholder="mis.  • "
-                        className="w-24 px-2.5 py-1.5 bg-slate-900 border border-sky-500/40 rounded-xl text-xs font-mono text-white focus:outline-none"
-                      />
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTargetShpColumn('namafinal');
-                      setSelectedDbFieldKeys(['NAMA']);
-                      setIncludeFieldLabels(false);
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-[11px] font-bold cursor-pointer"
-                    title="Preset cepat isi kolom namafinal dengan NAMA pemilik terbaru"
-                  >
-                    Preset: namafinal ← NAMA
-                  </button>
-                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-[11px] text-slate-200 font-semibold cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={includeFieldLabels}
-                      onChange={(e) => setIncludeFieldLabels(e.target.checked)}
-                      className="accent-sky-500 cursor-pointer"
-                    />
-                    <span>Pakai Label Kolom</span>
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-[11px] text-slate-200 font-semibold cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={skipEmptyComposed}
-                      onChange={(e) => setSkipEmptyComposed(e.target.checked)}
-                      className="accent-sky-500 cursor-pointer"
-                    />
-                    <span>Lewati Jika Kosong</span>
-                  </label>
-                </div>
+          {/* Mode 2 Step 2 Compact Bar (after user clicks Oke / Tampilkan Preview) */}
+          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && isPostgisPreviewConfirmed && (
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-950/90 border border-sky-500/30 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsPostgisPreviewConfirmed(false)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-sky-500/35 font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>← Ubah Pilihan Kolom</span>
+                </button>
+                <span className="text-slate-300">
+                  Target SHP: <strong className="text-amber-300 font-mono">{targetShpColumn}</strong>
+                </span>
+                <span className="text-slate-500">&bull;</span>
+                <span className="text-slate-300">
+                  Sumber: <strong className="text-sky-300">{selectedDbFieldKeys.join(' + ')}</strong>
+                </span>
               </div>
-
-              {/* Row B: Ordered Active DB Fields */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">
-                  <span>3. Kolom Database Sumber ({selectedDbFieldKeys.length} Dipilih — Klik Chip di Bawah untuk Tambah/Hapus)</span>
-                  {selectedDbFieldKeys.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDbFieldKeys([])}
-                      className="text-rose-400 hover:text-rose-300 underline cursor-pointer"
-                    >
-                      Kosongkan Pilihan
-                    </button>
-                  )}
-                </div>
-
-                {selectedDbFieldKeys.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-slate-900/90 border border-sky-500/25">
-                    {selectedDbFieldKeys.map((k, idx) => {
-                      const def = DB_INJECTABLE_FIELDS.find(f => f.key === k);
-                      if (!def) return null;
-                      return (
-                        <div
-                          key={k}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 text-[11px] font-bold"
-                        >
-                          <span className="text-[10px] font-mono text-amber-300">{idx + 1}.</span>
-                          <span>{def.shortLabel}</span>
-                          {idx > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => moveDbField(idx, -1)}
-                              className="p-0.5 hover:text-white cursor-pointer"
-                              title="Geser ke kiri"
-                            >
-                              <ArrowLeft className="w-3 h-3" />
-                            </button>
-                          )}
-                          {idx < selectedDbFieldKeys.length - 1 && (
-                            <button
-                              type="button"
-                              onClick={() => moveDbField(idx, 1)}
-                              className="p-0.5 hover:text-white cursor-pointer"
-                              title="Geser ke kanan"
-                            >
-                              <ArrowRight className="w-3 h-3" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => toggleDbField(k)}
-                            className="p-0.5 text-rose-300 hover:text-rose-200 cursor-pointer"
-                            title="Hapus kolom ini"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Selectable Field Pool */}
-                <div className="flex flex-wrap gap-1.5">
-                  {DB_INJECTABLE_FIELDS.map((def) => {
-                    const active = selectedDbFieldKeys.includes(def.key);
-                    return (
-                      <button
-                        key={def.key}
-                        type="button"
-                        onClick={() => toggleDbField(def.key)}
-                        className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold border transition cursor-pointer ${
-                          active
-                            ? 'bg-sky-500 text-slate-950 border-sky-300 font-black'
-                            : 'bg-slate-900 text-slate-300 border-white/10 hover:border-sky-400/50 hover:text-white'
-                        }`}
-                      >
-                        {active ? '✓ ' : '+ '}
-                        {def.label}
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPostgisTab('DIFF_VALUE')}
+                  className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                    postgisTab === 'DIFF_VALUE'
+                      ? 'bg-sky-500 text-slate-950 border-sky-400'
+                      : 'bg-slate-900 text-sky-300 border-sky-500/25 hover:bg-slate-800'
+                  }`}
+                >
+                  Siap Suntik ({postgisCounts.diff})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPostgisTab('SAME_VALUE')}
+                  className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                    postgisTab === 'SAME_VALUE'
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                      : 'bg-slate-900 text-emerald-300 border-emerald-500/25 hover:bg-slate-800'
+                  }`}
+                >
+                  Sudah Sama ({postgisCounts.same})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPostgisTab('ALL')}
+                  className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                    postgisTab === 'ALL'
+                      ? 'bg-white text-slate-950 border-white'
+                      : 'bg-slate-900 text-slate-300 border-white/15 hover:bg-slate-800'
+                  }`}
+                >
+                  Semua ({postgisCounts.total})
+                </button>
               </div>
+            </div>
+          )}
 
-              {/* Filter tabs for PostGIS sync rows */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+          {/* Mode 4 Sub-tabs & Options */}
+          {modalMode === 'SYNC_NOBID_FROM_MAP' && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setPostgisTab('DIFF_VALUE')}
+                    onClick={() => setNobidTab('NEEDS_SYNC')}
                     className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
-                      postgisTab === 'DIFF_VALUE'
-                        ? 'bg-sky-500 text-slate-950 border-sky-400'
-                        : 'bg-slate-900 text-sky-300 border-sky-500/25 hover:bg-slate-800'
+                      nobidTab === 'NEEDS_SYNC'
+                        ? 'bg-violet-500 text-white border-violet-400'
+                        : 'bg-slate-950 text-violet-300 border-violet-500/25 hover:bg-slate-800'
                     }`}
                   >
-                    Siap Suntik / Berbeda ({postgisCounts.diff})
+                    Perlu Sinkron ({nobidCounts.needsSync})
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPostgisTab('SAME_VALUE')}
+                    onClick={() => setNobidTab('PROTECTED_ALPHA')}
                     className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
-                      postgisTab === 'SAME_VALUE'
+                      nobidTab === 'PROTECTED_ALPHA'
                         ? 'bg-emerald-500 text-slate-950 border-emerald-400'
-                        : 'bg-slate-900 text-emerald-300 border-emerald-500/25 hover:bg-slate-800'
+                        : 'bg-slate-950 text-emerald-300 border-emerald-500/25 hover:bg-slate-800'
                     }`}
                   >
-                    Sudah Sama ({postgisCounts.same})
+                    Sisipan Alfabet / Dilindungi ({nobidCounts.protectedAlpha})
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPostgisTab('ALL')}
+                    onClick={() => setNobidTab('ORPHAN')}
                     className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
-                      postgisTab === 'ALL'
-                        ? 'bg-white text-slate-950 border-white'
-                        : 'bg-slate-900 text-slate-300 border-white/15 hover:bg-slate-800'
+                      nobidTab === 'ORPHAN'
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-950 text-amber-300 border-amber-500/25 hover:bg-slate-800'
                     }`}
                   >
-                    Semua ({postgisCounts.total})
+                    Perlu Cek Manual ({nobidCounts.orphan})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNobidTab('MATCHED')}
+                    className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                      nobidTab === 'MATCHED'
+                        ? 'bg-sky-500 text-slate-950 border-sky-400'
+                        : 'bg-slate-950 text-sky-300 border-sky-500/25 hover:bg-slate-800'
+                    }`}
+                  >
+                    Sudah Cocok ({nobidCounts.matched})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNobidTab('ALL')}
+                    className={`px-2.5 py-1 rounded-lg font-bold border transition cursor-pointer ${
+                      nobidTab === 'ALL'
+                        ? 'bg-white text-slate-950 border-white'
+                        : 'bg-slate-950 text-slate-300 border-white/15 hover:bg-slate-800'
+                    }`}
+                  >
+                    Semua ({nobidCounts.total})
                   </button>
                 </div>
-                <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/10 text-slate-300 font-mono">
-                  Tabel: <strong className="text-sky-300">{activeSupabaseTable || 'Tidak terhubung'}</strong>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-white/10 text-slate-200 font-semibold cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={syncNobidAlsoUpdateCode}
+                      onChange={(e) => setSyncNobidAlsoUpdateCode(e.target.checked)}
+                      className="accent-violet-500 cursor-pointer"
+                    />
+                    <span>Sekalian Update CODE/DRIVEN</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-white/10 text-slate-200 font-semibold cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={syncNobidAlsoUpdateArea}
+                      onChange={(e) => setSyncNobidAlsoUpdateArea(e.target.checked)}
+                      className="accent-violet-500 cursor-pointer"
+                    />
+                    <span>Sekalian Samakan LUAS</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-violet-500/10 border border-violet-500/25 text-violet-200 text-[11px] font-medium w-full">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  Hanya memperbarui <strong>No. Bidang (&amp; CODE)</strong> tanpa menghapus data pemilik/berkas. Baris sisipan alfabet manual (mis. <strong>9A / 1B</strong>, pemilik bangunan/tanaman saja) <strong>otomatis dilindungi</strong> dan tidak pernah diubah paksa.
                 </span>
               </div>
             </div>
@@ -1547,7 +2041,10 @@ export default function SyncMapAreaModal({
               <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-medium">
                 <Info className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  Menampilkan <strong>{scopedInjectRows.length}</strong> poligon peta yang belum masuk Database Web. <strong>Centang manual</strong> bidang yang ingin di-inject (luas terhitung otomatis).
+                  Menampilkan <strong>{scopedInjectRows.length}</strong> poligon bidang tanah yang belum masuk Database Web
+                  {scrappedBuildingCount > 0 && (
+                    <> (<strong className="text-amber-300">{scrappedBuildingCount}</strong> poligon symbology BANGUNAN / 9A otomatis di-scrap)</>
+                  )}.
                 </span>
               </div>
               {selectableInjectVisible.length > 0 && (
@@ -1595,8 +2092,213 @@ export default function SyncMapAreaModal({
           )}
         </div>
 
-        {/* Table Body per Active Mode */}
-        <div className="flex-1 overflow-auto p-3 bg-slate-950/60">
+        {/* Main Content Body per Active Mode */}
+        <div className="flex-1 overflow-auto p-3 sm:p-4 bg-slate-950/60">
+          {/* Mode 2 Step 1: Configurator ONLY (NO Preview until user clicks Oke!) */}
+          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && !isPostgisPreviewConfirmed && (
+            <div className="max-w-4xl mx-auto p-4 sm:p-5 rounded-2xl bg-slate-900 border border-sky-500/30 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                <div>
+                  <h4 className="text-sm font-black text-white flex items-center gap-2">
+                    <SlidersHorizontal className="w-4 h-4 text-sky-400" />
+                    <span>Langkah 1: Pilih Kolom SHP Tujuan, Kolom DB Sumber &amp; Pemisah</span>
+                  </h4>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Preview daftar baris tidak langsung dibuka. Tentukan kombinasi kolom di bawah ini, lalu klik <strong>Oke, Tampilkan Preview</strong>.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTargetShpColumn('namafinal');
+                    setSelectedDbFieldKeys(['NAMA']);
+                    setIncludeFieldLabels(false);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-xs font-bold cursor-pointer"
+                  title="Preset cepat isi kolom namafinal dengan NAMA pemilik terbaru"
+                >
+                  Preset Cepat: namafinal ← NAMA
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[11px] font-extrabold text-sky-300 uppercase tracking-wider mb-1.5">
+                    1. Kolom Tujuan di SHP PostGIS (Non-Kunci)
+                  </label>
+                  <select
+                    value={targetShpColumn}
+                    onChange={(e) => setTargetShpColumn(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-950 border border-sky-500/40 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-sky-400"
+                  >
+                    {availableTargetColumns.map((col) => (
+                      <option key={col.column_name} value={col.column_name}>
+                        {col.column_name} {col.is_numeric ? '[Angka]' : '[Teks]'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-extrabold text-sky-300 uppercase tracking-wider mb-1.5">
+                    2. Pemisah Antar Kolom (Separator)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={separatorPresetId}
+                      onChange={(e) => setSeparatorPresetId(e.target.value)}
+                      className="flex-1 px-3 py-2 bg-slate-950 border border-white/15 rounded-xl text-xs font-bold text-white focus:outline-none focus:border-sky-400"
+                    >
+                      {SEPARATOR_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>{p.label}</option>
+                      ))}
+                    </select>
+                    {separatorPresetId === 'CUSTOM' && (
+                      <input
+                        type="text"
+                        value={customSeparator}
+                        onChange={(e) => setCustomSeparator(e.target.value)}
+                        placeholder="mis.  • "
+                        className="w-28 px-3 py-2 bg-slate-950 border border-sky-500/40 rounded-xl text-xs font-mono text-white focus:outline-none"
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-white/10 text-xs text-slate-200 font-semibold cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={includeFieldLabels}
+                    onChange={(e) => setIncludeFieldLabels(e.target.checked)}
+                    className="accent-sky-500 cursor-pointer"
+                  />
+                  <span>Sertakan Label Kolom (mis. Nama: ..., NIK: ...)</span>
+                </label>
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-white/10 text-xs text-slate-200 font-semibold cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={skipEmptyComposed}
+                    onChange={(e) => setSkipEmptyComposed(e.target.checked)}
+                    className="accent-sky-500 cursor-pointer"
+                  />
+                  <span>Lewati Baris Jika Hasil Gabungan Kosong</span>
+                </label>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-extrabold text-slate-300 uppercase tracking-wider">
+                  <span>3. Pilih Kolom Database Sumber ({selectedDbFieldKeys.length} Dipilih — Klik Chip untuk Tambah/Hapus)</span>
+                  {selectedDbFieldKeys.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDbFieldKeys([])}
+                      className="text-rose-400 hover:text-rose-300 underline cursor-pointer"
+                    >
+                      Kosongkan Pilihan
+                    </button>
+                  )}
+                </div>
+
+                {selectedDbFieldKeys.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 p-2.5 rounded-xl bg-slate-950 border border-sky-500/30">
+                    {selectedDbFieldKeys.map((k, idx) => {
+                      const def = DB_INJECTABLE_FIELDS.find(f => f.key === k);
+                      if (!def) return null;
+                      return (
+                        <div
+                          key={k}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 text-xs font-bold"
+                        >
+                          <span className="text-[10px] font-mono text-amber-300">{idx + 1}.</span>
+                          <span>{def.shortLabel}</span>
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => moveDbField(idx, -1)}
+                              className="p-0.5 hover:text-white cursor-pointer"
+                              title="Geser ke kiri"
+                            >
+                              <ArrowLeft className="w-3 h-3" />
+                            </button>
+                          )}
+                          {idx < selectedDbFieldKeys.length - 1 && (
+                            <button
+                              type="button"
+                              onClick={() => moveDbField(idx, 1)}
+                              className="p-0.5 hover:text-white cursor-pointer"
+                              title="Geser ke kanan"
+                            >
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleDbField(k)}
+                            className="p-0.5 text-rose-300 hover:text-rose-200 cursor-pointer"
+                            title="Hapus kolom ini"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {DB_INJECTABLE_FIELDS.map((def) => {
+                    const active = selectedDbFieldKeys.includes(def.key);
+                    return (
+                      <button
+                        key={def.key}
+                        type="button"
+                        onClick={() => toggleDbField(def.key)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                          active
+                            ? 'bg-sky-500 text-slate-950 border-sky-300 font-black'
+                            : 'bg-slate-950 text-slate-300 border-white/10 hover:border-sky-400/50 hover:text-white'
+                        }`}
+                      >
+                        {active ? '✓ ' : '+ '}
+                        {def.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Single live example + Confirm Button */}
+              <div className="p-3.5 rounded-xl bg-slate-950/90 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs space-y-1 min-w-0">
+                  <div className="text-slate-400 font-bold uppercase text-[10px] tracking-wider">
+                    Simulasi 1 Sampel Hasil ke Kolom <span className="text-amber-300 font-mono">{targetShpColumn}</span>:
+                  </div>
+                  {selectedDbFieldKeys.length === 0 ? (
+                    <div className="text-rose-400 italic">Pilih minimal 1 kolom database sumber terlebih dahulu.</div>
+                  ) : postgisSamplePreview ? (
+                    <div className="text-sky-300 font-semibold break-words">
+                      <span className="text-slate-400 font-mono mr-1.5">[{postgisSamplePreview.desa} No.{postgisSamplePreview.nobid}]</span>
+                      {postgisSamplePreview.composedNewVal || '(Kosong)'}
+                    </div>
+                  ) : (
+                    <div className="text-slate-400 italic">Belum ada data sampel terisi.</div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsPostgisPreviewConfirmed(true)}
+                  disabled={selectedDbFieldKeys.length === 0 || !activeSupabaseTable}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-slate-950 text-xs font-black shadow-lg shadow-sky-500/20 flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <span>Oke, Tampilkan Preview ({scopedPostgisRows.length} Baris)</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
           {modalMode === 'INJECT_NEW_PARCELS' && (
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-900 text-slate-300 text-[10px] uppercase tracking-wider z-10 border-b border-white/15">
@@ -1686,7 +2388,7 @@ export default function SyncMapAreaModal({
             </table>
           )}
 
-          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
+          {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && isPostgisPreviewConfirmed && (
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-900 text-slate-300 text-[10px] uppercase tracking-wider z-10 border-b border-white/15">
                 <tr>
@@ -1775,6 +2477,173 @@ export default function SyncMapAreaModal({
                           ) : (
                             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-bold">
                               Sudah Sama
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          )}
+
+          {modalMode === 'SYNC_NOBID_FROM_MAP' && (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-900 text-slate-300 text-[10px] uppercase tracking-wider z-10 border-b border-white/15">
+                <tr>
+                  <th className="py-2 px-2.5 w-10 text-center">
+                    {selectableNobidVisible.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const keys = selectableNobidVisible.map(r => r.recordKey);
+                          const allSel = keys.every(k => selectedNobidKeys.has(k));
+                          setSelectedNobidKeys((prev) => {
+                            const next = new Set(prev);
+                            if (allSel) keys.forEach(k => next.delete(k));
+                            else keys.forEach(k => next.add(k));
+                            return next;
+                          });
+                        }}
+                        className="text-violet-400 hover:text-violet-300 cursor-pointer inline-flex items-center justify-center"
+                      >
+                        {selectableNobidVisible.every(r => selectedNobidKeys.has(r.recordKey)) ? (
+                          <CheckSquare className="w-4 h-4" />
+                        ) : (
+                          <Square className="w-4 h-4" />
+                        )}
+                      </button>
+                    )}
+                  </th>
+                  <th className="py-2 px-2">Desa / Span / No. DB Saat Ini</th>
+                  <th className="py-2 px-2">Pemilik &amp; Luas DB</th>
+                  <th className="py-2 px-2 text-center w-8"></th>
+                  <th className="py-2 px-2">Target No. Bidang Peta</th>
+                  <th className="py-2 px-2 text-right">Status &amp; Alasan</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5">
+                {visibleNobidRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-slate-500 text-xs">
+                      Tidak ada baris pada filter ini.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleNobidRows.map((row) => {
+                    const effectiveTarget = resolveEffectiveNobidTarget(row);
+                    const isProtected = row.status === 'PROTECTED_MANUAL_ALPHA';
+                    const canSelect = !isProtected && effectiveTarget !== null;
+                    const isChecked = canSelect && selectedNobidKeys.has(row.recordKey);
+
+                    return (
+                      <tr
+                        key={row.recordKey}
+                        onClick={() => {
+                          if (!canSelect) return;
+                          setSelectedNobidKeys((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(row.recordKey)) next.delete(row.recordKey);
+                            else next.add(row.recordKey);
+                            return next;
+                          });
+                        }}
+                        className={`transition-colors ${
+                          canSelect ? 'cursor-pointer hover:bg-white/5' : 'opacity-80'
+                        } ${isChecked ? 'bg-violet-950/25' : ''}`}
+                      >
+                        <td className="py-2 px-2.5 text-center">
+                          {isProtected ? (
+                            <span title="Dilindungi otomatis">
+                              <ShieldCheck className="w-4 h-4 text-emerald-400 inline" />
+                            </span>
+                          ) : canSelect ? (
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => {}}
+                              className="accent-violet-500 cursor-pointer"
+                            />
+                          ) : (
+                            <span className="text-slate-600">-</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-2 font-mono">
+                          <div className="font-bold text-white">No. {row.currentNobid}</div>
+                          <div className="text-[10px] text-slate-400">{row.desa} &bull; {row.span}</div>
+                        </td>
+                        <td className="py-2 px-2">
+                          <div className="font-semibold text-slate-200 max-w-[210px] truncate">{row.nama}</div>
+                          <div className="text-[10px] font-mono text-slate-400">
+                            Luas DB: {row.currentLuasStr ? `${row.currentLuasStr} m²` : '-'}
+                          </div>
+                        </td>
+                        <td className="py-2 px-2 text-center text-slate-500">
+                          <ArrowRight className="w-3.5 h-3.5 inline" />
+                        </td>
+                        <td className="py-2 px-2" onClick={(e) => e.stopPropagation()}>
+                          {isProtected ? (
+                            <span className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-bold inline-block">
+                              Terkunci ({row.currentNobid} Manual Alfabet)
+                            </span>
+                          ) : row.status === 'MATCHED' ? (
+                            <span className="font-mono font-bold text-sky-300">
+                              No. {row.currentNobid} (Sudah Sesuai)
+                            </span>
+                          ) : row.spanCandidates.length > 0 ? (
+                            <select
+                              value={manualTargetNobidByKey[row.recordKey] ?? (row.suggestedNobid || '')}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setManualTargetNobidByKey((prev) => ({
+                                  ...prev,
+                                  [row.recordKey]: val
+                                }));
+                                setSelectedNobidKeys((prev) => {
+                                  const next = new Set(prev);
+                                  if (val) next.add(row.recordKey);
+                                  else next.delete(row.recordKey);
+                                  return next;
+                                });
+                              }}
+                              className="w-full max-w-[240px] px-2 py-1 bg-slate-900 border border-violet-500/40 rounded-lg text-[11px] font-mono text-white focus:outline-none"
+                            >
+                              <option value="">-- Jangan Ubah --</option>
+                              {row.spanCandidates.map((cand) => (
+                                <option key={cand.uid} value={cand.nobid}>
+                                  No. {cand.nobid} — {cand.nama} ({cand.area.toFixed(2)} m²)
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="text-slate-500 italic text-[11px]">Tidak ada poligon di span ini</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-2 text-right">
+                          {row.status === 'PROTECTED_MANUAL_ALPHA' && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-bold">
+                              {row.confidenceLabel}
+                            </span>
+                          )}
+                          {row.status === 'MISMATCH_BY_CODE' && (
+                            <span className="px-2 py-0.5 rounded bg-violet-500/20 text-violet-300 text-[10px] font-bold">
+                              {row.confidenceLabel}
+                            </span>
+                          )}
+                          {row.status === 'SUGGESTED_RENAME' && (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                              Saran: {row.confidenceLabel}
+                            </span>
+                          )}
+                          {row.status === 'MATCHED' && (
+                            <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px] font-bold">
+                              Sudah Cocok
+                            </span>
+                          )}
+                          {row.status === 'UNMATCHED_ORPHAN' && (
+                            <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[10px] font-bold">
+                              {row.confidenceLabel}
                             </span>
                           )}
                         </td>
@@ -1933,12 +2802,19 @@ export default function SyncMapAreaModal({
             )}
             {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
               <span>
-                <strong className="text-white">{selectedPostgisCount}</strong> baris siap disuntik ke kolom <code className="text-sky-300">{targetShpColumn}</code> PostGIS.
+                {isPostgisPreviewConfirmed
+                  ? <><strong className="text-white">{selectedPostgisCount}</strong> baris siap disuntik ke kolom <code className="text-sky-300">{targetShpColumn}</code> PostGIS.</>
+                  : <>Pilih kolom tujuan, kolom DB sumber &amp; pemisah di atas lalu klik <strong className="text-sky-300">Oke, Tampilkan Preview</strong>.</>}
               </span>
             )}
             {modalMode === 'AREA_TO_DANOM' && (
               <span>
                 <strong className="text-white">{selectedAreaCount}</strong> bidang dipilih untuk disamakan luasnya dengan peta.
+              </span>
+            )}
+            {modalMode === 'SYNC_NOBID_FROM_MAP' && (
+              <span>
+                <strong className="text-white">{selectedNobidCount}</strong> bidang dicentang untuk sinkron Nomor Bidang (tanpa hapus data; <strong className="text-emerald-300">{nobidCounts.protectedAlpha}</strong> sisipan alfabet dilindungi).
               </span>
             )}
           </div>
@@ -1974,7 +2850,19 @@ export default function SyncMapAreaModal({
               </button>
             )}
 
-            {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && (
+            {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && !isPostgisPreviewConfirmed && (
+              <button
+                type="button"
+                onClick={() => setIsPostgisPreviewConfirmed(true)}
+                disabled={selectedDbFieldKeys.length === 0 || !activeSupabaseTable}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-slate-950 text-xs font-black shadow-lg shadow-sky-500/20 flex items-center gap-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <span>Oke, Tampilkan Preview</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
+
+            {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && isPostgisPreviewConfirmed && (
               <button
                 type="button"
                 onClick={handleApplyCustomToPostgis}
@@ -1990,6 +2878,27 @@ export default function SyncMapAreaModal({
                   <>
                     <UploadCloud className="w-4 h-4" />
                     <span>Suntik {selectedPostgisCount} Baris ke "{targetShpColumn}"</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {modalMode === 'SYNC_NOBID_FROM_MAP' && (
+              <button
+                type="button"
+                onClick={handleApplyNobidSync}
+                disabled={isApplying || selectedNobidCount === 0}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-violet-500 to-purple-500 hover:from-violet-400 hover:to-purple-400 text-white text-xs font-black shadow-lg shadow-violet-500/20 flex items-center gap-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {isApplying ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Menyinkronkan ke Database &amp; Sheets...</span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Sinkronkan No. Bidang ({selectedNobidCount} Data)</span>
                   </>
                 )}
               </button>
