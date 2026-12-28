@@ -24,7 +24,11 @@ import {
   Filter,
   Tag,
   MessageSquare,
-  CheckSquare
+  CheckSquare,
+  Pentagon,
+  ChevronLeft,
+  ChevronRight,
+  X
 } from 'lucide-react';
 import { CogDriveGridLayer } from '../lib/cogDriveLayer';
 import {
@@ -74,7 +78,7 @@ interface PostgisMapEditorPanelProps {
 }
 
 type EditorTab = 'SPLIT' | 'MERGE_ATTR' | 'TOOLBOX_NOMOR' | 'HISTORY';
-type MapToolMode = 'SELECT_POLYGON' | 'SELECT_LINE' | 'DRAW_LINE';
+type MapToolMode = 'SELECT_POLYGON' | 'SELECT_BY_POLYGON' | 'POPUP_EDIT' | 'SELECT_LINE' | 'DRAW_LINE';
 type BasemapId = 'GOOGLE_SAT' | 'ESRI_SAT' | 'OSM' | 'DARK';
 
 interface EditableSplitPiece extends SplitPreviewPiece {
@@ -217,6 +221,138 @@ function isPureMeasurementOrAreaText(text: string): boolean {
   return false;
 }
 
+// 2D Ray-casting Point-in-Ring (points as [lat, lng], GeoJSON ring as [lng, lat])
+function isLatLngInLatLngRing(lat: number, lng: number, ringLatLng: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = ringLatLng.length - 1; i < ringLatLng.length; j = i++) {
+    const xi = ringLatLng[i][1];
+    const yi = ringLatLng[i][0];
+    const xj = ringLatLng[j][1];
+    const yj = ringLatLng[j][0];
+    const intersect = yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-18) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function segmentsIntersectLatLng(
+  a: [number, number],
+  b: [number, number],
+  c: [number, number],
+  d: [number, number]
+): boolean {
+  const ccw = (p1: [number, number], p2: [number, number], p3: [number, number]) =>
+    (p3[0] - p1[0]) * (p2[1] - p1[1]) > (p2[0] - p1[0]) * (p3[1] - p1[1]);
+  return ccw(a, c, d) !== ccw(b, c, d) && ccw(a, b, c) !== ccw(a, b, d);
+}
+
+function doesPolygonGeomIntersectLasso(
+  featureGeom: any,
+  center: [number, number] | null,
+  lassoLatLng: Array<[number, number]>
+): boolean {
+  if (!featureGeom || lassoLatLng.length < 3) return false;
+  if (center && isLatLngInLatLngRing(center[0], center[1], lassoLatLng)) return true;
+
+  let lMinLat = Infinity, lMaxLat = -Infinity, lMinLng = Infinity, lMaxLng = -Infinity;
+  lassoLatLng.forEach(([lat, lng]) => {
+    if (lat < lMinLat) lMinLat = lat;
+    if (lat > lMaxLat) lMaxLat = lat;
+    if (lng < lMinLng) lMinLng = lng;
+    if (lng > lMaxLng) lMaxLng = lng;
+  });
+
+  const rings: Array<Array<[number, number]>> = [];
+  const collectRing = (r: any[]) => {
+    if (!Array.isArray(r) || r.length < 3) return;
+    const conv: Array<[number, number]> = [];
+    r.forEach(c => {
+      if (typeof c?.[0] === 'number' && typeof c?.[1] === 'number') conv.push([c[1], c[0]]);
+    });
+    if (conv.length >= 3) rings.push(conv);
+  };
+  if (featureGeom.type === 'Polygon') (featureGeom.coordinates || []).forEach(collectRing);
+  else if (featureGeom.type === 'MultiPolygon') (featureGeom.coordinates || []).forEach((p: any[]) => p.forEach(collectRing));
+
+  for (const ring of rings) {
+    let fMinLat = Infinity, fMaxLat = -Infinity, fMinLng = Infinity, fMaxLng = -Infinity;
+    for (const [lat, lng] of ring) {
+      if (lat < fMinLat) fMinLat = lat;
+      if (lat > fMaxLat) fMaxLat = lat;
+      if (lng < fMinLng) fMinLng = lng;
+      if (lng > fMaxLng) fMaxLng = lng;
+      if (isLatLngInLatLngRing(lat, lng, lassoLatLng)) return true;
+    }
+    if (fMaxLat < lMinLat || fMinLat > lMaxLat || fMaxLng < lMinLng || fMinLng > lMaxLng) continue;
+    for (const [lLat, lLng] of lassoLatLng) {
+      if (isLatLngInLatLngRing(lLat, lLng, ring)) return true;
+    }
+    for (let i = 0; i < ring.length - 1; i++) {
+      for (let j = 0; j < lassoLatLng.length; j++) {
+        const nextJ = (j + 1) % lassoLatLng.length;
+        if (segmentsIntersectLatLng(ring[i], ring[i + 1], lassoLatLng[j], lassoLatLng[nextJ])) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function doesLineGeomIntersectLasso(lineGeom: any, lassoLatLng: Array<[number, number]>): boolean {
+  if (!lineGeom || lassoLatLng.length < 3) return false;
+  const lines: Array<Array<[number, number]>> = [];
+  const collectLine = (arr: any[]) => {
+    const pts: Array<[number, number]> = [];
+    (arr || []).forEach(c => {
+      if (typeof c?.[0] === 'number' && typeof c?.[1] === 'number') pts.push([c[1], c[0]]);
+    });
+    if (pts.length >= 2) lines.push(pts);
+  };
+  if (lineGeom.type === 'LineString') collectLine(lineGeom.coordinates);
+  else if (lineGeom.type === 'MultiLineString') (lineGeom.coordinates || []).forEach(collectLine);
+
+  for (const pts of lines) {
+    for (let i = 0; i < pts.length; i++) {
+      if (isLatLngInLatLngRing(pts[i][0], pts[i][1], lassoLatLng)) return true;
+      if (i < pts.length - 1) {
+        for (let j = 0; j < lassoLatLng.length; j++) {
+          const nextJ = (j + 1) % lassoLatLng.length;
+          if (segmentsIntersectLatLng(pts[i], pts[i + 1], lassoLatLng[j], lassoLatLng[nextJ])) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function findMatchingAnnotationTextsForGeom(
+  featureGeom: any,
+  annotations: Array<{ lat: number; lng: number; text: string }>
+): string[] {
+  if (!featureGeom || annotations.length === 0) return [];
+  const outerRings: Array<Array<[number, number]>> = [];
+  if (featureGeom.type === 'Polygon' && Array.isArray(featureGeom.coordinates?.[0])) {
+    outerRings.push(featureGeom.coordinates[0].map((c: any) => [Number(c[1]), Number(c[0])]));
+  } else if (featureGeom.type === 'MultiPolygon') {
+    (featureGeom.coordinates || []).forEach((p: any[]) => {
+      if (Array.isArray(p?.[0])) {
+        outerRings.push(p[0].map((c: any) => [Number(c[1]), Number(c[0])]));
+      }
+    });
+  }
+  if (outerRings.length === 0) return [];
+  const found: string[] = [];
+  annotations.forEach(a => {
+    if (outerRings.some(ring => isLatLngInLatLngRing(a.lat, a.lng, ring))) {
+      if (!found.includes(a.text)) found.push(a.text);
+    }
+  });
+  return found;
+}
+
 export default function PostgisMapEditorPanel({
   activeProjectId,
   activeProjectName,
@@ -234,6 +370,7 @@ export default function PostgisMapEditorPanel({
   const cutterLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const previewLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const drawLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const lassoLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const towerLayerGroupRef = useRef<L.LayerGroup | null>(null);
 
   const [editorTab, setEditorTab] = useState<EditorTab>('SPLIT');
@@ -492,10 +629,28 @@ export default function PostgisMapEditorPanel({
       });
   }, [rawAnnotations, annotationTextField, annotationLayerFilter, annotationSkipNumbers]);
 
-  // Manual Draw Line state ([lat, lng])
+  // Manual Draw Line state ([lat, lng]) & Select-by-Drawn-Polygon (Lasso)
   const [drawnLinePts, setDrawnLinePts] = useState<Array<[number, number]>>([]);
   const [completedDrawnLines, setCompletedDrawnLines] = useState<Array<Array<[number, number]>>>([]);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
+  const [lassoPts, setLassoPts] = useState<Array<[number, number]>>([]);
+
+  // Map Floating Popup & Preview Batch Edit states
+  const [activePopupPolyId, setActivePopupPolyId] = useState<number | null>(null);
+  const [activePreviewPopupUid, setActivePreviewPopupUid] = useState<string | null>(null);
+  const [selectedPreviewUids, setSelectedPreviewUids] = useState<Set<string>>(new Set());
+  const [previewBatchOpen, setPreviewBatchOpen] = useState<boolean>(false);
+  const [previewBatchDesa, setPreviewBatchDesa] = useState<string>('');
+  const [previewBatchSpan, setPreviewBatchSpan] = useState<string>('');
+  const [previewBatchSymbology, setPreviewBatchSymbology] = useState<string>('');
+  const [previewBatchNamaAwal, setPreviewBatchNamaAwal] = useState<string>('');
+
+  // Quick Floating Map Batch Bar when >=2 saved polygons are selected
+  const [quickBatchOpen, setQuickBatchOpen] = useState<boolean>(false);
+  const [quickBatchDesa, setQuickBatchDesa] = useState<string>('');
+  const [quickBatchSpan, setQuickBatchSpan] = useState<string>('');
+  const [quickBatchSymbology, setQuickBatchSymbology] = useState<string>('');
+  const [quickBatchNamaAwal, setQuickBatchNamaAwal] = useState<string>('');
 
   // Split parameters & Preview Pieces
   const [extendMeters, setExtendMeters] = useState<number>(0.5);
@@ -728,6 +883,7 @@ export default function PostgisMapEditorPanel({
     annotationLayerGroupRef.current = L.layerGroup().addTo(map);
     previewLayerGroupRef.current = L.layerGroup().addTo(map);
     drawLayerGroupRef.current = L.layerGroup().addTo(map);
+    lassoLayerGroupRef.current = L.layerGroup().addTo(map);
 
     return () => {
       map.remove();
@@ -787,27 +943,123 @@ export default function PostgisMapEditorPanel({
     };
   }, [cogConfig?.fileId, cogConfig?.epsgOverride, cogConfig?.opacity, showCog, accessToken, customDriveApiKey]);
 
-  // Map Click handler for Manual Drawing
+  const applyLassoToPolygons = useCallback(
+    (pts: Array<[number, number]>, additive: boolean) => {
+      if (pts.length < 3) return;
+
+      // When split preview pieces are active, lasso selects preview pieces for quick Batch Fill!
+      if (splitPreviewPieces.length > 0) {
+        const hitUids: string[] = [];
+        splitPreviewPieces.forEach((pc) => {
+          const pcCenter = computeGeometryCenterLatLng(pc.geometry_4326);
+          if (doesPolygonGeomIntersectLasso(pc.geometry_4326, pcCenter, pts)) {
+            hitUids.push(pc.uid);
+          }
+        });
+        setSelectedPreviewUids((prev) => {
+          const next = additive ? new Set(prev) : new Set<string>();
+          hitUids.forEach(u => next.add(u));
+          return next;
+        });
+        setActivePreviewPopupUid(null);
+        setLassoPts([]);
+        if (hitUids.length > 0) {
+          setPreviewBatchOpen(true);
+        }
+        setFeedback({
+          type: hitUids.length > 0 ? 'success' : 'info',
+          text: hitUids.length > 0
+            ? `${hitUids.length} pecahan preview di dalam poligon seleksi terpilih! Isi Desa / Span / Symbology / Nama Awal Batch di panel kanan.`
+            : 'Tidak ada pecahan preview yang menyentuh poligon seleksi.'
+        });
+        return;
+      }
+
+      const hitIds: number[] = [];
+      filteredPolygons.forEach((pf) => {
+        if (doesPolygonGeomIntersectLasso(pf.feature?.geometry, pf.center, pts)) {
+          hitIds.push(pf.id);
+        }
+      });
+      setSelectedPolyIds((prev) => {
+        const next = additive ? new Set(prev) : new Set<number>();
+        hitIds.forEach(id => next.add(id));
+        return next;
+      });
+      setActivePopupPolyId(null);
+      setLassoPts([]);
+      if (hitIds.length >= 2) {
+        setQuickBatchOpen(true);
+      }
+      setFeedback({
+        type: hitIds.length > 0 ? 'success' : 'info',
+        text: hitIds.length > 0
+          ? `${hitIds.length} poligon di dalam poligon seleksi berhasil dipilih! Kamu bisa langsung isi Desa/Span secara batch.`
+          : 'Tidak ada poligon yang menyentuh poligon seleksi tersebut.'
+      });
+    },
+    [filteredPolygons, splitPreviewPieces]
+  );
+
+  const applyLassoToLines = useCallback(
+    (pts: Array<[number, number]>, additive: boolean) => {
+      if (pts.length < 3 || uploadedLines.length === 0) return;
+      const hitUids: string[] = [];
+      uploadedLines.forEach((lineItem) => {
+        if (doesLineGeomIntersectLasso(lineItem.geometry, pts)) {
+          hitUids.push(lineItem.uid);
+        }
+      });
+      setSelectedLineUids((prev) => {
+        const next = additive ? new Set(prev) : new Set<string>();
+        hitUids.forEach(u => next.add(u));
+        return next;
+      });
+      setLassoPts([]);
+      setFeedback({
+        type: hitUids.length > 0 ? 'success' : 'info',
+        text: hitUids.length > 0
+          ? `${hitUids.length} garis pemotong GeoJSON di dalam area terpilih!`
+          : 'Tidak ada garis GeoJSON di dalam area seleksi tersebut.'
+      });
+    },
+    [uploadedLines]
+  );
+
+  // Map Click handler for Manual Drawing & Select-by-Drawn-Polygon (Lasso)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
     const handleClick = (e: L.LeafletMouseEvent) => {
-      if (toolMode !== 'DRAW_LINE') return;
-      const snapped = findNearestPolygonSnapPoint(e.latlng);
-      setDrawnLinePts(prev => [...prev, snapped]);
+      if (toolMode === 'DRAW_LINE') {
+        const snapped = findNearestPolygonSnapPoint(e.latlng);
+        setDrawnLinePts(prev => [...prev, snapped]);
+      } else if (toolMode === 'SELECT_BY_POLYGON') {
+        setLassoPts(prev => [...prev, [e.latlng.lat, e.latlng.lng]]);
+      }
     };
 
     const handleDblClick = (e: L.LeafletMouseEvent) => {
-      if (toolMode !== 'DRAW_LINE') return;
-      L.DomEvent.stop(e);
-      setDrawnLinePts(prev => {
-        if (prev.length >= 2) {
-          setCompletedDrawnLines(lines => [...lines, prev]);
-          return [];
-        }
-        return prev;
-      });
+      if (toolMode === 'DRAW_LINE') {
+        L.DomEvent.stop(e);
+        setDrawnLinePts(prev => {
+          if (prev.length >= 2) {
+            setCompletedDrawnLines(lines => [...lines, prev]);
+            return [];
+          }
+          return prev;
+        });
+      } else if (toolMode === 'SELECT_BY_POLYGON') {
+        L.DomEvent.stop(e);
+        setLassoPts(prev => {
+          if (prev.length >= 3) {
+            applyLassoToPolygons(prev, false);
+            return [];
+          }
+          return prev;
+        });
+      }
     };
 
     map.on('click', handleClick);
@@ -816,7 +1068,38 @@ export default function PostgisMapEditorPanel({
       map.off('click', handleClick);
       map.off('dblclick', handleDblClick);
     };
-  }, [toolMode, findNearestPolygonSnapPoint]);
+  }, [toolMode, findNearestPolygonSnapPoint, applyLassoToPolygons]);
+
+  // Render Lasso Selection Polygon on Map
+  useEffect(() => {
+    const lGroup = lassoLayerGroupRef.current;
+    if (!lGroup) return;
+    lGroup.clearLayers();
+    if (lassoPts.length === 0) return;
+
+    if (lassoPts.length >= 3) {
+      L.polygon(lassoPts, {
+        color: '#a855f7',
+        weight: 2.5,
+        dashArray: '6 4',
+        fillColor: '#a855f7',
+        fillOpacity: 0.2,
+        interactive: false
+      }).addTo(lGroup);
+    } else {
+      L.polyline(lassoPts, { color: '#a855f7', weight: 2.5, dashArray: '6 4', interactive: false }).addTo(lGroup);
+    }
+    lassoPts.forEach((pt) => {
+      L.circleMarker(pt, {
+        radius: 4,
+        color: '#fff',
+        weight: 2,
+        fillColor: '#a855f7',
+        fillOpacity: 1,
+        interactive: false
+      }).addTo(lGroup);
+    });
+  }, [lassoPts]);
 
   // Render PostGIS Polygons + Labels
   useEffect(() => {
@@ -828,27 +1111,36 @@ export default function PostgisMapEditorPanel({
 
     filteredPolygons.forEach((pf) => {
       const isSelected = selectedPolyIds.has(pf.id);
-      const color = isSelected ? '#10b981' : pf.isBuilding ? '#f59e0b' : '#38bdf8';
-      const fillOpacity = isSelected ? 0.45 : pf.isBuilding ? 0.35 : 0.22;
+      const isPopupFocused = activePopupPolyId === pf.id;
+      const color = isPopupFocused ? '#f97316' : isSelected ? '#10b981' : pf.isBuilding ? '#f59e0b' : '#38bdf8';
+      const fillOpacity = isSelected || isPopupFocused ? 0.48 : pf.isBuilding ? 0.35 : 0.22;
+      const allowPolyClick = toolMode === 'SELECT_POLYGON' || toolMode === 'POPUP_EDIT';
 
       const geoLayer = L.geoJSON(pf.feature, {
         style: {
           color,
-          weight: isSelected ? 3 : 1.5,
+          weight: isPopupFocused ? 4 : isSelected ? 3 : 1.5,
           fillColor: color,
           fillOpacity
         },
-        interactive: toolMode !== 'DRAW_LINE'
+        interactive: allowPolyClick
       });
 
       geoLayer.on('click', (ev) => {
-        if (toolMode === 'DRAW_LINE') return;
+        if (!allowPolyClick) return;
         L.DomEvent.stopPropagation(ev);
-        if (toolMode === 'SELECT_LINE') return;
+        if (toolMode === 'POPUP_EDIT') {
+          setSelectedPolyIds(new Set([pf.id]));
+          setActivePopupPolyId(pf.id);
+          setActivePreviewPopupUid(null);
+          setQuickBatchOpen(false);
+          return;
+        }
         setSelectedPolyIds((prev) => {
           const next = new Set(prev);
           if (next.has(pf.id)) next.delete(pf.id);
           else next.add(pf.id);
+          if (next.size < 2) setQuickBatchOpen(false);
           return next;
         });
       });
@@ -875,7 +1167,7 @@ export default function PostgisMapEditorPanel({
         badge.addTo(lblGroup);
       }
     });
-  }, [filteredPolygons, selectedPolyIds, toolMode, showLabels]);
+  }, [filteredPolygons, selectedPolyIds, activePopupPolyId, toolMode, showLabels]);
 
   // Zoom to any list of polygons
   const zoomMapToPolygonList = useCallback((items: typeof postgisFeatures) => {
@@ -1023,7 +1315,7 @@ export default function PostgisMapEditorPanel({
     }
   }, [drawnLinePts, completedDrawnLines]);
 
-  // Render Split Preview Pieces
+  // Render Split Preview Pieces (clicking any piece opens Floating Popup Edit right on map!)
   useEffect(() => {
     const pGroup = previewLayerGroupRef.current;
     if (!pGroup) return;
@@ -1031,24 +1323,33 @@ export default function PostgisMapEditorPanel({
 
     splitPreviewPieces.forEach((piece, idx) => {
       const color = PREVIEW_PIECE_COLORS[idx % PREVIEW_PIECE_COLORS.length];
+      const isFocused = activePreviewPopupUid === piece.uid;
+      const isBatchChecked = selectedPreviewUids.has(piece.uid);
       const lyr = L.geoJSON(
         { type: 'Feature', geometry: piece.geometry_4326, properties: {} } as any,
         {
           style: {
-            color,
-            weight: 3,
+            color: isFocused ? '#ffffff' : isBatchChecked ? '#fde047' : color,
+            weight: isFocused ? 4.5 : isBatchChecked ? 3.5 : 2.5,
             fillColor: color,
-            fillOpacity: 0.48
-          }
+            fillOpacity: isFocused ? 0.68 : 0.45
+          },
+          interactive: toolMode !== 'DRAW_LINE' && toolMode !== 'SELECT_BY_POLYGON'
         }
       );
+      lyr.on('click', (ev) => {
+        if (toolMode === 'DRAW_LINE' || toolMode === 'SELECT_BY_POLYGON') return;
+        L.DomEvent.stopPropagation(ev);
+        setActivePreviewPopupUid(piece.uid);
+        setActivePopupPolyId(null);
+      });
       lyr.bindTooltip(
-        `<b>Preview Pecahan ${idx + 1}</b><br/>No: ${piece.nobiddis || '-'}<br/>Luas: <b>${piece.area_m2.toFixed(2)} m²</b>`,
+        `<b>Pecahan #${idx + 1}</b> (Klik untuk Popup Edit)<br/>Desa: ${piece.desa || '-'} | No: ${piece.nobiddis || '-'}<br/>Nama Awal: <b>${piece.namaawal || '-'}</b> | Luas: <b>${piece.area_m2.toFixed(2)} m²</b>`,
         { sticky: true }
       );
       lyr.addTo(pGroup);
     });
-  }, [splitPreviewPieces]);
+  }, [splitPreviewPieces, activePreviewPopupUid, selectedPreviewUids, toolMode]);
 
   // Handlers
   const handleRefreshAll = async () => {
@@ -1343,15 +1644,106 @@ export default function PostgisMapEditorPanel({
       });
 
       setSplitPreviewPieces(editablePieces);
+      setSelectedPreviewUids(new Set(editablePieces.map(p => p.uid)));
+      setActivePreviewPopupUid(null);
       setSplitStatsText(
         `${res.split_parent_count} poligon berhasil terbelah menjadi ${editablePieces.length} pecahan (${res.unchanged_count} poligon tidak dilewati garis).`
       );
       setFeedback({
         type: 'success',
-        text: `Preview berhasil: ${editablePieces.length} pecahan siap diperiksa, edit Nama Awal/No, & simpan ke PostGIS!`
+        text: `Preview berhasil: ${editablePieces.length} pecahan! Klik pecahan langsung di peta untuk membuka Popup isi field, atau gunakan Edit Batch di panel kanan.`
       });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Gagal menjalankan Preview Split Poligon.' });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleApplyPreviewBatch = () => {
+    const targetUids = selectedPreviewUids.size > 0
+      ? selectedPreviewUids
+      : new Set(splitPreviewPieces.map(p => p.uid));
+    if (targetUids.size === 0) return;
+
+    const d = previewBatchDesa.trim().toUpperCase();
+    const s = previewBatchSpan.trim().toUpperCase();
+    const sym = previewBatchSymbology.trim();
+    const na = previewBatchNamaAwal.trim();
+    if (!d && !s && !sym && !na) {
+      setFeedback({ type: 'error', text: 'Isi minimal 1 field Batch (Desa / Nama_Span / Symbology / Nama Awal) terlebih dahulu.' });
+      return;
+    }
+
+    setSplitPreviewPieces(prev =>
+      prev.map(item => {
+        if (!targetUids.has(item.uid)) return item;
+        const nextDesa = d || item.desa;
+        const nextSpan = s || item.span;
+        return {
+          ...item,
+          desa: nextDesa,
+          span: nextSpan,
+          symbology: sym || item.symbology,
+          namaawal: na || item.namaawal,
+          driven: buildDrivenString(nextDesa, nextSpan, item.nobiddis) || item.driven
+        };
+      })
+    );
+    setFeedback({
+      type: 'success',
+      text: `Atribut Batch berhasil diterapkan ke ${targetUids.size} pecahan preview! Klik "2. Simpan Pecahan ke PostGIS" jika sudah oke.`
+    });
+  };
+
+  const handleApplyQuickMapBatch = async () => {
+    if (isBusy || selectedPolygonsList.length < 2) return;
+    const partial: Record<string, any> = {};
+    if (quickBatchDesa.trim()) partial.desa = quickBatchDesa.trim().toUpperCase();
+    if (quickBatchSpan.trim()) partial.Nama_Span = quickBatchSpan.trim().toUpperCase();
+    if (quickBatchSymbology.trim()) partial.symbology = quickBatchSymbology.trim();
+    if (quickBatchNamaAwal.trim()) partial.namaawal = quickBatchNamaAwal.trim();
+
+    const changedKeys = Object.keys(partial);
+    if (changedKeys.length === 0) {
+      setFeedback({ type: 'error', text: 'Isi minimal 1 kolom Batch (mis. Nama Desa atau Span) sebelum menerapkan.' });
+      return;
+    }
+    if (!window.confirm(
+      `Terapkan [${changedKeys.join(', ')}] secara massal ke ${selectedPolygonsList.length} poligon terpilih di PostGIS "${selectedTableName}"?`
+    )) {
+      return;
+    }
+
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const updates = selectedPolygonsList.map(poly => ({
+        id: poly.id,
+        attrs: {
+          ...partial,
+          ...(partial.desa || partial.Nama_Span
+            ? { DRIVEN: buildDrivenString(partial.desa || poly.desa, partial.Nama_Span || poly.span, poly.nobiddis) || poly.driven }
+            : {})
+        }
+      }));
+      const res = await updatePostgisPolygonAttrs({
+        tableName: selectedTableName,
+        updates,
+        summary: `Batch cepat peta [${changedKeys.join(', ')}] pada ${updates.length} poligon`
+      });
+      setQuickBatchDesa('');
+      setQuickBatchSpan('');
+      setQuickBatchSymbology('');
+      setQuickBatchNamaAwal('');
+      setQuickBatchOpen(false);
+      await handleRefreshAll();
+      setFeedback({
+        type: 'success',
+        text: `Berhasil! ${res.updated_count} poligon diperbarui [${changedKeys.join(', ')}] secara massal (Undo #${res.history_id || '-'}).`
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menerapkan Batch Edit ke PostGIS.' });
     } finally {
       setIsBusy(false);
     }
@@ -2194,44 +2586,72 @@ export default function PostgisMapEditorPanel({
             </div>
 
             {/* Tool Selection Buttons */}
-            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/5">
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/5">
               <button
                 type="button"
                 onClick={() => setToolMode('SELECT_POLYGON')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 border transition cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
                   toolMode === 'SELECT_POLYGON'
                     ? 'bg-emerald-500 text-slate-950 border-emerald-300'
                     : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
                 }`}
               >
                 <MousePointerClick className="w-3.5 h-3.5" />
-                <span>1. Pilih Poligon ({selectedPolyIds.size})</span>
+                <span>Pilih Poligon ({selectedPolyIds.size})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setToolMode('SELECT_BY_POLYGON')}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
+                  toolMode === 'SELECT_BY_POLYGON'
+                    ? 'bg-purple-500 text-white border-purple-300'
+                    : 'bg-slate-900 text-purple-300 border-purple-500/35 hover:text-white'
+                }`}
+                title="Gambar poligon seleksi (lasso) di peta untuk memilih banyak poligon sekaligus"
+              >
+                <Pentagon className="w-3.5 h-3.5" />
+                <span>Seleksi Area (Gambar Poligon)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setToolMode('POPUP_EDIT')}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
+                  toolMode === 'POPUP_EDIT'
+                    ? 'bg-orange-500 text-slate-950 border-orange-300'
+                    : 'bg-slate-900 text-orange-300 border-orange-500/35 hover:text-white'
+                }`}
+                title="Klik 1 poligon langsung muncul Popup Edit Atribut di peta"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>Klik → Popup Edit</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setToolMode('SELECT_LINE')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 border transition cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
                   toolMode === 'SELECT_LINE'
                     ? 'bg-pink-500 text-white border-pink-300'
                     : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
                 }`}
               >
                 <Scissors className="w-3.5 h-3.5" />
-                <span>2. Pilih Garis GeoJSON ({selectedLineUids.size}/{uploadedLines.length})</span>
+                <span>Pilih Garis ({selectedLineUids.size}/{uploadedLines.length})</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setToolMode('DRAW_LINE')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 border transition cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
                   toolMode === 'DRAW_LINE'
                     ? 'bg-rose-500 text-white border-rose-300'
                     : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
                 }`}
               >
                 <PenTool className="w-3.5 h-3.5" />
-                <span>3. Gambar Garis Manual</span>
+                <span>Gambar Garis Potong</span>
               </button>
 
               {toolMode === 'DRAW_LINE' && (
@@ -2273,16 +2693,62 @@ export default function PostgisMapEditorPanel({
                 </div>
               )}
 
-              {selectedPolyIds.size > 0 && toolMode !== 'DRAW_LINE' && (
+              {toolMode === 'SELECT_BY_POLYGON' && (
+                <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                  <span className="text-[10.5px] text-purple-300 font-mono">
+                    Titik Area: {lassoPts.length} {lassoPts.length < 3 ? '(klik min. 3 titik)' : ''}
+                  </span>
+                  {lassoPts.length >= 3 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => applyLassoToPolygons(lassoPts, false)}
+                        className="px-2.5 py-1 rounded-lg bg-purple-500 hover:bg-purple-400 text-white text-[11px] font-black cursor-pointer"
+                      >
+                        Pilih Poligon (Ganti)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyLassoToPolygons(lassoPts, true)}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-purple-300 border border-purple-500/40 text-[11px] font-bold cursor-pointer"
+                      >
+                        + Tambah
+                      </button>
+                      {uploadedLines.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => applyLassoToLines(lassoPts, false)}
+                          className="px-2 py-1 rounded-lg bg-pink-500 hover:bg-pink-400 text-white text-[11px] font-black cursor-pointer"
+                        >
+                          Pilih Garis
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {lassoPts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setLassoPts([])}
+                      className="px-2 py-1 rounded-lg bg-slate-800 text-rose-300 border border-rose-500/30 text-[11px] font-bold cursor-pointer"
+                    >
+                      Batal Area
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {selectedPolyIds.size > 0 && toolMode !== 'DRAW_LINE' && toolMode !== 'SELECT_BY_POLYGON' && (
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedPolyIds(new Set());
+                    setActivePopupPolyId(null);
+                    setQuickBatchOpen(false);
                     setSplitPreviewPieces([]);
                   }}
                   className="ml-auto px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold border border-white/10 cursor-pointer"
                 >
-                  Clear Poligon Terpilih
+                  Clear Terpilih ({selectedPolyIds.size})
                 </button>
               )}
             </div>
@@ -2291,6 +2757,432 @@ export default function PostgisMapEditorPanel({
           {/* Map Viewport */}
           <div className="relative h-[540px] sm:h-[640px] w-full bg-slate-950">
             <div ref={mapContainerRef} className="w-full h-full z-10" />
+
+            {/* Floating Popup 1: Edit Clicked Preview Split Piece right on Map */}
+            {activePreviewPopupUid && (() => {
+              const pIdx = splitPreviewPieces.findIndex(p => p.uid === activePreviewPopupUid);
+              const piece = pIdx >= 0 ? splitPreviewPieces[pIdx] : null;
+              if (!piece) return null;
+              const matchedAnnTexts = findMatchingAnnotationTextsForGeom(piece.geometry_4326, resolvedAnnotations);
+              const updateThisPiece = (patch: Partial<EditableSplitPiece>) => {
+                setSplitPreviewPieces(prev =>
+                  prev.map(item => {
+                    if (item.uid !== piece.uid) return item;
+                    const next = { ...item, ...patch };
+                    if (
+                      (patch.nobiddis !== undefined || patch.desa !== undefined || patch.span !== undefined) &&
+                      patch.driven === undefined
+                    ) {
+                      next.driven = buildDrivenString(next.desa, next.span, next.nobiddis);
+                      if (patch.nobiddis !== undefined && /^\d+(\.\d+)?$/.test(patch.nobiddis.trim())) {
+                        next.nobiddc = patch.nobiddis.trim();
+                      }
+                    }
+                    return next;
+                  })
+                );
+              };
+
+              return (
+                <div className="absolute top-3 right-3 z-[460] w-[330px] max-w-[92%] max-h-[90%] overflow-y-auto rounded-2xl bg-slate-950/95 backdrop-blur-md border-2 border-emerald-400/70 shadow-2xl p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                    <div>
+                      <div className="font-black text-emerald-300">
+                        Popup Pecahan #{pIdx + 1} / {splitPreviewPieces.length}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400 font-mono">
+                        Induk PG #{piece.source_id} &bull; Luas: <strong className="text-white">{piece.area_m2.toFixed(2)} m²</strong>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={pIdx <= 0}
+                        onClick={() => setActivePreviewPopupUid(splitPreviewPieces[pIdx - 1].uid)}
+                        className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-30 cursor-pointer"
+                        title="Pecahan Sebelumnya"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pIdx >= splitPreviewPieces.length - 1}
+                        onClick={() => setActivePreviewPopupUid(splitPreviewPieces[pIdx + 1].uid)}
+                        className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-30 cursor-pointer"
+                        title="Pecahan Berikutnya"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActivePreviewPopupUid(null)}
+                        className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {matchedAnnTexts.length > 0 && (
+                    <div className="p-2 rounded-lg bg-yellow-500/15 border border-yellow-500/35 space-y-1">
+                      <div className="text-[10px] font-bold text-yellow-300">Anotasi CAD di dalam pecahan ini:</div>
+                      <div className="flex flex-wrap gap-1">
+                        {matchedAnnTexts.map((txt, ti) => (
+                          <button
+                            key={ti}
+                            type="button"
+                            onClick={() => updateThisPiece({ namaawal: txt })}
+                            className="px-2 py-0.5 rounded bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[10.5px] font-black cursor-pointer"
+                          >
+                            Isi Nama Awal: "{txt}"
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">Desa</label>
+                      <input
+                        type="text"
+                        value={piece.desa}
+                        onChange={(e) => updateThisPiece({ desa: e.target.value.toUpperCase() })}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">Nama_Span</label>
+                      <input
+                        type="text"
+                        value={piece.span}
+                        onChange={(e) => updateThisPiece({ span: e.target.value.toUpperCase() })}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">No. Bidang (nobiddis)</label>
+                      <input
+                        type="text"
+                        value={piece.nobiddis}
+                        onChange={(e) => updateThisPiece({ nobiddis: e.target.value })}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">NOBIDDC</label>
+                      <input
+                        type="text"
+                        value={piece.nobiddc}
+                        onChange={(e) => updateThisPiece({ nobiddc: e.target.value })}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] text-slate-400 block mb-0.5">DRIVEN</label>
+                    <input
+                      type="text"
+                      value={piece.driven}
+                      onChange={(e) => updateThisPiece({ driven: e.target.value })}
+                      className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-amber-300 font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-0.5">
+                      <label className="text-[10px] text-slate-400">Symbology</label>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => updateThisPiece({ symbology: '1' })}
+                          className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9.5px] font-bold cursor-pointer"
+                        >
+                          Tanah (1)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateThisPiece({ symbology: 'BANGUNAN LANTAI 1' })}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9.5px] font-bold cursor-pointer"
+                        >
+                          BANGUNAN
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={piece.symbology}
+                      onChange={(e) => updateThisPiece({ symbology: e.target.value })}
+                      className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] text-slate-400 block mb-0.5">Nama Awal (namaawal)</label>
+                    <input
+                      type="text"
+                      value={piece.namaawal}
+                      onChange={(e) => updateThisPiece({ namaawal: e.target.value })}
+                      placeholder="Ketik nama pemilik awal..."
+                      className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    {pIdx < splitPreviewPieces.length - 1 ? (
+                      <button
+                        type="button"
+                        onClick={() => setActivePreviewPopupUid(splitPreviewPieces[pIdx + 1].uid)}
+                        className="flex-1 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black cursor-pointer"
+                      >
+                        Lanjut Pecahan #{pIdx + 2} →
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCommitSplit}
+                        disabled={isBusy}
+                        className="flex-1 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black cursor-pointer"
+                      >
+                        Simpan Semua ke PostGIS
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Floating Popup 2: Edit Clicked Saved Polygon directly on Map */}
+            {!activePreviewPopupUid && activePopupPolyId !== null && (() => {
+              const poly = postgisFeatures.find(p => p.id === activePopupPolyId);
+              if (!poly) return null;
+              const matchedAnnTexts = findMatchingAnnotationTextsForGeom(poly.feature?.geometry, resolvedAnnotations);
+
+              return (
+                <div className="absolute top-3 right-3 z-[460] w-[330px] max-w-[92%] max-h-[90%] overflow-y-auto rounded-2xl bg-slate-950/95 backdrop-blur-md border-2 border-orange-400/70 shadow-2xl p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                    <div>
+                      <div className="font-black text-orange-300">
+                        Popup Edit Poligon PG #{poly.id}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400 font-mono">
+                        No. {poly.nobiddis || '-'} &bull; Luas: <strong className="text-white">{poly.areaRaw || '-'} m²</strong>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActivePopupPolyId(null)}
+                      className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {matchedAnnTexts.length > 0 && (
+                    <div className="p-2 rounded-lg bg-yellow-500/15 border border-yellow-500/35 space-y-1">
+                      <div className="text-[10px] font-bold text-yellow-300">Anotasi CAD di dalam bidang ini:</div>
+                      <div className="flex flex-wrap gap-1">
+                        {matchedAnnTexts.map((txt, ti) => (
+                          <button
+                            key={ti}
+                            type="button"
+                            onClick={() => setAttrForm(f => ({ ...f, namaawal: txt }))}
+                            className="px-2 py-0.5 rounded bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[10.5px] font-black cursor-pointer"
+                          >
+                            Isi Nama Awal: "{txt}"
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">Desa</label>
+                      <input
+                        type="text"
+                        value={attrForm.desa}
+                        onChange={(e) => setAttrForm(f => ({ ...f, desa: e.target.value.toUpperCase() }))}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">Nama_Span</label>
+                      <input
+                        type="text"
+                        value={attrForm.Nama_Span}
+                        onChange={(e) => setAttrForm(f => ({ ...f, Nama_Span: e.target.value.toUpperCase() }))}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">No. Bidang (nobiddis)</label>
+                      <input
+                        type="text"
+                        value={attrForm.nobiddis}
+                        onChange={(e) => setAttrForm(f => ({ ...f, nobiddis: e.target.value }))}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">NOBIDDC</label>
+                      <input
+                        type="text"
+                        value={attrForm.NOBIDDC}
+                        onChange={(e) => setAttrForm(f => ({ ...f, NOBIDDC: e.target.value }))}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-0.5">
+                      <label className="text-[10px] text-slate-400">DRIVEN</label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttrForm(f => ({
+                            ...f,
+                            DRIVEN: buildDrivenString(f.desa, f.Nama_Span, f.nobiddis),
+                            NOBIDDC: /^\d+(\.\d+)?$/.test(f.nobiddis.trim()) ? f.nobiddis.trim() : f.NOBIDDC
+                          }))
+                        }
+                        className="text-[10px] text-amber-300 underline font-bold cursor-pointer"
+                      >
+                        Auto DRIVEN
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={attrForm.DRIVEN}
+                      onChange={(e) => setAttrForm(f => ({ ...f, DRIVEN: e.target.value }))}
+                      className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-amber-300 font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-0.5">
+                      <label className="text-[10px] text-slate-400">Symbology</label>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setAttrForm(f => ({ ...f, symbology: '1' }))}
+                          className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[9.5px] font-bold cursor-pointer"
+                        >
+                          Tanah (1)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAttrForm(f => ({ ...f, symbology: 'BANGUNAN LANTAI 1' }))}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9.5px] font-bold cursor-pointer"
+                        >
+                          BANGUNAN
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={attrForm.symbology}
+                      onChange={(e) => setAttrForm(f => ({ ...f, symbology: e.target.value }))}
+                      className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">Nama Awal</label>
+                      <input
+                        type="text"
+                        value={attrForm.namaawal}
+                        onChange={(e) => setAttrForm(f => ({ ...f, namaawal: e.target.value }))}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-slate-400 block mb-0.5">Keterangan (ket)</label>
+                      <input
+                        type="text"
+                        value={attrForm.ket}
+                        onChange={(e) => setAttrForm(f => ({ ...f, ket: e.target.value }))}
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleSaveAttrs}
+                    disabled={isBusy}
+                    className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                  >
+                    {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>Simpan Perubahan ke PostGIS</span>
+                  </button>
+                </div>
+              );
+            })()}
+
+            {/* Floating Pill / Quick Batch Bar when 2+ saved polygons are selected */}
+            {!activePreviewPopupUid && activePopupPolyId === null && selectedPolygonsList.length >= 2 && (
+              <div className="absolute bottom-3 right-3 z-[450] w-[305px] max-w-[90%] rounded-2xl bg-slate-950/95 backdrop-blur-md border border-purple-400/50 shadow-2xl p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black text-emerald-300">
+                    {selectedPolygonsList.length} Poligon Terpilih
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setQuickBatchOpen(v => !v)}
+                    className="px-2 py-0.5 rounded-lg bg-purple-500/25 hover:bg-purple-500/40 text-purple-200 border border-purple-400/40 text-[10.5px] font-bold cursor-pointer"
+                  >
+                    {quickBatchOpen ? 'Tutup Batch' : 'Isi Batch Massal'}
+                  </button>
+                </div>
+
+                {quickBatchOpen && (
+                  <div className="space-y-2 pt-1 border-t border-white/10">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <input
+                        type="text"
+                        value={quickBatchDesa}
+                        onChange={(e) => setQuickBatchDesa(e.target.value.toUpperCase())}
+                        placeholder="Desa (opsional)"
+                        className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        value={quickBatchSpan}
+                        onChange={(e) => setQuickBatchSpan(e.target.value.toUpperCase())}
+                        placeholder="Nama_Span (opsional)"
+                        className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        value={quickBatchSymbology}
+                        onChange={(e) => setQuickBatchSymbology(e.target.value)}
+                        placeholder="Symbology (1 / BANGUNAN)"
+                        className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        value={quickBatchNamaAwal}
+                        onChange={(e) => setQuickBatchNamaAwal(e.target.value)}
+                        placeholder="Nama Awal (opsional)"
+                        className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white text-[11px]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleApplyQuickMapBatch}
+                      disabled={isBusy}
+                      className="w-full py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-white text-[11px] font-black cursor-pointer disabled:opacity-40"
+                    >
+                      Terapkan ke {selectedPolygonsList.length} Poligon
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Floating Legend */}
             <div className="absolute bottom-3 left-3 z-[400] px-3 py-2 rounded-xl bg-slate-950/90 border border-white/15 text-[10.5px] text-slate-200 space-y-1 pointer-events-none">
@@ -2510,23 +3402,99 @@ export default function PostgisMapEditorPanel({
 
                 {splitPreviewPieces.length > 0 && (
                   <div className="space-y-2.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h4 className="text-xs font-black text-white">Hasil Preview ({splitPreviewPieces.length} Pecahan)</h4>
                         {splitStatsText && <p className="text-[11px] text-emerald-300">{splitStatsText}</p>}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setSplitPreviewPieces([])}
-                        className="text-[11px] text-rose-400 hover:text-rose-300 underline cursor-pointer"
-                      >
-                        Batal Preview
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewBatchOpen(v => !v)}
+                          className="px-2.5 py-1 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/35 text-[11px] font-bold cursor-pointer"
+                        >
+                          {previewBatchOpen ? 'Tutup Batch' : 'Isi Batch Pecahan'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSplitPreviewPieces([]);
+                            setActivePreviewPopupUid(null);
+                          }}
+                          className="text-[11px] text-rose-400 hover:text-rose-300 underline cursor-pointer"
+                        >
+                          Batal Preview
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+                    <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
+                      <b>Tips Cepat:</b> Klik langsung pecahan mana saja di peta untuk membuka <b>Popup Edit</b> pada bidang tsb, atau centang &amp; isi Batch di bawah.
+                    </div>
+
+                    {previewBatchOpen && (
+                      <div className="p-3 rounded-xl bg-slate-950 border border-purple-500/35 space-y-2 text-[11px]">
+                        <div className="flex items-center justify-between">
+                          <span className="font-black text-purple-300">
+                            Edit Batch ({selectedPreviewUids.size} Pecahan Dicentang)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const allChecked = splitPreviewPieces.every(p => selectedPreviewUids.has(p.uid));
+                              setSelectedPreviewUids(
+                                allChecked ? new Set() : new Set(splitPreviewPieces.map(p => p.uid))
+                              );
+                            }}
+                            className="text-sky-300 underline cursor-pointer"
+                          >
+                            {splitPreviewPieces.every(p => selectedPreviewUids.has(p.uid)) ? 'Batal Semua' : 'Centang Semua'}
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            type="text"
+                            value={previewBatchDesa}
+                            onChange={(e) => setPreviewBatchDesa(e.target.value.toUpperCase())}
+                            placeholder="Desa (opsional)"
+                            className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white"
+                          />
+                          <input
+                            type="text"
+                            value={previewBatchSpan}
+                            onChange={(e) => setPreviewBatchSpan(e.target.value.toUpperCase())}
+                            placeholder="Nama_Span (opsional)"
+                            className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white"
+                          />
+                          <input
+                            type="text"
+                            value={previewBatchSymbology}
+                            onChange={(e) => setPreviewBatchSymbology(e.target.value)}
+                            placeholder="Symbology (1 / BANGUNAN)"
+                            className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white"
+                          />
+                          <input
+                            type="text"
+                            value={previewBatchNamaAwal}
+                            onChange={(e) => setPreviewBatchNamaAwal(e.target.value)}
+                            placeholder="Nama Awal (opsional)"
+                            className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleApplyPreviewBatch}
+                          className="w-full py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-white font-black cursor-pointer"
+                        >
+                          Terapkan Batch ke Pecahan Tercentang
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="space-y-2 max-h-[240px] overflow-y-auto pr-1">
                       {splitPreviewPieces.map((piece, idx) => {
                         const color = PREVIEW_PIECE_COLORS[idx % PREVIEW_PIECE_COLORS.length];
+                        const isChecked = selectedPreviewUids.has(piece.uid);
                         const updatePiece = (patch: Partial<EditableSplitPiece>) => {
                           setSplitPreviewPieces(prev =>
                             prev.map(item => {
@@ -2546,14 +3514,43 @@ export default function PostgisMapEditorPanel({
                         return (
                           <div
                             key={piece.uid}
-                            className="p-2.5 rounded-xl bg-slate-950 border border-white/15 space-y-2"
+                            className={`p-2.5 rounded-xl bg-slate-950 border space-y-2 ${
+                              activePreviewPopupUid === piece.uid ? 'border-emerald-400' : 'border-white/15'
+                            }`}
                             style={{ borderLeftWidth: 4, borderLeftColor: color }}
                           >
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-black text-white">
-                                Pecahan #{idx + 1} <span className="text-slate-400 font-normal">(Induk PG #{piece.source_id})</span>
-                              </span>
-                              <span className="font-mono font-black text-emerald-400">{piece.area_m2.toFixed(2)} m²</span>
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <label className="inline-flex items-center gap-1.5 font-black text-white cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => {
+                                    setSelectedPreviewUids(prev => {
+                                      const next = new Set(prev);
+                                      if (next.has(piece.uid)) next.delete(piece.uid);
+                                      else next.add(piece.uid);
+                                      return next;
+                                    });
+                                  }}
+                                  className="accent-purple-500 cursor-pointer"
+                                />
+                                <span>
+                                  Pecahan #{idx + 1} <span className="text-slate-400 font-normal">(Induk #{piece.source_id})</span>
+                                </span>
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono font-black text-emerald-400">{piece.area_m2.toFixed(2)} m²</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActivePreviewPopupUid(piece.uid);
+                                    setActivePopupPolyId(null);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] font-bold cursor-pointer"
+                                >
+                                  Popup
+                                </button>
+                              </div>
                             </div>
 
                             <div className="grid grid-cols-3 gap-1.5 text-[11px]">
@@ -2902,8 +3899,13 @@ export default function PostgisMapEditorPanel({
                 <div className="p-3.5 rounded-xl bg-slate-950 border border-amber-500/30 space-y-2.5">
                   <div className="flex items-start gap-2">
                     <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="text-[11px] text-slate-300 leading-relaxed">
-                      <strong className="text-amber-300">Toolbox Penomoran Koridor + Aturan BANGUNAN + DRIVEN:</strong> Mengurutkan bidang tanah sepanjang segmen titik As Tower per <code className="text-sky-300">(Nama_Span, desa)</code>; fitur dengan kata <code className="text-amber-300">BANGUNAN</code> mewarisi nomor bidang tanah overlap terluas (urut luas terbesar: <code>A/0.1, B/0.2...</code>).
+                    <div className="text-[11px] text-slate-300 leading-relaxed space-y-1">
+                      <div>
+                        <strong className="text-amber-300">Toolbox Penomoran Koridor + Aturan BANGUNAN + DRIVEN:</strong> Mengurutkan bidang tanah sepanjang segmen titik As Tower per <code className="text-sky-300">(Nama_Span, desa)</code>; fitur dengan kata <code className="text-amber-300">BANGUNAN</code> otomatis mewarisi nomor bidang tanah overlap terluas (<code>A/0.1, B/0.2...</code>).
+                      </div>
+                      <div className="p-2 rounded-lg bg-slate-900/90 border border-white/10 text-[10.5px] text-slate-300">
+                        <b>Syarat &amp; Langkah Pakai:</b> (1) Pastikan <b>Desa</b> &amp; <b>Nama_Span</b> poligon sudah diisi, dan bangunan memakai symbology <code>BANGUNAN</code>. (2) Pastikan titik <b>As Tower</b> sudah terisi (&ge;2 titik). (3) Pilih <b>Cakupan Filter</b> (disarankan per Desa/Span) → klik <b>1. Preview Penomoran</b> → cek tabel → klik <b>2. Terapkan ke PostGIS</b>.
+                      </div>
                     </div>
                   </div>
 
