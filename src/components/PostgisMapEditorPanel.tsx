@@ -3282,6 +3282,27 @@ export default function PostgisMapEditorPanel({
             </button>
           </div>
 
+          {feedback && (
+            <div
+              className={`mx-4 mt-3 px-3 py-2 rounded-xl border text-[11px] font-semibold flex items-start gap-2 ${
+                feedback.type === 'success'
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                  : feedback.type === 'error'
+                    ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                    : 'bg-sky-500/15 border-sky-500/30 text-sky-300'
+              }`}
+            >
+              {feedback.type === 'success' ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              ) : feedback.type === 'error' ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              ) : (
+                <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
           {/* Right Panel Scroll Body */}
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
             {/* TAB 1: SPLIT */}
