@@ -687,7 +687,7 @@ export default function PostgisMapEditorPanel({
   const [customTowerName, setCustomTowerName] = useState<string>('');
   const [towerUrutField, setTowerUrutField] = useState<string>('__AUTO__');
   const [koridorAlsoDriven, setKoridorAlsoDriven] = useState<boolean>(true);
-  const [koridorScopeMode, setKoridorScopeMode] = useState<'FILTER' | 'ALL'>('FILTER');
+  const [koridorScopeMode, setKoridorScopeMode] = useState<'SELECTED' | 'FILTER' | 'ALL'>('FILTER');
   const [koridorPreviewResult, setKoridorPreviewResult] = useState<KoridorNumberingResult | null>(null);
 
   // History / Undo states
@@ -2046,9 +2046,22 @@ export default function PostgisMapEditorPanel({
 
     const tDesa = koridorScopeMode === 'FILTER' && desaFilter !== '__ALL__' && desaFilter !== EMPTY_DESA_TOKEN ? desaFilter : null;
     const tSpan = koridorScopeMode === 'FILTER' && spanFilter !== '__ALL__' && spanFilter !== EMPTY_SPAN_TOKEN ? spanFilter : null;
+    const pIds: number[] | null = koridorScopeMode === 'SELECTED'
+      ? Array.from(selectedPolyIds).map((id) => Number(id)).filter((id) => Number.isFinite(id))
+      : null;
+
+    if (koridorScopeMode === 'SELECTED' && (!pIds || pIds.length === 0)) {
+      setFeedback({
+        type: 'error',
+        text: 'Pilih minimal 1 poligon di peta terlebih dahulu (klik, Seleksi Area, atau Query Poligon), atau ubah cakupan ke Cakupan Filter.'
+      });
+      return;
+    }
 
     if (!dryRun) {
-      const scopeDesc = tDesa || tSpan ? `${tDesa || 'Semua Desa'} / ${tSpan || 'Semua Span'}` : 'SELURUH TABEL';
+      const scopeDesc = koridorScopeMode === 'SELECTED'
+        ? `${pIds!.length} Poligon Terpilih`
+        : (tDesa || tSpan ? `${tDesa || 'Semua Desa'} / ${tSpan || 'Semua Span'}` : 'SELURUH TABEL');
       if (!window.confirm(
         `Terapkan penomoran koridor otomatis (${scopeDesc}) pada tabel "${selectedTableName}"?\n\n` +
         `• Bidang tanah diurutkan sepanjang As Tower (${towerSourceInfo.points.length} titik).\n` +
@@ -2068,6 +2081,7 @@ export default function PostgisMapEditorPanel({
         towers: towerSourceInfo.points.map(t => ({ urut: t.urut, lng: t.lng, lat: t.lat })),
         targetDesa: tDesa,
         targetSpan: tSpan,
+        polygonIds: pIds,
         alsoUpdateDriven: koridorAlsoDriven,
         dryRun
       });
@@ -3936,30 +3950,51 @@ export default function PostgisMapEditorPanel({
                   </div>
 
                   <div className="space-y-2 text-xs">
-                    <div className="flex items-center gap-2">
+                    <div className="grid grid-cols-1 gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setKoridorScopeMode('FILTER')}
-                        className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                          koridorScopeMode === 'FILTER'
-                            ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                        onClick={() => setKoridorScopeMode('SELECTED')}
+                        className={`w-full py-1.5 px-2.5 rounded-lg text-[11px] font-bold border cursor-pointer text-left flex items-center justify-between ${
+                          koridorScopeMode === 'SELECTED'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                             : 'bg-slate-900 text-slate-400 border-white/10'
                         }`}
                       >
-                        Cakupan Filter ({desaFilter === '__ALL__' || desaFilter === EMPTY_DESA_TOKEN ? 'Semua Desa' : desaFilter} / {spanFilter === '__ALL__' || spanFilter === EMPTY_SPAN_TOKEN ? 'Semua Span' : spanFilter})
+                        <span>Hanya Poligon Terpilih</span>
+                        <span className="px-1.5 py-0.5 rounded bg-black/30 text-[10px]">
+                          {selectedPolyIds.size} terpilih
+                        </span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setKoridorScopeMode('ALL')}
-                        className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                          koridorScopeMode === 'ALL'
-                            ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                            : 'bg-slate-900 text-slate-400 border-white/10'
-                        }`}
-                      >
-                        Seluruh Tabel
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setKoridorScopeMode('FILTER')}
+                          className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold border cursor-pointer truncate ${
+                            koridorScopeMode === 'FILTER'
+                              ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                              : 'bg-slate-900 text-slate-400 border-white/10'
+                          }`}
+                        >
+                          Cakupan Filter ({desaFilter === '__ALL__' || desaFilter === EMPTY_DESA_TOKEN ? 'Semua Desa' : desaFilter} / {spanFilter === '__ALL__' || spanFilter === EMPTY_SPAN_TOKEN ? 'Semua Span' : spanFilter})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setKoridorScopeMode('ALL')}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 ${
+                            koridorScopeMode === 'ALL'
+                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                              : 'bg-slate-900 text-slate-400 border-white/10'
+                          }`}
+                        >
+                          Seluruh Tabel
+                        </button>
+                      </div>
                     </div>
+                    {koridorScopeMode === 'SELECTED' && (
+                      <div className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2 py-1 leading-relaxed">
+                        Mode <b>Poligon Terpilih</b> menomori ulang mulai dari <b>1, 2, 3...</b> per grup (Span & Desa) hanya di antara poligon yang dipilih. Jika ingin menomori 1 span utuh, seleksi seluruh poligon tanah + bangunan pada span tersebut atau gunakan <b>Cakupan Filter</b>.
+                      </div>
+                    )}
 
                     <label className="inline-flex items-center gap-2 text-xs text-slate-200 font-semibold cursor-pointer">
                       <input

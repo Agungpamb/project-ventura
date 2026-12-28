@@ -675,6 +675,7 @@ export async function autoNumberPostgisKoridor(params: {
   towers: Array<{ urut: number; lng: number; lat: number }>;
   targetDesa?: string | null;
   targetSpan?: string | null;
+  polygonIds?: number[] | null;
   alsoUpdateDriven?: boolean;
   dryRun?: boolean;
   supabaseUrl?: string;
@@ -687,6 +688,7 @@ export async function autoNumberPostgisKoridor(params: {
       towers_jsonb: params.towers,
       target_desa: params.targetDesa || null,
       target_span: params.targetSpan || null,
+      polygon_ids: params.polygonIds && params.polygonIds.length > 0 ? params.polygonIds : null,
       also_update_driven: params.alsoUpdateDriven ?? true,
       dry_run: params.dryRun ?? true,
     },
