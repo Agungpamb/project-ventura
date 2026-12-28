@@ -697,6 +697,58 @@ export async function autoNumberPostgisKoridor(params: {
   });
 }
 
+export interface AnnotationJoinMatchItem {
+  id: number;
+  desa: string;
+  span: string;
+  nobiddis: string;
+  old_val: string | null;
+  new_val: string;
+  distance_m: number;
+  point_count: number;
+}
+
+export interface AnnotationJoinResult {
+  dry_run: boolean;
+  history_id: number | null;
+  target_column: string;
+  matched_count: number;
+  skipped_non_empty: number;
+  updated_count: number;
+  matches: AnnotationJoinMatchItem[];
+}
+
+export async function spatialJoinAnnotationsToPostgis(params: {
+  tableName: string;
+  polygonIds: number[] | null;
+  annotations: Array<{ lng: number; lat: number; text: string }>;
+  targetColumn?: string;
+  onlyFillEmpty?: boolean;
+  toleranceMeters?: number;
+  joinSeparator?: string;
+  dryRun?: boolean;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<AnnotationJoinResult> {
+  return callSupabasePostgisRpc<AnnotationJoinResult>({
+    rpcName: 'spatial_join_annotations_to_postgis',
+    body: {
+      layer_name: params.tableName,
+      polygon_ids: params.polygonIds && params.polygonIds.length > 0 ? params.polygonIds : null,
+      annotations: params.annotations,
+      target_column: params.targetColumn || 'namaawal',
+      only_fill_empty: params.onlyFillEmpty ?? true,
+      tolerance_meters: params.toleranceMeters ?? 1.0,
+      join_separator: params.joinSeparator ?? ' ',
+      dry_run: params.dryRun ?? true,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    timeoutMs: 45000,
+    errorPrefix: 'Spatial Join Anotasi',
+  });
+}
+
 export interface PostgisEditHistoryEntry {
   history_id: number;
   created_at: string;

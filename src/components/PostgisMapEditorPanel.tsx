@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import L from 'leaflet';
 import {
   Scissors,
-  Layers,
   Combine,
   Wand2,
   History,
@@ -21,9 +20,11 @@ import {
   Crosshair,
   Info,
   Sparkles,
-  CheckSquare,
-  Square,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Filter,
+  Tag,
+  MessageSquare,
+  CheckSquare
 } from 'lucide-react';
 import { CogDriveGridLayer } from '../lib/cogDriveLayer';
 import {
@@ -42,12 +43,14 @@ import {
   deletePostgisPolygons,
   updatePostgisPolygonAttrs,
   autoNumberPostgisKoridor,
+  spatialJoinAnnotationsToPostgis,
   listPostgisEditHistory,
   undoPostgisEdit,
   normalizeUploadedGeoJSONToWgs84,
   type SupabasePostgisTableInfo,
   type SplitPreviewPiece,
   type KoridorNumberingResult,
+  type AnnotationJoinResult,
   type PostgisEditHistoryEntry
 } from '../lib/supabaseGeoStorage';
 
@@ -95,19 +98,27 @@ interface UploadedLineItem {
   uid: string;
   label: string;
   layerName: string;
-  geometry: any; // GeoJSON LineString or MultiLineString (4326)
+  geometry: any;
   props: Record<string, any>;
 }
 
+interface RawAnnotationItem {
+  uid: string;
+  lng: number;
+  lat: number;
+  props: Record<string, any>;
+  cadLayer: string;
+}
+
 const PREVIEW_PIECE_COLORS = [
-  '#a855f7', // purple
-  '#06b6d4', // cyan
-  '#22c55e', // green
-  '#f97316', // orange
-  '#ec4899', // pink
-  '#eab308', // yellow
-  '#3b82f6', // blue
-  '#ef4444'  // red
+  '#a855f7',
+  '#06b6d4',
+  '#22c55e',
+  '#f97316',
+  '#ec4899',
+  '#eab308',
+  '#3b82f6',
+  '#ef4444'
 ];
 
 const CRS_UPLOAD_OPTIONS = [
@@ -120,6 +131,14 @@ const CRS_UPLOAD_OPTIONS = [
   { value: 'EPSG:32749', label: 'WGS84 / UTM Zone 49S (EPSG:32749)' },
   { value: 'EPSG:4326', label: 'Geografis WGS84 (EPSG:4326)' }
 ];
+
+const ANNOTATION_PREFERRED_TEXT_KEYS = [
+  'Text', 'TEXT', 'TxtMemo', 'TextString', 'TEXTSTRING', 'MText',
+  'Label', 'LABEL', 'Name', 'NAME', 'nama', 'Nama', 'Ket', 'KET', 'EntityText', 'Content'
+];
+
+const EMPTY_DESA_TOKEN = '__EMPTY_DESA__';
+const EMPTY_SPAN_TOKEN = '__EMPTY_SPAN__';
 
 function getPropCI(props: any, keys: string[]): string {
   if (!props || typeof props !== 'object') return '';
@@ -162,7 +181,13 @@ function parseNumericFromTowerLabel(raw: any): number | null {
   return null;
 }
 
-function computePolygonDisplayCenter(geometry: any): [number, number] | null {
+function computeGeometryCenterLatLng(geometry: any): [number, number] | null {
+  if (!geometry) return null;
+  if (geometry.type === 'Point' && Array.isArray(geometry.coordinates)) {
+    const lng = Number(geometry.coordinates[0]);
+    const lat = Number(geometry.coordinates[1]);
+    return Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : null;
+  }
   const pts: [number, number][] = [];
   const walk = (c: any) => {
     if (!Array.isArray(c)) return;
@@ -183,6 +208,15 @@ function computePolygonDisplayCenter(geometry: any): [number, number] | null {
   return [latSum / pts.length, lngSum / pts.length];
 }
 
+function isPureMeasurementOrAreaText(text: string): boolean {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  // Skip pure numbers or area/length labels like "1234.56", "450 m2", "12,5 m", "NO. 5" if option is enabled
+  if (/^\d+(?:[.,]\d+)?\s*(?:m2|m²|ha|m|cm)?$/i.test(s)) return true;
+  if (/^(?:bp|t|twr|no)\.?\s*\d+(?:\s*-\s*(?:bp|t|twr)?\.?\s*\d+)?$/i.test(s)) return true;
+  return false;
+}
+
 export default function PostgisMapEditorPanel({
   activeProjectId,
   activeProjectName,
@@ -196,6 +230,7 @@ export default function PostgisMapEditorPanel({
   const cogLayerRef = useRef<CogDriveGridLayer | null>(null);
   const polyLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const labelLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const annotationLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const cutterLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const previewLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const drawLayerGroupRef = useRef<L.LayerGroup | null>(null);
@@ -205,6 +240,7 @@ export default function PostgisMapEditorPanel({
   const [toolMode, setToolMode] = useState<MapToolMode>('SELECT_POLYGON');
   const [basemap, setBasemap] = useState<BasemapId>('GOOGLE_SAT');
   const [showLabels, setShowLabels] = useState<boolean>(true);
+  const [showAnnotations, setShowAnnotations] = useState<boolean>(true);
   const [showCog, setShowCog] = useState<boolean>(true);
 
   // COG Streaming state
@@ -279,7 +315,7 @@ export default function PostgisMapEditorPanel({
           namafinal,
           areaRaw,
           isBuilding,
-          center: computePolygonDisplayCenter(feat.geometry)
+          center: computeGeometryCenterLatLng(feat.geometry)
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -287,6 +323,17 @@ export default function PostgisMapEditorPanel({
 
   const [desaFilter, setDesaFilter] = useState<string>('__ALL__');
   const [spanFilter, setSpanFilter] = useState<string>('__ALL__');
+
+  // Query Builder ("Select By Attributes") states
+  const [showQueryBuilder, setShowQueryBuilder] = useState<boolean>(false);
+  const [queryDesas, setQueryDesas] = useState<Set<string>>(new Set());
+  const [querySpans, setQuerySpans] = useState<Set<string>>(new Set());
+  const [queryNamaAwalCond, setQueryNamaAwalCond] = useState<'ALL' | 'EMPTY' | 'FILLED' | 'CONTAINS'>('ALL');
+  const [queryNamaAwalText, setQueryNamaAwalText] = useState<string>('');
+  const [queryNobidCond, setQueryNobidCond] = useState<'ALL' | 'EMPTY' | 'ALPHA'>('ALL');
+  const [queryTypeCond, setQueryTypeCond] = useState<'ALL' | 'LAND' | 'BUILDING'>('ALL');
+  const [queryDrivenCond, setQueryDrivenCond] = useState<'ALL' | 'EMPTY'>('ALL');
+  const [querySearchText, setQuerySearchText] = useState<string>('');
 
   const desaOptions = useMemo(() => {
     const s = new Set<string>();
@@ -296,22 +343,89 @@ export default function PostgisMapEditorPanel({
     return Array.from(s).sort();
   }, [postgisFeatures]);
 
+  const emptyDesaCount = useMemo(
+    () => postgisFeatures.filter(f => !f.desa).length,
+    [postgisFeatures]
+  );
+
+  const emptySpanCount = useMemo(
+    () => postgisFeatures.filter(f => !f.span).length,
+    [postgisFeatures]
+  );
+
   const spanOptions = useMemo(() => {
     const s = new Set<string>();
     postgisFeatures.forEach(f => {
-      if (desaFilter !== '__ALL__' && f.desa.toUpperCase() !== desaFilter) return;
+      if (desaFilter !== '__ALL__' && desaFilter !== EMPTY_DESA_TOKEN && f.desa.toUpperCase() !== desaFilter) return;
+      if (desaFilter === EMPTY_DESA_TOKEN && f.desa) return;
       if (f.span) s.add(f.span);
     });
     return Array.from(s).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   }, [postgisFeatures, desaFilter]);
 
+  const allSpanOptions = useMemo(() => {
+    const s = new Set<string>();
+    postgisFeatures.forEach(f => {
+      if (f.span) s.add(f.span);
+    });
+    return Array.from(s).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }, [postgisFeatures]);
+
   const filteredPolygons = useMemo(() => {
     return postgisFeatures.filter((f) => {
-      if (desaFilter !== '__ALL__' && f.desa.toUpperCase() !== desaFilter) return false;
-      if (spanFilter !== '__ALL__' && f.span !== spanFilter) return false;
+      if (desaFilter === EMPTY_DESA_TOKEN) {
+        if (f.desa) return false;
+      } else if (desaFilter !== '__ALL__' && f.desa.toUpperCase() !== desaFilter) {
+        return false;
+      }
+      if (spanFilter === EMPTY_SPAN_TOKEN) {
+        if (f.span) return false;
+      } else if (spanFilter !== '__ALL__' && f.span !== spanFilter) {
+        return false;
+      }
       return true;
     });
   }, [postgisFeatures, desaFilter, spanFilter]);
+
+  // Query Builder matching polygons
+  const queryMatchedPolygons = useMemo(() => {
+    const qTxt = querySearchText.trim().toLowerCase();
+    const naTxt = queryNamaAwalText.trim().toLowerCase();
+
+    return postgisFeatures.filter((f) => {
+      if (queryDesas.size > 0) {
+        const desaUpper = f.desa ? f.desa.toUpperCase() : EMPTY_DESA_TOKEN;
+        if (!queryDesas.has(desaUpper)) return false;
+      }
+      if (querySpans.size > 0) {
+        const spanKey = f.span || EMPTY_SPAN_TOKEN;
+        if (!querySpans.has(spanKey)) return false;
+      }
+      if (queryNamaAwalCond === 'EMPTY' && f.namaawal) return false;
+      if (queryNamaAwalCond === 'FILLED' && !f.namaawal) return false;
+      if (queryNamaAwalCond === 'CONTAINS' && naTxt && !f.namaawal.toLowerCase().includes(naTxt)) return false;
+      if (queryNobidCond === 'EMPTY' && f.nobiddis) return false;
+      if (queryNobidCond === 'ALPHA' && !/\d+[A-Za-z]+$/i.test(f.nobiddis)) return false;
+      if (queryTypeCond === 'LAND' && f.isBuilding) return false;
+      if (queryTypeCond === 'BUILDING' && !f.isBuilding) return false;
+      if (queryDrivenCond === 'EMPTY' && f.driven) return false;
+      if (qTxt) {
+        const hay = `${f.id} ${f.desa} ${f.span} ${f.nobiddis} ${f.namaawal} ${f.namafinal} ${f.driven}`.toLowerCase();
+        if (!hay.includes(qTxt)) return false;
+      }
+      return true;
+    });
+  }, [
+    postgisFeatures,
+    queryDesas,
+    querySpans,
+    queryNamaAwalCond,
+    queryNamaAwalText,
+    queryNobidCond,
+    queryTypeCond,
+    queryDrivenCond,
+    querySearchText
+  ]);
 
   // Selection states
   const [selectedPolyIds, setSelectedPolyIds] = useState<Set<number>>(new Set());
@@ -320,11 +434,63 @@ export default function PostgisMapEditorPanel({
     [postgisFeatures, selectedPolyIds]
   );
 
-  // Uploaded GeoJSON Cutter Lines (DWG -> GeoJSON)
+  // Uploaded GeoJSON Cutter Lines + CAD Annotations (DWG -> GeoJSON)
   const [uploadEpsgHint, setUploadEpsgHint] = useState<string>('');
   const [uploadedLines, setUploadedLines] = useState<UploadedLineItem[]>([]);
   const [selectedLineUids, setSelectedLineUids] = useState<Set<string>>(new Set());
   const [uploadInfoBanner, setUploadInfoBanner] = useState<string | null>(null);
+
+  // AutoCAD Annotation Layer states
+  const [rawAnnotations, setRawAnnotations] = useState<RawAnnotationItem[]>([]);
+  const [annotationTextField, setAnnotationTextField] = useState<string>('__AUTO__');
+  const [annotationLayerFilter, setAnnotationLayerFilter] = useState<string>('__ALL__');
+  const [annotationTargetCol, setAnnotationTargetCol] = useState<'namaawal' | 'namafinal' | 'ket' | 'desa' | 'Nama_Span'>('namaawal');
+  const [annotationOnlyFillEmpty, setAnnotationOnlyFillEmpty] = useState<boolean>(true);
+  const [annotationSkipNumbers, setAnnotationSkipNumbers] = useState<boolean>(true);
+  const [annotationScope, setAnnotationScope] = useState<'SELECTED' | 'FILTERED'>('SELECTED');
+  const [annotationToleranceM, setAnnotationToleranceM] = useState<number>(1.0);
+  const [annotationPreviewResult, setAnnotationPreviewResult] = useState<AnnotationJoinResult | null>(null);
+
+  const annotationFieldOptions = useMemo(() => {
+    const keys = new Set<string>();
+    rawAnnotations.slice(0, 40).forEach(a => {
+      Object.keys(a.props || {}).forEach(k => keys.add(k));
+    });
+    return Array.from(keys);
+  }, [rawAnnotations]);
+
+  const annotationCadLayers = useMemo(() => {
+    const set = new Set<string>();
+    rawAnnotations.forEach(a => {
+      if (a.cadLayer) set.add(a.cadLayer);
+    });
+    return Array.from(set).sort();
+  }, [rawAnnotations]);
+
+  const resolvedAnnotations = useMemo(() => {
+    return rawAnnotations
+      .filter(a => annotationLayerFilter === '__ALL__' || a.cadLayer === annotationLayerFilter)
+      .map(a => {
+        let textVal = '';
+        if (annotationTextField && annotationTextField !== '__AUTO__' && a.props[annotationTextField] !== undefined) {
+          textVal = String(a.props[annotationTextField] || '').trim();
+        } else {
+          textVal = getPropCI(a.props, ANNOTATION_PREFERRED_TEXT_KEYS);
+          if (!textVal) {
+            const firstStr = Object.entries(a.props || {}).find(
+              ([k, v]) => !/^(id|fid|gid|handle|color|elevation|angle|height|scale|layer)$/i.test(k) && typeof v === 'string' && v.trim() !== ''
+            );
+            if (firstStr) textVal = String(firstStr[1]).trim();
+          }
+        }
+        return { ...a, text: textVal };
+      })
+      .filter(a => {
+        if (!a.text) return false;
+        if (annotationSkipNumbers && isPureMeasurementOrAreaText(a.text)) return false;
+        return true;
+      });
+  }, [rawAnnotations, annotationTextField, annotationLayerFilter, annotationSkipNumbers]);
 
   // Manual Draw Line state ([lat, lng])
   const [drawnLinePts, setDrawnLinePts] = useState<Array<[number, number]>>([]);
@@ -339,19 +505,7 @@ export default function PostgisMapEditorPanel({
 
   // Merge & Attr Editor states
   const [mergeInheritSourceId, setMergeInheritSourceId] = useState<number | null>(null);
-  const [attrForm, setAttrForm] = useState<{
-    desa: string;
-    Nama_Span: string;
-    nobiddis: string;
-    NOBIDDC: string;
-    DRIVEN: string;
-    symbology: string;
-    namaawal: string;
-    namafinal: string;
-    ket: string;
-    jenisbang: string;
-    ROTATE: string;
-  }>({
+  const [attrForm, setAttrForm] = useState({
     desa: '',
     Nama_Span: '',
     nobiddis: '',
@@ -362,10 +516,18 @@ export default function PostgisMapEditorPanel({
     namafinal: '',
     ket: '',
     jenisbang: '',
+    KECAMATAN: '',
+    KABUPATEN: '',
+    Bts_Utara: '',
+    Bts_Timur: '',
+    Bts_Selatn: '',
+    Bts_Barat: '',
     ROTATE: ''
   });
+  // Safe Batch Checkbox Map (only checked fields are written when >1 polygon selected)
+  const [batchCheckedFields, setBatchCheckedFields] = useState<Set<string>>(new Set());
 
-  // Toolbox Penomoran Koridor states (Python update_nomor_bidang_koridor replica)
+  // Toolbox Penomoran Koridor states
   const [customTowerGeoJson, setCustomTowerGeoJson] = useState<any | null>(null);
   const [customTowerName, setCustomTowerName] = useState<string>('');
   const [towerUrutField, setTowerUrutField] = useState<string>('__AUTO__');
@@ -381,7 +543,7 @@ export default function PostgisMapEditorPanel({
   const [isRefreshingMap, setIsRefreshingMap] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
-  // Keep selectedPolygon form pre-filled when 1 polygon is selected
+  // Pre-fill attrForm when 1 polygon is selected; reset batch checkboxes when switching single <-> multi
   useEffect(() => {
     if (selectedPolygonsList.length === 0) return;
     const first = selectedPolygonsList[0];
@@ -401,6 +563,12 @@ export default function PostgisMapEditorPanel({
         namafinal: getPropCI(p, ['namafinal']),
         ket: getPropCI(p, ['ket']),
         jenisbang: getPropCI(p, ['jenisbang']),
+        KECAMATAN: getPropCI(p, ['KECAMATAN']),
+        KABUPATEN: getPropCI(p, ['KABUPATEN']),
+        Bts_Utara: getPropCI(p, ['Bts_Utara', 'batas_utara']),
+        Bts_Timur: getPropCI(p, ['Bts_Timur', 'batas_timur']),
+        Bts_Selatn: getPropCI(p, ['Bts_Selatn', 'bts_selatan', 'batas_selatan']),
+        Bts_Barat: getPropCI(p, ['Bts_Barat', 'batas_barat']),
         ROTATE: getPropCI(p, ['ROTATE'])
       });
     }
@@ -431,7 +599,7 @@ export default function PostgisMapEditorPanel({
     return () => unsub();
   }, [cogProjectKey]);
 
-  // Extract Tower points (either uploaded custom Tower GeoJSON or loaded Project Tower layers)
+  // Extract Tower points
   const towerSourceInfo = useMemo(() => {
     let rawFeatures: any[] = [];
     let sourceLabel = 'Layer Tower Proyek';
@@ -456,22 +624,9 @@ export default function PostgisMapEditorPanel({
     rawFeatures.forEach((f, idx) => {
       const g = f?.geometry;
       if (!g) return;
-      let lng: number | null = null;
-      let lat: number | null = null;
-      if (g.type === 'Point' && Array.isArray(g.coordinates)) {
-        lng = Number(g.coordinates[0]);
-        lat = Number(g.coordinates[1]);
-      } else if (g.type === 'MultiPoint' && Array.isArray(g.coordinates?.[0])) {
-        lng = Number(g.coordinates[0][0]);
-        lat = Number(g.coordinates[0][1]);
-      } else {
-        const c = computePolygonDisplayCenter(g);
-        if (c) {
-          lat = c[0];
-          lng = c[1];
-        }
-      }
-      if (lng === null || lat === null || !Number.isFinite(lng) || !Number.isFinite(lat)) return;
+      const c = computeGeometryCenterLatLng(g);
+      if (!c) return;
+      const [lat, lng] = c;
 
       const props = f.properties || {};
       let urutVal: number | null = null;
@@ -500,7 +655,7 @@ export default function PostgisMapEditorPanel({
     return { sourceLabel, availableFields, points };
   }, [customTowerGeoJson, customTowerName, loadedGeoJSONs, towerUrutField]);
 
-  // Snap point helper against visible polygon vertices/segments within ~18px
+  // Snap point helper
   const findNearestPolygonSnapPoint = useCallback(
     (latlng: L.LatLng): [number, number] => {
       const map = mapRef.current;
@@ -570,6 +725,7 @@ export default function PostgisMapEditorPanel({
     labelLayerGroupRef.current = L.layerGroup().addTo(map);
     towerLayerGroupRef.current = L.layerGroup().addTo(map);
     cutterLayerGroupRef.current = L.layerGroup().addTo(map);
+    annotationLayerGroupRef.current = L.layerGroup().addTo(map);
     previewLayerGroupRef.current = L.layerGroup().addTo(map);
     drawLayerGroupRef.current = L.layerGroup().addTo(map);
 
@@ -588,22 +744,10 @@ export default function PostgisMapEditorPanel({
       baseLayerRef.current = null;
     }
     const defs: Record<BasemapId, { url: string; attr: string }> = {
-      GOOGLE_SAT: {
-        url: 'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
-        attr: 'Google Satellite'
-      },
-      ESRI_SAT: {
-        url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-        attr: 'ESRI World Imagery'
-      },
-      OSM: {
-        url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-        attr: 'OpenStreetMap'
-      },
-      DARK: {
-        url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-        attr: 'CartoDB Dark'
-      }
+      GOOGLE_SAT: { url: 'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', attr: 'Google Satellite' },
+      ESRI_SAT: { url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', attr: 'ESRI World Imagery' },
+      OSM: { url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', attr: 'OpenStreetMap' },
+      DARK: { url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', attr: 'CartoDB Dark' }
     };
     const cfg = defs[basemap];
     baseLayerRef.current = L.tileLayer(cfg.url, {
@@ -712,19 +856,19 @@ export default function PostgisMapEditorPanel({
       geoLayer.bindTooltip(
         `<div class="text-[11px] font-sans">
           <div><b>PG #${pf.id}</b> &bull; No. <b>${pf.nobiddis || '-'}</b> ${pf.isBuilding ? '(BANGUNAN)' : ''}</div>
-          <div>${pf.desa || '-'} &bull; ${pf.span || '-'}</div>
-          <div>Pemilik: ${pf.namafinal || pf.namaawal || '-'} | Luas: ${pf.areaRaw || '-'} m²</div>
+          <div>${pf.desa || '(Desa Kosong)'} &bull; ${pf.span || '(Span Kosong)'}</div>
+          <div>Nama Awal: <b>${pf.namaawal || '-'}</b> | Luas: ${pf.areaRaw || '-'} m²</div>
         </div>`,
         { sticky: true }
       );
       geoLayer.addTo(group);
 
-      if (showLabels && pf.center && pf.nobiddis) {
+      if (showLabels && pf.center && (pf.nobiddis || pf.namaawal)) {
         const badge = L.marker(pf.center, {
           interactive: false,
           icon: L.divIcon({
             className: 'postgis-editor-nobid-label',
-            html: `<div style="background:${isSelected ? '#065f46' : pf.isBuilding ? '#78350f' : 'rgba(15,23,42,0.82)'};color:#fff;border:1px solid ${isSelected ? '#34d399' : '#94a3b8'};border-radius:6px;padding:1px 5px;font-size:10px;font-weight:800;white-space:nowrap;transform:translate(-50%,-50%);display:inline-block;">${pf.nobiddis}</div>`,
+            html: `<div style="background:${isSelected ? '#065f46' : pf.isBuilding ? '#78350f' : 'rgba(15,23,42,0.82)'};color:#fff;border:1px solid ${isSelected ? '#34d399' : '#94a3b8'};border-radius:6px;padding:1px 5px;font-size:10px;font-weight:800;white-space:nowrap;transform:translate(-50%,-50%);display:inline-block;">${pf.nobiddis || '?'}${pf.namaawal ? ` · ${pf.namaawal.slice(0, 14)}` : ''}</div>`,
             iconSize: [0, 0]
           })
         });
@@ -733,22 +877,27 @@ export default function PostgisMapEditorPanel({
     });
   }, [filteredPolygons, selectedPolyIds, toolMode, showLabels]);
 
-  // Auto-zoom map when Desa/Span filter changes or on initial polygons
-  const handleZoomToFiltered = useCallback(() => {
+  // Zoom to any list of polygons
+  const zoomMapToPolygonList = useCallback((items: typeof postgisFeatures) => {
     const map = mapRef.current;
-    const group = polyLayerGroupRef.current;
-    if (!map || !group) return;
+    if (!map || items.length === 0) return;
     const bounds = L.latLngBounds([]);
-    group.eachLayer((lyr: any) => {
-      if (typeof lyr.getBounds === 'function') {
-        const b = lyr.getBounds();
+    items.forEach((pf) => {
+      try {
+        const b = L.geoJSON(pf.feature).getBounds();
         if (b.isValid()) bounds.extend(b);
+      } catch {
+        // ignore invalid geometry bounds
       }
     });
     if (bounds.isValid()) {
       map.fitBounds(bounds, { padding: [32, 32], maxZoom: 19 });
     }
   }, []);
+
+  const handleZoomToFiltered = useCallback(() => {
+    zoomMapToPolygonList(filteredPolygons);
+  }, [filteredPolygons, zoomMapToPolygonList]);
 
   useEffect(() => {
     if (filteredPolygons.length > 0) {
@@ -774,6 +923,48 @@ export default function PostgisMapEditorPanel({
       m.addTo(tGroup);
     });
   }, [towerSourceInfo.points]);
+
+  // Render CAD Annotation Labels on Map (clicking copies text into namaawal when 1 polygon is selected)
+  useEffect(() => {
+    const aGroup = annotationLayerGroupRef.current;
+    if (!aGroup) return;
+    aGroup.clearLayers();
+    if (!showAnnotations || resolvedAnnotations.length === 0) return;
+
+    // Cap rendered DOM markers to prevent browser slowdown on huge DXF dumps (spatial join still uses ALL points!)
+    const displayList = resolvedAnnotations.slice(0, 600);
+    displayList.forEach((ann) => {
+      const escaped = ann.text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const marker = L.marker([ann.lat, ann.lng], {
+        interactive: toolMode !== 'DRAW_LINE',
+        icon: L.divIcon({
+          className: 'cad-annotation-label',
+          html: `<div style="background:rgba(254,240,138,0.92);color:#422006;border:1px solid #eab308;border-radius:4px;padding:1px 4px;font-size:9.5px;font-weight:800;white-space:nowrap;transform:translate(-50%,-115%);box-shadow:0 1px 4px rgba(0,0,0,0.5);cursor:pointer;">${escaped}</div>`,
+          iconSize: [0, 0]
+        })
+      });
+
+      marker.on('click', (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        if (selectedPolygonsList.length === 1) {
+          setAttrForm(f => ({ ...f, namaawal: ann.text }));
+          setEditorTab('MERGE_ATTR');
+          setFeedback({
+            type: 'info',
+            text: `Teks anotasi "${ann.text}" disalin ke kolom Nama Awal untuk PG #${selectedPolygonsList[0].id}. Klik "Simpan Atribut ke PostGIS" jika sudah cocok.`
+          });
+        } else {
+          setFeedback({
+            type: 'info',
+            text: `Anotasi CAD [${ann.cadLayer || 'TEXT'}]: "${ann.text}". Pilih 1 poligon terlebih dahulu bila ingin menyalin langsung ke Nama Awal, atau gunakan Spatial Join di Tab 2.`
+          });
+        }
+      });
+
+      marker.bindTooltip(`Anotasi CAD (${ann.cadLayer || '-'}): <b>${escaped}</b><br/><i>Klik untuk salin ke Nama Awal</i>`);
+      marker.addTo(aGroup);
+    });
+  }, [resolvedAnnotations, showAnnotations, toolMode, selectedPolygonsList]);
 
   // Render Uploaded GeoJSON Cutter Lines
   useEffect(() => {
@@ -871,6 +1062,101 @@ export default function PostgisMapEditorPanel({
     }
   };
 
+  /**
+   * Parses an uploaded GeoJSON (exported from DWG/AutoCAD) and extracts:
+   * - Cutter Lines (LineString / MultiLineString / Polygon ring boundary)
+   * - CAD Annotation Points (Point / MultiPoint / Text centroids)
+   */
+  const parseCadGeoJSONUpload = async (file: File, mode: 'COMBINED' | 'ANNOTATION_ONLY') => {
+    const txt = await file.text();
+    const rawJson = JSON.parse(txt);
+    const { geojson, detectedEpsg, reprojected } = normalizeUploadedGeoJSONToWgs84(rawJson, uploadEpsgHint || undefined);
+
+    const extractedLines: UploadedLineItem[] = [];
+    const extractedAnnots: RawAnnotationItem[] = [];
+
+    const inspectFeatureGeom = (geom: any, props: any, idxLabel: number) => {
+      if (!geom || !geom.type) return;
+      const gType = geom.type;
+      const cadLayer = getPropCI(props, ['layer', 'Layer', 'LAYER', 'RefName', 'Entity']) || '';
+
+      if (gType === 'Point' && Array.isArray(geom.coordinates)) {
+        const lng = Number(geom.coordinates[0]);
+        const lat = Number(geom.coordinates[1]);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          extractedAnnots.push({
+            uid: `ann_${Date.now()}_${extractedAnnots.length}`,
+            lng,
+            lat,
+            props: props || {},
+            cadLayer
+          });
+        }
+      } else if (gType === 'MultiPoint' && Array.isArray(geom.coordinates)) {
+        geom.coordinates.forEach((coord: any) => {
+          const lng = Number(coord?.[0]);
+          const lat = Number(coord?.[1]);
+          if (Number.isFinite(lat) && Number.isFinite(lng)) {
+            extractedAnnots.push({
+              uid: `ann_${Date.now()}_${extractedAnnots.length}`,
+              lng,
+              lat,
+              props: props || {},
+              cadLayer
+            });
+          }
+        });
+      } else if ((gType === 'LineString' || gType === 'MultiLineString') && mode === 'COMBINED') {
+        const lbl = getPropCI(props, ['layer', 'name', 'nama', 'ket', 'entity', 'handle']) || `Garis #${idxLabel}`;
+        extractedLines.push({
+          uid: `line_${Date.now()}_${extractedLines.length}`,
+          label: lbl,
+          layerName: cadLayer || '-',
+          geometry: geom,
+          props: props || {}
+        });
+      } else if ((gType === 'Polygon' || gType === 'MultiPolygon') && Array.isArray(geom.coordinates)) {
+        if (mode === 'ANNOTATION_ONLY') {
+          const c = computeGeometryCenterLatLng(geom);
+          if (c) {
+            extractedAnnots.push({
+              uid: `ann_${Date.now()}_${extractedAnnots.length}`,
+              lat: c[0],
+              lng: c[1],
+              props: props || {},
+              cadLayer
+            });
+          }
+        } else {
+          const rings: any[] = gType === 'Polygon' ? geom.coordinates : geom.coordinates.flat();
+          rings.forEach((ring) => {
+            if (Array.isArray(ring) && ring.length >= 2) {
+              extractedLines.push({
+                uid: `line_${Date.now()}_${extractedLines.length}`,
+                label: `${cadLayer || getPropCI(props, ['name']) || 'Boundary'} #${idxLabel}`,
+                layerName: cadLayer || '-',
+                geometry: { type: 'LineString', coordinates: ring },
+                props: props || {}
+              });
+            }
+          });
+        }
+      } else if (gType === 'GeometryCollection' && Array.isArray(geom.geometries)) {
+        geom.geometries.forEach((sub: any) => inspectFeatureGeom(sub, props, idxLabel));
+      }
+    };
+
+    const feats = geojson?.type === 'FeatureCollection'
+      ? geojson.features
+      : geojson?.type === 'Feature'
+        ? [geojson]
+        : [{ type: 'Feature', geometry: geojson, properties: {} }];
+
+    (feats || []).forEach((f: any, idx: number) => inspectFeatureGeom(f?.geometry, f?.properties || {}, idx + 1));
+
+    return { extractedLines, extractedAnnots, detectedEpsg, reprojected };
+  };
+
   const handleUploadCutterGeoJSON = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -878,75 +1164,69 @@ export default function PostgisMapEditorPanel({
 
     setFeedback(null);
     try {
-      const txt = await file.text();
-      const rawJson = JSON.parse(txt);
-      const { geojson, detectedEpsg, reprojected } = normalizeUploadedGeoJSONToWgs84(rawJson, uploadEpsgHint || undefined);
+      const { extractedLines, extractedAnnots, detectedEpsg, reprojected } = await parseCadGeoJSONUpload(file, 'COMBINED');
 
-      const extracted: UploadedLineItem[] = [];
-      const pushGeom = (geom: any, props: any, idxLabel: number) => {
-        if (!geom || !geom.type) return;
-        const gType = geom.type;
-        if (gType === 'LineString' || gType === 'MultiLineString') {
-          const lbl = getPropCI(props, ['layer', 'name', 'nama', 'ket', 'entity', 'handle']) || `Garis #${idxLabel}`;
-          extracted.push({
-            uid: `line_${Date.now()}_${extracted.length}`,
-            label: lbl,
-            layerName: getPropCI(props, ['layer']) || '-',
-            geometry: geom,
-            props: props || {}
-          });
-        } else if ((gType === 'Polygon' || gType === 'MultiPolygon') && Array.isArray(geom.coordinates)) {
-          // Allow CAD closed polyline exported as Polygon by converting outer rings to LineString boundaries
-          const rings: any[] = gType === 'Polygon'
-            ? geom.coordinates
-            : geom.coordinates.flat();
-          rings.forEach((ring) => {
-            if (Array.isArray(ring) && ring.length >= 2) {
-              extracted.push({
-                uid: `line_${Date.now()}_${extracted.length}`,
-                label: `${getPropCI(props, ['layer', 'name']) || 'Boundary'} #${idxLabel}`,
-                layerName: getPropCI(props, ['layer']) || '-',
-                geometry: { type: 'LineString', coordinates: ring },
-                props: props || {}
-              });
-            }
-          });
-        } else if (gType === 'GeometryCollection' && Array.isArray(geom.geometries)) {
-          geom.geometries.forEach((sub: any) => pushGeom(sub, props, idxLabel));
-        }
-      };
-
-      const feats = geojson?.type === 'FeatureCollection'
-        ? geojson.features
-        : geojson?.type === 'Feature'
-          ? [geojson]
-          : [{ type: 'Feature', geometry: geojson, properties: {} }];
-
-      (feats || []).forEach((f: any, idx: number) => pushGeom(f?.geometry, f?.properties || {}, idx + 1));
-
-      if (extracted.length === 0) {
-        throw new Error('File GeoJSON tidak mengandung objek Garis (LineString/MultiLineString/Boundary). Pastikan hasil convert DWG menyertakan polyline/line.');
+      if (extractedLines.length === 0 && extractedAnnots.length === 0) {
+        throw new Error('File GeoJSON tidak mengandung Garis (LineString) maupun Titik Anotasi (Point).');
       }
 
-      setUploadedLines(extracted);
-      setSelectedLineUids(new Set());
-      setToolMode('SELECT_LINE');
+      if (extractedLines.length > 0) {
+        setUploadedLines(extractedLines);
+        setSelectedLineUids(new Set());
+        setToolMode('SELECT_LINE');
+      }
+      if (extractedAnnots.length > 0) {
+        setRawAnnotations(extractedAnnots);
+        setShowAnnotations(true);
+        setAnnotationPreviewResult(null);
+      }
+
+      const partsSummary: string[] = [];
+      if (extractedLines.length > 0) partsSummary.push(`${extractedLines.length} garis pemotong`);
+      if (extractedAnnots.length > 0) partsSummary.push(`${extractedAnnots.length} titik anotasi teks CAD`);
+
       setUploadInfoBanner(
-        `Terbaca ${extracted.length} garis dari "${file.name}" (CRS: ${detectedEpsg}${reprojected ? ' → Auto-Reproject ke WGS84' : ''}). Klik garis di peta untuk memilih pemotong.`
+        `Terbaca ${partsSummary.join(' + ')} dari "${file.name}" (CRS: ${detectedEpsg}${reprojected ? ' → Auto-Reproject ke WGS84' : ''}).`
       );
       setFeedback({
-        type: 'info',
-        text: `${extracted.length} garis pemotong berhasil dimuat! Ganti mode ke "Pilih Garis" atau klik garis kuning di peta.`
+        type: 'success',
+        text: `Berhasil memuat ${partsSummary.join(' dan ')}! Anotasi tampil di peta & bisa langsung di-Spatial Join ke namaawal.`
       });
 
-      // Fit map to uploaded lines if no polygons yet
       const map = mapRef.current;
-      if (map && extracted.length > 0 && filteredPolygons.length === 0) {
-        const tmp = L.geoJSON({ type: 'Feature', geometry: extracted[0].geometry, properties: {} } as any);
-        if (tmp.getBounds().isValid()) map.fitBounds(tmp.getBounds(), { padding: [30, 30] });
+      if (map && filteredPolygons.length === 0) {
+        if (extractedLines.length > 0) {
+          const tmp = L.geoJSON({ type: 'Feature', geometry: extractedLines[0].geometry, properties: {} } as any);
+          if (tmp.getBounds().isValid()) map.fitBounds(tmp.getBounds(), { padding: [30, 30] });
+        } else if (extractedAnnots.length > 0) {
+          map.setView([extractedAnnots[0].lat, extractedAnnots[0].lng], 17);
+        }
       }
     } catch (err: any) {
-      setFeedback({ type: 'error', text: err?.message || 'Gagal membaca file GeoJSON garis.' });
+      setFeedback({ type: 'error', text: err?.message || 'Gagal membaca file GeoJSON.' });
+    }
+  };
+
+  const handleUploadAnnotationsOnly = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setFeedback(null);
+    try {
+      const { extractedAnnots, detectedEpsg, reprojected } = await parseCadGeoJSONUpload(file, 'ANNOTATION_ONLY');
+      if (extractedAnnots.length === 0) {
+        throw new Error('File GeoJSON anotasi tidak mengandung fitur Point/Label teks.');
+      }
+      setRawAnnotations(extractedAnnots);
+      setShowAnnotations(true);
+      setAnnotationPreviewResult(null);
+      setFeedback({
+        type: 'success',
+        text: `Terbaca ${extractedAnnots.length} titik anotasi CAD dari "${file.name}" (CRS: ${detectedEpsg}${reprojected ? ' → WGS84' : ''}). Label kini tampil di peta & siap Spatial Join!`
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal membaca file GeoJSON anotasi.' });
     }
   };
 
@@ -1001,7 +1281,7 @@ export default function PostgisMapEditorPanel({
   const handlePreviewSplit = async () => {
     if (isBusy) return;
     if (selectedPolyIds.size === 0) {
-      setFeedback({ type: 'error', text: 'Pilih minimal 1 poligon di peta terlebih dahulu (gunakan tombol Pilih Poligon).' });
+      setFeedback({ type: 'error', text: 'Pilih minimal 1 poligon di peta terlebih dahulu (atau gunakan Query Filter).' });
       return;
     }
     const cutterFc = buildActiveCutterFeatureCollection();
@@ -1026,7 +1306,7 @@ export default function PostgisMapEditorPanel({
         setSplitStatsText(null);
         setFeedback({
           type: 'error',
-          text: `Garis pemotong tidak membelah ${res.total_selected} poligon terpilih. Coba naikkan toleransi Extend/Snap atau pastikan garis memotong penuh dari sisi ke sisi.`
+          text: `Garis pemotong tidak membelah ${res.total_selected} poligon terpilih. Coba naikkan toleransi Extend/Snap atau pastikan garis memotong penuh.`
         });
         return;
       }
@@ -1064,11 +1344,11 @@ export default function PostgisMapEditorPanel({
 
       setSplitPreviewPieces(editablePieces);
       setSplitStatsText(
-        `${res.split_parent_count} poligon berhasil terbelah menjadi ${editablePieces.length} pecahan (${res.unchanged_count} poligon terpilih tidak dilewati garis).`
+        `${res.split_parent_count} poligon berhasil terbelah menjadi ${editablePieces.length} pecahan (${res.unchanged_count} poligon tidak dilewati garis).`
       );
       setFeedback({
         type: 'success',
-        text: `Preview berhasil: ${editablePieces.length} pecahan siap diperiksa & disimpan ke PostGIS!`
+        text: `Preview berhasil: ${editablePieces.length} pecahan siap diperiksa, edit Nama Awal/No, & simpan ke PostGIS!`
       });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Gagal menjalankan Preview Split Poligon.' });
@@ -1125,7 +1405,7 @@ export default function PostgisMapEditorPanel({
       await handleRefreshAll();
       setFeedback({
         type: 'success',
-        text: `Berhasil! ${res.deleted_count} poligon diganti menjadi ${res.inserted_ids.length} pecahan baru (History Undo #${res.history_id}). Lanjutkan ke Tab Toolbox Nomor / Sinkronisasi 2 Arah bila perlu.`
+        text: `Berhasil! ${res.deleted_count} poligon diganti menjadi ${res.inserted_ids.length} pecahan baru (History Undo #${res.history_id}). Lanjutkan ke Tab Gabung & Edit (Spatial Join Anotasi) atau Toolbox Nomor.`
       });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Gagal menyimpan pecahan ke PostGIS.' });
@@ -1169,32 +1449,58 @@ export default function PostgisMapEditorPanel({
     }
   };
 
+  const toggleBatchField = (fieldKey: string) => {
+    setBatchCheckedFields(prev => {
+      const next = new Set(prev);
+      if (next.has(fieldKey)) next.delete(fieldKey);
+      else next.add(fieldKey);
+      return next;
+    });
+  };
+
   const handleSaveAttrs = async () => {
     if (isBusy || selectedPolygonsList.length === 0) return;
+    const isBatch = selectedPolygonsList.length > 1;
+    if (isBatch && batchCheckedFields.size === 0) {
+      setFeedback({
+        type: 'error',
+        text: 'Mode Edit Massal aktif (>1 poligon): Centang minimal 1 kotak field yang ingin diubah serentak agar data kolom lain tidak tertimpa.'
+      });
+      return;
+    }
+
     const ids = selectedPolygonsList.map(p => p.id);
+    if (isBatch) {
+      if (!window.confirm(
+        `Terapkan perubahan pada kolom [${Array.from(batchCheckedFields).join(', ')}] ke ${ids.length} poligon terpilih? Kolom lain tidak akan diubah.`
+      )) {
+        return;
+      }
+    }
+
     setIsBusy(true);
     setFeedback(null);
     try {
-      const payload = ids.map((id) => ({
-        id,
-        attrs: {
-          desa: attrForm.desa,
-          Nama_Span: attrForm.Nama_Span,
-          nobiddis: attrForm.nobiddis,
-          NOBIDDC: attrForm.NOBIDDC,
-          DRIVEN: attrForm.DRIVEN,
-          symbology: attrForm.symbology,
-          namaawal: attrForm.namaawal,
-          namafinal: attrForm.namafinal,
-          ket: attrForm.ket,
-          jenisbang: attrForm.jenisbang,
-          ROTATE: attrForm.ROTATE
+      const payload = selectedPolygonsList.map((poly) => {
+        if (!isBatch) {
+          return {
+            id: poly.id,
+            attrs: { ...attrForm }
+          };
         }
-      }));
+        const partial: Record<string, any> = {};
+        batchCheckedFields.forEach((fk) => {
+          partial[fk] = (attrForm as any)[fk];
+        });
+        return { id: poly.id, attrs: partial };
+      });
+
       const res = await updatePostgisPolygonAttrs({
         tableName: selectedTableName,
         updates: payload,
-        summary: `Update atribut ${ids.length} poligon (#${ids.join(', #')})`
+        summary: isBatch
+          ? `Edit massal [${Array.from(batchCheckedFields).join(', ')}] pada ${ids.length} poligon`
+          : `Update atribut PG #${ids[0]}`
       });
       await handleRefreshAll();
       setFeedback({
@@ -1203,6 +1509,40 @@ export default function PostgisMapEditorPanel({
       });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Gagal update atribut poligon.' });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleBatchRebuildDriven = async () => {
+    if (isBusy || selectedPolygonsList.length === 0) return;
+    const updates: Array<{ id: number; attrs: Record<string, any> }> = [];
+    selectedPolygonsList.forEach(poly => {
+      const built = buildDrivenString(poly.desa, poly.span, poly.nobiddis);
+      if (built && built !== poly.driven) {
+        updates.push({ id: poly.id, attrs: { DRIVEN: built } });
+      }
+    });
+    if (updates.length === 0) {
+      setFeedback({ type: 'info', text: 'Semua poligon terpilih sudah memiliki DRIVEN yang sesuai (DESA_SPAN_NOBID).' });
+      return;
+    }
+
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await updatePostgisPolygonAttrs({
+        tableName: selectedTableName,
+        updates,
+        summary: `Rebuild DRIVEN otomatis pada ${updates.length} poligon`
+      });
+      await handleRefreshAll();
+      setFeedback({
+        type: 'success',
+        text: `DRIVEN pada ${res.updated_count} poligon berhasil diperbarui otomatis (Undo #${res.history_id || '-'}).`
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal rebuild DRIVEN.' });
     } finally {
       setIsBusy(false);
     }
@@ -1237,6 +1577,71 @@ export default function PostgisMapEditorPanel({
     }
   };
 
+  const handleRunAnnotationSpatialJoin = async (dryRun: boolean) => {
+    if (isBusy) return;
+    if (resolvedAnnotations.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: 'Belum ada data teks anotasi CAD. Upload file .GeoJSON anotasi dari AutoCAD terlebih dahulu.'
+      });
+      return;
+    }
+
+    const targetIds: number[] = annotationScope === 'SELECTED'
+      ? Array.from(selectedPolyIds)
+      : filteredPolygons.map(p => p.id);
+
+    if (targetIds.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: annotationScope === 'SELECTED'
+          ? 'Pilih minimal 1 poligon di peta (atau ubah cakupan ke "Semua di Filter").'
+          : 'Tidak ada poligon pada filter peta saat ini.'
+      });
+      return;
+    }
+
+    if (!dryRun) {
+      if (!window.confirm(
+        `Terapkan hasil Spatial Join Anotasi → kolom "${annotationTargetCol}" pada tabel PostGIS "${selectedTableName}"?\n\n• Hanya isi yang kosong: ${annotationOnlyFillEmpty ? 'YA' : 'TIDAK (Timpa)'}\n• Toleransi jarak: ${annotationToleranceM} m\n• Backup tersimpan di Riwayat Undo.`
+      )) {
+        return;
+      }
+    }
+
+    setIsBusy(true);
+    setFeedback(null);
+    try {
+      const res = await spatialJoinAnnotationsToPostgis({
+        tableName: selectedTableName,
+        polygonIds: targetIds,
+        annotations: resolvedAnnotations.map(a => ({ lng: a.lng, lat: a.lat, text: a.text })),
+        targetColumn: annotationTargetCol,
+        onlyFillEmpty: annotationOnlyFillEmpty,
+        toleranceMeters: annotationToleranceM,
+        joinSeparator: ' ',
+        dryRun
+      });
+      setAnnotationPreviewResult(res);
+      if (dryRun) {
+        setFeedback({
+          type: 'info',
+          text: `Preview Spatial Join: ${res.matched_count} poligon bertumpuk anotasi, ${res.updated_count} siap diisi ke "${res.target_column}" (${res.skipped_non_empty} dilewati karena sudah terisi).`
+        });
+      } else {
+        await handleRefreshAll();
+        setFeedback({
+          type: 'success',
+          text: `Berhasil mengisi "${res.target_column}" dari Anotasi CAD pada ${res.updated_count} poligon (Undo #${res.history_id || '-'}).`
+        });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menjalankan Spatial Join Anotasi.' });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleRunKoridorToolbox = async (dryRun: boolean) => {
     if (isBusy) return;
     if (towerSourceInfo.points.length < 2) {
@@ -1247,8 +1652,8 @@ export default function PostgisMapEditorPanel({
       return;
     }
 
-    const tDesa = koridorScopeMode === 'FILTER' && desaFilter !== '__ALL__' ? desaFilter : null;
-    const tSpan = koridorScopeMode === 'FILTER' && spanFilter !== '__ALL__' ? spanFilter : null;
+    const tDesa = koridorScopeMode === 'FILTER' && desaFilter !== '__ALL__' && desaFilter !== EMPTY_DESA_TOKEN ? desaFilter : null;
+    const tSpan = koridorScopeMode === 'FILTER' && spanFilter !== '__ALL__' && spanFilter !== EMPTY_SPAN_TOKEN ? spanFilter : null;
 
     if (!dryRun) {
       const scopeDesc = tDesa || tSpan ? `${tDesa || 'Semua Desa'} / ${tSpan || 'Semua Span'}` : 'SELURUH TABEL';
@@ -1318,6 +1723,46 @@ export default function PostgisMapEditorPanel({
     }
   };
 
+  const isBatchEditMode = selectedPolygonsList.length > 1;
+
+  const renderAttrFieldInput = (
+    fieldKey: Extract<keyof typeof attrForm, string>,
+    label: string,
+    extraProps?: { placeholder?: string; mono?: boolean; upper?: boolean; colSpan2?: boolean }
+  ) => {
+    const isChecked = !isBatchEditMode || batchCheckedFields.has(fieldKey);
+    return (
+      <div className={extraProps?.colSpan2 ? 'col-span-2' : ''}>
+        <label className="text-[10px] text-slate-400 flex items-center gap-1.5 mb-0.5 cursor-pointer select-none">
+          {isBatchEditMode && (
+            <input
+              type="checkbox"
+              checked={isChecked}
+              onChange={() => toggleBatchField(fieldKey)}
+              className="accent-sky-500 cursor-pointer"
+            />
+          )}
+          <span className={isBatchEditMode && isChecked ? 'text-sky-300 font-bold' : ''}>{label}</span>
+        </label>
+        <input
+          type="text"
+          value={attrForm[fieldKey]}
+          disabled={isBatchEditMode && !isChecked}
+          onChange={(e) => {
+            const val = extraProps?.upper ? e.target.value.toUpperCase() : e.target.value;
+            setAttrForm(f => ({ ...f, [fieldKey]: val }));
+          }}
+          placeholder={extraProps?.placeholder}
+          className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border text-xs ${
+            isBatchEditMode && !isChecked
+              ? 'border-white/5 text-slate-500 opacity-50 cursor-not-allowed'
+              : 'border-white/15 text-white'
+          } ${extraProps?.mono ? 'font-mono' : ''}`}
+        />
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Top Workbench Header */}
@@ -1331,7 +1776,7 @@ export default function PostgisMapEditorPanel({
               EDITOR PETA &amp; SPLIT POLIGON POSTGIS (ADMIN)
             </h1>
             <p className="text-xs text-slate-400 truncate">
-              Upload garis hasil convert DWG → GeoJSON, pilih/gambar garis potong, gabung poligon, &amp; Toolbox Penomoran Koridor + DRIVEN langsung ke Supabase PostGIS.
+              Upload garis + anotasi AutoCAD (DWG → GeoJSON), Query Select Poligon, Split/Merge, Edit Atribut Massal, &amp; Toolbox Penomoran Koridor.
             </p>
           </div>
         </div>
@@ -1341,7 +1786,6 @@ export default function PostgisMapEditorPanel({
             value={selectedTableName}
             onChange={(e) => setSelectedTableName(e.target.value)}
             className="px-3 py-1.5 rounded-xl bg-slate-950 border border-sky-500/35 text-xs font-bold text-sky-300 focus:outline-none"
-            title="Tabel PostGIS Target di Supabase"
           >
             {postgisTables.length > 0 ? (
               postgisTables.map((t) => (
@@ -1356,6 +1800,19 @@ export default function PostgisMapEditorPanel({
 
           <button
             type="button"
+            onClick={() => setShowQueryBuilder(v => !v)}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
+              showQueryBuilder
+                ? 'bg-amber-500 text-slate-950 border-amber-300'
+                : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/35'
+            }`}
+          >
+            <Filter className="w-3.5 h-3.5" />
+            <span>Query Poligon (Select)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleRefreshAll}
             disabled={isRefreshingMap || isBusy}
             className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/15 text-xs font-bold text-emerald-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
@@ -1365,6 +1822,257 @@ export default function PostgisMapEditorPanel({
           </button>
         </div>
       </div>
+
+      {/* Collapsible Query Builder (Select By Attributes) */}
+      {showQueryBuilder && (
+        <div className="p-4 rounded-2xl bg-slate-900/95 border border-amber-500/35 space-y-3 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+            <div className="flex items-center gap-2">
+              <Filter className="w-4 h-4 text-amber-400" />
+              <h3 className="text-xs font-black text-white uppercase tracking-wider">
+                Query Selection Builder (Select by Attributes — Desa, Multi-Span, Nama Kosong, dll.)
+              </h3>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <span className="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-300 font-black font-mono">
+                {queryMatchedPolygons.length} Poligon Cocok
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setQueryDesas(new Set());
+                  setQuerySpans(new Set());
+                  setQueryNamaAwalCond('ALL');
+                  setQueryNamaAwalText('');
+                  setQueryNobidCond('ALL');
+                  setQueryTypeCond('ALL');
+                  setQueryDrivenCond('ALL');
+                  setQuerySearchText('');
+                }}
+                className="text-slate-400 hover:text-white underline text-[11px] cursor-pointer"
+              >
+                Reset Query
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
+            {/* Column 1: Multi-Select Desa (termasuk Desa Kosong) */}
+            <div className="p-3 rounded-xl bg-slate-950 border border-white/10 space-y-2">
+              <div className="text-[10.5px] font-extrabold text-sky-300 uppercase">
+                1. Pilih Desa (Bisa Multi-Pilih / Kosong)
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-[115px] overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueryDesas(prev => {
+                      const next = new Set(prev);
+                      if (next.has(EMPTY_DESA_TOKEN)) next.delete(EMPTY_DESA_TOKEN);
+                      else next.add(EMPTY_DESA_TOKEN);
+                      return next;
+                    });
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[10.5px] font-bold border cursor-pointer ${
+                    queryDesas.has(EMPTY_DESA_TOKEN)
+                      ? 'bg-rose-500 text-white border-rose-300'
+                      : 'bg-slate-900 text-rose-300 border-rose-500/30'
+                  }`}
+                >
+                  [Desa Kosong / NULL ({emptyDesaCount})]
+                </button>
+                {desaOptions.map(d => {
+                  const active = queryDesas.has(d);
+                  return (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => {
+                        setQueryDesas(prev => {
+                          const next = new Set(prev);
+                          if (next.has(d)) next.delete(d);
+                          else next.add(d);
+                          return next;
+                        });
+                      }}
+                      className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold border cursor-pointer ${
+                        active
+                          ? 'bg-sky-500 text-slate-950 border-sky-300 font-black'
+                          : 'bg-slate-900 text-slate-300 border-white/10 hover:border-sky-400/50'
+                      }`}
+                    >
+                      {d}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Column 2: Multi-Select Span (termasuk Span Kosong) */}
+            <div className="p-3 rounded-xl bg-slate-950 border border-white/10 space-y-2">
+              <div className="text-[10.5px] font-extrabold text-emerald-300 uppercase">
+                2. Pilih Span (Bisa Banyak Span Sekaligus)
+              </div>
+              <div className="flex flex-wrap gap-1.5 max-h-[115px] overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuerySpans(prev => {
+                      const next = new Set(prev);
+                      if (next.has(EMPTY_SPAN_TOKEN)) next.delete(EMPTY_SPAN_TOKEN);
+                      else next.add(EMPTY_SPAN_TOKEN);
+                      return next;
+                    });
+                  }}
+                  className={`px-2 py-1 rounded-lg text-[10.5px] font-bold border cursor-pointer ${
+                    querySpans.has(EMPTY_SPAN_TOKEN)
+                      ? 'bg-rose-500 text-white border-rose-300'
+                      : 'bg-slate-900 text-rose-300 border-rose-500/30'
+                  }`}
+                >
+                  [Span Kosong ({emptySpanCount})]
+                </button>
+                {allSpanOptions.map(sp => {
+                  const active = querySpans.has(sp);
+                  return (
+                    <button
+                      key={sp}
+                      type="button"
+                      onClick={() => {
+                        setQuerySpans(prev => {
+                          const next = new Set(prev);
+                          if (next.has(sp)) next.delete(sp);
+                          else next.add(sp);
+                          return next;
+                        });
+                      }}
+                      className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold border cursor-pointer ${
+                        active
+                          ? 'bg-emerald-500 text-slate-950 border-emerald-300 font-black'
+                          : 'bg-slate-900 text-slate-300 border-white/10 hover:border-emerald-400/50'
+                      }`}
+                    >
+                      {sp}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Column 3: Attribute Rules (namaawal kosong, bangunan, driven kosong, cari teks) */}
+            <div className="p-3 rounded-xl bg-slate-950 border border-white/10 space-y-2">
+              <div className="text-[10.5px] font-extrabold text-amber-300 uppercase">
+                3. Kondisi Atribut Tambahan
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                <select
+                  value={queryNamaAwalCond}
+                  onChange={(e) => setQueryNamaAwalCond(e.target.value as any)}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                >
+                  <option value="ALL">Nama Awal: Semua</option>
+                  <option value="EMPTY">Nama Awal Kosong (NULL)</option>
+                  <option value="FILLED">Nama Awal Sudah Terisi</option>
+                  <option value="CONTAINS">Nama Awal Mengandung...</option>
+                </select>
+
+                <select
+                  value={queryTypeCond}
+                  onChange={(e) => setQueryTypeCond(e.target.value as any)}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                >
+                  <option value="ALL">Tipe: Semua</option>
+                  <option value="LAND">Hanya Bidang Tanah</option>
+                  <option value="BUILDING">Hanya BANGUNAN</option>
+                </select>
+
+                <select
+                  value={queryNobidCond}
+                  onChange={(e) => setQueryNobidCond(e.target.value as any)}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                >
+                  <option value="ALL">No. Bidang: Semua</option>
+                  <option value="EMPTY">No. Bidang Kosong</option>
+                  <option value="ALPHA">Berakhiran Huruf (9A)</option>
+                </select>
+
+                <select
+                  value={queryDrivenCond}
+                  onChange={(e) => setQueryDrivenCond(e.target.value as any)}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                >
+                  <option value="ALL">DRIVEN: Semua</option>
+                  <option value="EMPTY">DRIVEN Kosong</option>
+                </select>
+              </div>
+
+              {queryNamaAwalCond === 'CONTAINS' && (
+                <input
+                  type="text"
+                  value={queryNamaAwalText}
+                  onChange={(e) => setQueryNamaAwalText(e.target.value)}
+                  placeholder="Ketik kata pada Nama Awal..."
+                  className="w-full px-2.5 py-1 rounded-lg bg-slate-900 border border-amber-500/40 text-xs text-white"
+                />
+              )}
+
+              <input
+                type="text"
+                value={querySearchText}
+                onChange={(e) => setQuerySearchText(e.target.value)}
+                placeholder="Cari bebas: ID, Nama, No, DRIVEN..."
+                className="w-full px-2.5 py-1 rounded-lg bg-slate-900 border border-white/15 text-xs text-white"
+              />
+            </div>
+          </div>
+
+          {/* Query Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="text-[11px] text-slate-400">
+              Contoh: Pilih <b>[Desa Kosong]</b> + centang <b>Span BP 11 - BP 12</b>, lalu klik <b>Pilih Poligon</b> dan langsung isi Desa massal di Tab 2!
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const ids = new Set(queryMatchedPolygons.map(p => p.id));
+                  setSelectedPolyIds(ids);
+                  setToolMode('SELECT_POLYGON');
+                  zoomMapToPolygonList(queryMatchedPolygons);
+                  setFeedback({
+                    type: 'success',
+                    text: `${ids.size} poligon hasil Query terpilih di peta!`
+                  });
+                }}
+                disabled={queryMatchedPolygons.length === 0}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>Pilih {queryMatchedPolygons.length} Poligon &amp; Zoom</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedPolyIds(prev => {
+                    const next = new Set(prev);
+                    queryMatchedPolygons.forEach(p => next.add(p.id));
+                    return next;
+                  });
+                  setFeedback({
+                    type: 'info',
+                    text: `${queryMatchedPolygons.length} poligon hasil Query ditambahkan ke seleksi.`
+                  });
+                }}
+                disabled={queryMatchedPolygons.length === 0}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/35 text-xs font-bold cursor-pointer disabled:opacity-40"
+              >
+                + Tambah ke Seleksi
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {feedback && (
         <div
@@ -1403,6 +2111,9 @@ export default function PostgisMapEditorPanel({
                 className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-bold text-white"
               >
                 <option value="__ALL__">Semua Desa ({desaOptions.length})</option>
+                {emptyDesaCount > 0 && (
+                  <option value={EMPTY_DESA_TOKEN}>Desa Kosong / NULL ({emptyDesaCount})</option>
+                )}
                 {desaOptions.map(d => (
                   <option key={d} value={d}>Desa {d}</option>
                 ))}
@@ -1414,6 +2125,9 @@ export default function PostgisMapEditorPanel({
                 className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-bold text-white"
               >
                 <option value="__ALL__">Semua Span ({spanOptions.length})</option>
+                {emptySpanCount > 0 && (
+                  <option value={EMPTY_SPAN_TOKEN}>Span Kosong ({emptySpanCount})</option>
+                )}
                 {spanOptions.map(s => (
                   <option key={s} value={s}>{s}</option>
                 ))}
@@ -1445,9 +2159,7 @@ export default function PostgisMapEditorPanel({
                   type="button"
                   onClick={() => setShowCog(v => !v)}
                   className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer ${
-                    showCog
-                      ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
-                      : 'bg-slate-900 text-slate-400 border-white/10'
+                    showCog ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
                   }`}
                 >
                   <ImageIcon className="w-3.5 h-3.5" />
@@ -1455,13 +2167,25 @@ export default function PostgisMapEditorPanel({
                 </button>
               )}
 
+              {rawAnnotations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAnnotations(v => !v)}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer ${
+                    showAnnotations ? 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
+                  }`}
+                  title="Tampilkan / Sembunyikan Label Anotasi AutoCAD"
+                >
+                  <Tag className="w-3.5 h-3.5" />
+                  <span>Anotasi ({resolvedAnnotations.length})</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowLabels(v => !v)}
                 className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer ${
-                  showLabels
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                    : 'bg-slate-900 text-slate-400 border-white/10'
+                  showLabels ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
                 }`}
               >
                 {showLabels ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -1565,29 +2289,35 @@ export default function PostgisMapEditorPanel({
           </div>
 
           {/* Map Viewport */}
-          <div className="relative h-[540px] sm:h-[620px] w-full bg-slate-950">
+          <div className="relative h-[540px] sm:h-[640px] w-full bg-slate-950">
             <div ref={mapContainerRef} className="w-full h-full z-10" />
 
             {/* Floating Legend */}
             <div className="absolute bottom-3 left-3 z-[400] px-3 py-2 rounded-xl bg-slate-950/90 border border-white/15 text-[10.5px] text-slate-200 space-y-1 pointer-events-none">
               <div className="flex items-center gap-2">
                 <span className="w-3 h-3 rounded-sm bg-sky-400/50 border border-sky-400 inline-block" />
-                <span>Poligon Tanah ({filteredPolygons.filter(p => !p.isBuilding).length})</span>
+                <span>Tanah ({filteredPolygons.filter(p => !p.isBuilding).length})</span>
                 <span className="w-3 h-3 rounded-sm bg-amber-400/50 border border-amber-400 inline-block ml-2" />
                 <span>Bangunan ({filteredPolygons.filter(p => p.isBuilding).length})</span>
               </div>
               <div className="flex items-center gap-2">
                 <span className="w-3 h-3 rounded-sm bg-emerald-500/60 border-2 border-emerald-400 inline-block" />
-                <span>Poligon Dipilih ({selectedPolyIds.size})</span>
+                <span>Dipilih ({selectedPolyIds.size})</span>
                 <span className="w-4 h-0.5 bg-pink-500 inline-block ml-2" />
-                <span>Garis Aktif ({activeCutterCount})</span>
+                <span>Garis ({activeCutterCount})</span>
+                {resolvedAnnotations.length > 0 && (
+                  <>
+                    <span className="w-3 h-2.5 rounded-sm bg-yellow-300 inline-block ml-2" />
+                    <span>Anotasi ({resolvedAnnotations.length})</span>
+                  </>
+                )}
               </div>
             </div>
           </div>
         </div>
 
         {/* RIGHT: 4-Tab Workbench Panel (5 cols) */}
-        <div className="xl:col-span-5 flex flex-col rounded-2xl bg-slate-900 border border-white/10 overflow-hidden shadow-xl max-h-[735px]">
+        <div className="xl:col-span-5 flex flex-col rounded-2xl bg-slate-900 border border-white/10 overflow-hidden shadow-xl max-h-[760px]">
           {/* Sub-Tabs */}
           <div className="px-3 pt-2.5 bg-slate-950 border-b border-white/10 flex flex-wrap gap-1.5">
             <button
@@ -1613,7 +2343,7 @@ export default function PostgisMapEditorPanel({
               }`}
             >
               <Combine className="w-3.5 h-3.5" />
-              <span>2. Gabung &amp; Edit</span>
+              <span>2. Atribut, Anotasi &amp; Gabung</span>
             </button>
 
             <button
@@ -1651,20 +2381,17 @@ export default function PostgisMapEditorPanel({
             {/* TAB 1: SPLIT */}
             {editorTab === 'SPLIT' && (
               <>
-                {/* Upload GeoJSON Garis (dari DWG) */}
                 <div className="p-3.5 rounded-xl bg-slate-950/90 border border-amber-500/25 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-black text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
-                      <UploadCloud className="w-4 h-4" />
-                      <span>Upload Garis Pemotong (Convert DWG → GeoJSON)</span>
-                    </h4>
-                  </div>
+                  <h4 className="text-xs font-black text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
+                    <UploadCloud className="w-4 h-4" />
+                    <span>Upload GeoJSON (Garis + Anotasi dari DWG)</span>
+                  </h4>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={uploadEpsgHint}
                       onChange={(e) => setUploadEpsgHint(e.target.value)}
-                      className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-semibold text-slate-200"
+                      className="flex-1 min-w-[170px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-semibold text-slate-200"
                     >
                       {CRS_UPLOAD_OPTIONS.map(o => (
                         <option key={o.value} value={o.value}>{o.label}</option>
@@ -1673,7 +2400,7 @@ export default function PostgisMapEditorPanel({
 
                     <label className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer shadow">
                       <UploadCloud className="w-3.5 h-3.5" />
-                      <span>Pilih .GeoJSON Garis</span>
+                      <span>Upload .GeoJSON CAD</span>
                       <input
                         type="file"
                         accept=".geojson,.json"
@@ -1714,30 +2441,25 @@ export default function PostgisMapEditorPanel({
                         }}
                         className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 border border-rose-500/30 text-[11px] font-bold cursor-pointer ml-auto"
                       >
-                        Hapus Layer Garis
+                        Hapus Garis
                       </button>
                     </div>
                   )}
                 </div>
 
-                {/* Selection Summary & Tolerances */}
                 <div className="p-3.5 rounded-xl bg-slate-950/80 border border-white/10 space-y-3">
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <div className="p-2.5 rounded-xl bg-slate-900 border border-emerald-500/25">
                       <div className="text-[10px] text-slate-400 font-bold uppercase">Poligon Target</div>
-                      <div className="text-sm font-black text-emerald-400 mt-0.5">
-                        {selectedPolyIds.size} Dipilih
-                      </div>
+                      <div className="text-sm font-black text-emerald-400 mt-0.5">{selectedPolyIds.size} Dipilih</div>
                       <div className="text-[10px] text-slate-400 truncate">
-                        {selectedPolygonsList.map(p => `No.${p.nobiddis || p.id}`).join(', ') || 'Klik poligon di peta'}
+                        {selectedPolygonsList.map(p => `No.${p.nobiddis || p.id}`).join(', ') || 'Klik poligon / pakai Query'}
                       </div>
                     </div>
 
                     <div className="p-2.5 rounded-xl bg-slate-900 border border-pink-500/25">
                       <div className="text-[10px] text-slate-400 font-bold uppercase">Garis Pemotong</div>
-                      <div className="text-sm font-black text-pink-400 mt-0.5">
-                        {activeCutterCount} Aktif
-                      </div>
+                      <div className="text-sm font-black text-pink-400 mt-0.5">{activeCutterCount} Aktif</div>
                       <div className="text-[10px] text-slate-400 truncate">
                         {selectedLineUids.size} GeoJSON + {completedDrawnLines.length + (drawnLinePts.length >= 2 ? 1 : 0)} Manual
                       </div>
@@ -1786,7 +2508,6 @@ export default function PostgisMapEditorPanel({
                   </button>
                 </div>
 
-                {/* Split Preview Pieces & Inline Attribute Editor */}
                 {splitPreviewPieces.length > 0 && (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
@@ -1897,43 +2618,185 @@ export default function PostgisMapEditorPanel({
                       className="w-full py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-slate-950 text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 shadow-lg"
                     >
                       {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                      <span>2. Simpan {splitPreviewPieces.length} Pecahan ke PostGIS (Ada Backup Undo)</span>
+                      <span>2. Simpan {splitPreviewPieces.length} Pecahan ke PostGIS</span>
                     </button>
                   </div>
                 )}
               </>
             )}
 
-            {/* TAB 2: MERGE & EDIT ATRIBUT */}
+            {/* TAB 2: EDIT ATRIBUT (SINGLE / BATCH) + ANOTASI SPATIAL JOIN + MERGE */}
             {editorTab === 'MERGE_ATTR' && (
-              <>
+              <div className="space-y-4">
+                {/* A. Anotasi AutoCAD & Spatial Join Box */}
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-yellow-500/30 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-black text-yellow-300 flex items-center gap-1.5">
+                      <MessageSquare className="w-4 h-4" />
+                      <span>Anotasi Pemilik AutoCAD &amp; Auto-Isi (`Spatial Join`)</span>
+                    </h4>
+                    <label className="px-2.5 py-1 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-slate-950 text-[11px] font-black cursor-pointer">
+                      <span>Upload .GeoJSON Anotasi</span>
+                      <input type="file" accept=".geojson,.json" onChange={handleUploadAnnotationsOnly} className="hidden" />
+                    </label>
+                  </div>
+
+                  {rawAnnotations.length === 0 ? (
+                    <p className="text-[11px] text-slate-400">
+                      Upload hasil export titik teks AutoCAD (`TEXT` / `MTEXT` → `.geojson`). Nanti teks nama pemilik tampil langsung di atas poligon dan bisa otomatis mengisi kolom <b>namaawal</b> via <i>Point-in-Polygon</i>!
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5 text-[11px]">
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Field Teks Anotasi:</label>
+                          <select
+                            value={annotationTextField}
+                            onChange={(e) => setAnnotationTextField(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                          >
+                            <option value="__AUTO__">Deteksi Otomatis ({resolvedAnnotations.length} aktif)</option>
+                            {annotationFieldOptions.map(k => (
+                              <option key={k} value={k}>Field: {k}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Filter Layer CAD:</label>
+                          <select
+                            value={annotationLayerFilter}
+                            onChange={(e) => setAnnotationLayerFilter(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                          >
+                            <option value="__ALL__">Semua Layer ({rawAnnotations.length})</option>
+                            {annotationCadLayers.map(l => (
+                              <option key={l} value={l}>Layer: {l}</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Target Kolom PostGIS:</label>
+                          <select
+                            value={annotationTargetCol}
+                            onChange={(e) => setAnnotationTargetCol(e.target.value as any)}
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-yellow-500/35 text-yellow-200 font-bold"
+                          >
+                            <option value="namaawal">namaawal (Nama Pemilik Awal)</option>
+                            <option value="namafinal">namafinal</option>
+                            <option value="ket">ket (Keterangan)</option>
+                            <option value="desa">desa</option>
+                            <option value="Nama_Span">Nama_Span</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] text-slate-400 block mb-0.5">Cakupan Poligon:</label>
+                          <select
+                            value={annotationScope}
+                            onChange={(e) => setAnnotationScope(e.target.value as any)}
+                            className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+                          >
+                            <option value="SELECTED">Poligon Terpilih ({selectedPolyIds.size})</option>
+                            <option value="FILTERED">Semua di Filter Peta ({filteredPolygons.length})</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={annotationOnlyFillEmpty}
+                            onChange={(e) => setAnnotationOnlyFillEmpty(e.target.checked)}
+                            className="accent-yellow-500"
+                          />
+                          <span>Hanya isi yang kosong</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={annotationSkipNumbers}
+                            onChange={(e) => setAnnotationSkipNumbers(e.target.checked)}
+                            className="accent-yellow-500"
+                          />
+                          <span>Abaikan teks angka/luas</span>
+                        </label>
+                        <div className="flex items-center gap-1 ml-auto">
+                          <span className="text-slate-400">Tol:</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={20}
+                            step={0.5}
+                            value={annotationToleranceM}
+                            onChange={(e) => setAnnotationToleranceM(parseFloat(e.target.value) || 0)}
+                            className="w-12 px-1.5 py-0.5 rounded bg-slate-900 border border-white/15 text-white text-center font-mono"
+                          />
+                          <span className="text-slate-400">m</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleRunAnnotationSpatialJoin(true)}
+                          disabled={isBusy}
+                          className="flex-1 py-1.5 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-black cursor-pointer disabled:opacity-40"
+                        >
+                          1. Preview Spatial Join
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRunAnnotationSpatialJoin(false)}
+                          disabled={isBusy}
+                          className="flex-1 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black cursor-pointer disabled:opacity-40"
+                        >
+                          2. Terapkan ke PostGIS
+                        </button>
+                      </div>
+
+                      {annotationPreviewResult && annotationPreviewResult.matches.length > 0 && (
+                        <div className="max-h-[140px] overflow-y-auto rounded-lg border border-white/10 divide-y divide-white/5 bg-slate-900/70">
+                          {annotationPreviewResult.matches.slice(0, 60).map(m => (
+                            <div key={m.id} className="px-2 py-1 flex items-center justify-between gap-2 text-[10.5px]">
+                              <span className="font-mono text-slate-300 shrink-0">
+                                PG #{m.id} (No.{m.nobiddis || '-'})
+                              </span>
+                              <span className="text-emerald-300 font-bold truncate">→ {m.new_val}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* B. Merge / Single & Batch Attribute Editor */}
                 {selectedPolygonsList.length === 0 ? (
-                  <div className="p-6 text-center rounded-xl bg-slate-950 border border-white/10 text-xs text-slate-400">
-                    Pilih <strong>1 poligon</strong> di peta untuk mengedit atributnya, atau pilih <strong>2+ poligon</strong> untuk menggabungkan (Merge) atau menghapus.
+                  <div className="p-5 text-center rounded-xl bg-slate-950 border border-white/10 text-xs text-slate-400">
+                    Pilih <strong>1 poligon</strong> di peta untuk edit detail atribut (atau klik label Anotasi CAD untuk salin ke Nama Awal), atau pilih <strong>2+ poligon</strong> (pakai klik / <b>Query Poligon</b>) untuk edit massal atau gabung (Merge).
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    {/* Merge Box when 2+ selected */}
-                    {selectedPolygonsList.length >= 2 && (
+                    {isBatchEditMode && (
                       <div className="p-3.5 rounded-xl bg-slate-950 border border-sky-500/35 space-y-2.5">
                         <h4 className="text-xs font-black text-sky-300 flex items-center gap-1.5">
                           <Combine className="w-4 h-4" />
                           <span>Gabung {selectedPolygonsList.length} Poligon Terpilih (ST_UnaryUnion)</span>
                         </h4>
-                        <div>
-                          <label className="block text-[10px] text-slate-400 mb-1">Atribut diwarisi dari poligon:</label>
-                          <select
-                            value={mergeInheritSourceId ?? selectedPolygonsList[0].id}
-                            onChange={(e) => setMergeInheritSourceId(Number(e.target.value))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-xs text-white font-mono"
-                          >
-                            {selectedPolygonsList.map(p => (
-                              <option key={p.id} value={p.id}>
-                                PG #{p.id} — No. {p.nobiddis || '-'} ({p.namaawal || p.namafinal || 'Kosong'})
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                        <select
+                          value={mergeInheritSourceId ?? selectedPolygonsList[0].id}
+                          onChange={(e) => setMergeInheritSourceId(Number(e.target.value))}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-xs text-white font-mono"
+                        >
+                          {selectedPolygonsList.map(p => (
+                            <option key={p.id} value={p.id}>
+                              Warisi PG #{p.id} — No. {p.nobiddis || '-'} ({p.namaawal || p.namafinal || 'Kosong'})
+                            </option>
+                          ))}
+                        </select>
                         <button
                           type="button"
                           onClick={handleCommitMerge}
@@ -1946,114 +2809,60 @@ export default function PostgisMapEditorPanel({
                       </div>
                     )}
 
-                    {/* Attribute Edit Box */}
                     <div className="p-3.5 rounded-xl bg-slate-950 border border-white/15 space-y-2.5">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <h4 className="text-xs font-black text-white">
-                          Edit Atribut ({selectedPolygonsList.length} Poligon Terpilih)
+                          {isBatchEditMode
+                            ? `Edit Massal (${selectedPolygonsList.length} Poligon — Centang Field yang Diubah)`
+                            : `Edit Atribut PG #${selectedPolygonsList[0].id}`}
                         </h4>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAttrForm(f => ({
-                              ...f,
-                              DRIVEN: buildDrivenString(f.desa, f.Nama_Span, f.nobiddis),
-                              NOBIDDC: /^\d+(\.\d+)?$/.test(f.nobiddis.trim()) ? f.nobiddis.trim() : f.NOBIDDC
-                            }))
-                          }
-                          className="px-2 py-1 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 text-[10.5px] font-bold cursor-pointer"
-                        >
-                          Auto DRIVEN
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {!isBatchEditMode ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAttrForm(f => ({
+                                  ...f,
+                                  DRIVEN: buildDrivenString(f.desa, f.Nama_Span, f.nobiddis),
+                                  NOBIDDC: /^\d+(\.\d+)?$/.test(f.nobiddis.trim()) ? f.nobiddis.trim() : f.NOBIDDC
+                                }))
+                              }
+                              className="px-2 py-1 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 text-[10.5px] font-bold cursor-pointer"
+                            >
+                              Auto DRIVEN
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handleBatchRebuildDriven}
+                              disabled={isBusy}
+                              className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/35 text-amber-300 text-[10.5px] font-bold cursor-pointer"
+                              title="Hitung ulang kolom DRIVEN (DESA_SPAN_NOBID) di setiap poligon terpilih tanpa menimpa field lain"
+                            >
+                              Rebuild DRIVEN Semua Terpilih
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">Desa</label>
-                          <input
-                            type="text"
-                            value={attrForm.desa}
-                            onChange={(e) => setAttrForm(f => ({ ...f, desa: e.target.value.toUpperCase() }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">Nama_Span</label>
-                          <input
-                            type="text"
-                            value={attrForm.Nama_Span}
-                            onChange={(e) => setAttrForm(f => ({ ...f, Nama_Span: e.target.value.toUpperCase() }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">nobiddis (Teks, mis. 9 / 9A)</label>
-                          <input
-                            type="text"
-                            value={attrForm.nobiddis}
-                            onChange={(e) => setAttrForm(f => ({ ...f, nobiddis: e.target.value }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">NOBIDDC (Angka)</label>
-                          <input
-                            type="text"
-                            value={attrForm.NOBIDDC}
-                            onChange={(e) => setAttrForm(f => ({ ...f, NOBIDDC: e.target.value }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="text-xs">
-                        <label className="text-[10px] text-slate-400 block mb-0.5">DRIVEN</label>
-                        <input
-                          type="text"
-                          value={attrForm.DRIVEN}
-                          onChange={(e) => setAttrForm(f => ({ ...f, DRIVEN: e.target.value }))}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-amber-300 font-mono"
-                        />
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">Symbology</label>
-                          <input
-                            type="text"
-                            value={attrForm.symbology}
-                            onChange={(e) => setAttrForm(f => ({ ...f, symbology: e.target.value }))}
-                            placeholder="1 atau BANGUNAN LANTAI 1"
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">ROTATE</label>
-                          <input
-                            type="text"
-                            value={attrForm.ROTATE}
-                            onChange={(e) => setAttrForm(f => ({ ...f, ROTATE: e.target.value }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">namaawal</label>
-                          <input
-                            type="text"
-                            value={attrForm.namaawal}
-                            onChange={(e) => setAttrForm(f => ({ ...f, namaawal: e.target.value }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] text-slate-400 block mb-0.5">namafinal</label>
-                          <input
-                            type="text"
-                            value={attrForm.namafinal}
-                            onChange={(e) => setAttrForm(f => ({ ...f, namafinal: e.target.value }))}
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
-                          />
-                        </div>
+                        {renderAttrFieldInput('desa', 'Desa', { upper: true })}
+                        {renderAttrFieldInput('Nama_Span', 'Nama_Span', { upper: true })}
+                        {renderAttrFieldInput('nobiddis', 'nobiddis (Teks, mis. 9 / 9A)', { mono: true })}
+                        {renderAttrFieldInput('NOBIDDC', 'NOBIDDC (Angka)', { mono: true })}
+                        {renderAttrFieldInput('DRIVEN', 'DRIVEN', { mono: true, colSpan2: true })}
+                        {renderAttrFieldInput('symbology', 'Symbology (1 / BANGUNAN LANTAI 1)', {})}
+                        {renderAttrFieldInput('ROTATE', 'ROTATE', { mono: true })}
+                        {renderAttrFieldInput('namaawal', 'namaawal (Nama Awal)', {})}
+                        {renderAttrFieldInput('namafinal', 'namafinal (Nama Final)', {})}
+                        {renderAttrFieldInput('KECAMATAN', 'KECAMATAN', { upper: true })}
+                        {renderAttrFieldInput('KABUPATEN', 'KABUPATEN', { upper: true })}
+                        {renderAttrFieldInput('Bts_Utara', 'Batas Utara', {})}
+                        {renderAttrFieldInput('Bts_Timur', 'Batas Timur', {})}
+                        {renderAttrFieldInput('Bts_Selatn', 'Batas Selatan', {})}
+                        {renderAttrFieldInput('Bts_Barat', 'Batas Barat', {})}
+                        {renderAttrFieldInput('jenisbang', 'jenisbang', {})}
+                        {renderAttrFieldInput('ket', 'ket (Keterangan)', {})}
                       </div>
 
                       <div className="flex items-center gap-2 pt-1">
@@ -2064,7 +2873,11 @@ export default function PostgisMapEditorPanel({
                           className="flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
                         >
                           <Save className="w-3.5 h-3.5" />
-                          <span>Simpan Atribut ke PostGIS</span>
+                          <span>
+                            {isBatchEditMode
+                              ? `Terapkan (${batchCheckedFields.size} Kolom) ke ${selectedPolygonsList.length} Poligon`
+                              : 'Simpan Atribut ke PostGIS'}
+                          </span>
                         </button>
 
                         <button
@@ -2080,21 +2893,20 @@ export default function PostgisMapEditorPanel({
                     </div>
                   </div>
                 )}
-              </>
+              </div>
             )}
 
-            {/* TAB 3: TOOLBOX PENOMORAN KORIDOR (PYTHON REPLICA) & DRIVEN */}
+            {/* TAB 3: TOOLBOX PENOMORAN KORIDOR & DRIVEN */}
             {editorTab === 'TOOLBOX_NOMOR' && (
               <div className="space-y-3">
                 <div className="p-3.5 rounded-xl bg-slate-950 border border-amber-500/30 space-y-2.5">
                   <div className="flex items-start gap-2">
                     <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                     <div className="text-[11px] text-slate-300 leading-relaxed">
-                      <strong className="text-amber-300">Toolbox Penomoran Koridor + Aturan BANGUNAN + DRIVEN:</strong> Mengurutkan bidang tanah sepanjang segmen titik As Tower per <code className="text-sky-300">(Nama_Span, desa)</code>; fitur dengan kata <code className="text-amber-300">BANGUNAN</code> otomatis mewarisi nomor bidang tanah overlap terluas (urut luas terbesar: <code>A/0.1, B/0.2...</code>).
+                      <strong className="text-amber-300">Toolbox Penomoran Koridor + Aturan BANGUNAN + DRIVEN:</strong> Mengurutkan bidang tanah sepanjang segmen titik As Tower per <code className="text-sky-300">(Nama_Span, desa)</code>; fitur dengan kata <code className="text-amber-300">BANGUNAN</code> mewarisi nomor bidang tanah overlap terluas (urut luas terbesar: <code>A/0.1, B/0.2...</code>).
                     </div>
                   </div>
 
-                  {/* Tower Source */}
                   <div className="p-2.5 rounded-lg bg-slate-900 border border-white/10 space-y-2">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="text-slate-300 font-bold">Sumber Titik As Tower:</span>
@@ -2121,7 +2933,6 @@ export default function PostgisMapEditorPanel({
                     </div>
                   </div>
 
-                  {/* Scope & DRIVEN option */}
                   <div className="space-y-2 text-xs">
                     <div className="flex items-center gap-2">
                       <button
@@ -2133,7 +2944,7 @@ export default function PostgisMapEditorPanel({
                             : 'bg-slate-900 text-slate-400 border-white/10'
                         }`}
                       >
-                        Cakupan Filter ({desaFilter === '__ALL__' ? 'Semua Desa' : desaFilter} / {spanFilter === '__ALL__' ? 'Semua Span' : spanFilter})
+                        Cakupan Filter ({desaFilter === '__ALL__' || desaFilter === EMPTY_DESA_TOKEN ? 'Semua Desa' : desaFilter} / {spanFilter === '__ALL__' || spanFilter === EMPTY_SPAN_TOKEN ? 'Semua Span' : spanFilter})
                       </button>
                       <button
                         type="button"
@@ -2182,7 +2993,6 @@ export default function PostgisMapEditorPanel({
                   </div>
                 </div>
 
-                {/* Preview Changes Table */}
                 {koridorPreviewResult && (
                   <div className="rounded-xl bg-slate-950 border border-white/15 overflow-hidden">
                     <div className="px-3 py-2 bg-slate-900 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -2250,9 +3060,7 @@ export default function PostgisMapEditorPanel({
                     <div
                       key={hist.history_id}
                       className={`p-3 rounded-xl border text-xs space-y-1.5 ${
-                        hist.reverted_at
-                          ? 'bg-slate-950/40 border-white/5 opacity-60'
-                          : 'bg-slate-950 border-white/15'
+                        hist.reverted_at ? 'bg-slate-950/40 border-white/5 opacity-60' : 'bg-slate-950 border-white/15'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
