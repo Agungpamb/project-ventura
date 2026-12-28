@@ -1,4 +1,5 @@
 import { doc, getDoc, setDoc, onSnapshot, deleteField } from 'firebase/firestore';
+import proj4 from 'proj4';
 import { db } from './firebase';
 import type { SavedGeoJSONLayer } from './geojsonStorage';
 
@@ -476,4 +477,403 @@ export async function loadSupabaseConfigOnce(projectId: string): Promise<Supabas
   } catch {
     return null;
   }
+}
+
+// ============================================================================
+// WEB GIS EDITOR, SPLIT/MERGE POLYGON, & KORIDOR TOOLBOX RPC WRAPPERS
+// ============================================================================
+
+async function callSupabasePostgisRpc<T>(params: {
+  rpcName: string;
+  body: Record<string, any>;
+  supabaseUrl?: string;
+  publishableKey?: string;
+  timeoutMs?: number;
+  errorPrefix?: string;
+}): Promise<T> {
+  const {
+    rpcName,
+    body,
+    supabaseUrl = DEFAULT_SUPABASE_URL,
+    publishableKey = DEFAULT_SUPABASE_PUBLISHABLE_KEY,
+    timeoutMs = 30000,
+    errorPrefix = `Supabase RPC ${rpcName}`,
+  } = params;
+
+  const cleanUrl = supabaseUrl.trim().replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(`${cleanUrl}/rest/v1/rpc/${rpcName}`, {
+      method: 'POST',
+      headers: buildSupabaseHeaders(publishableKey),
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`${errorPrefix} gagal (${resp.status}): ${errText || resp.statusText}`);
+    }
+    return (await resp.json()) as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface SplitPreviewPiece {
+  source_id: number;
+  piece_index: number;
+  area_m2: number;
+  centroid_x: number;
+  centroid_y: number;
+  geometry_4326: any;
+  parent_attrs: Record<string, any>;
+}
+
+export interface SplitPreviewResult {
+  total_selected: number;
+  split_parent_count: number;
+  unchanged_count: number;
+  pieces: SplitPreviewPiece[];
+}
+
+export async function previewSplitPostgisPolygons(params: {
+  tableName: string;
+  polygonIds: number[];
+  cutterGeoJson: any;
+  extendMeters?: number;
+  snapMeters?: number;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<SplitPreviewResult> {
+  return callSupabasePostgisRpc<SplitPreviewResult>({
+    rpcName: 'preview_split_postgis_polygons',
+    body: {
+      layer_name: params.tableName,
+      polygon_ids: params.polygonIds,
+      cutter_geojson: params.cutterGeoJson,
+      extend_meters: params.extendMeters ?? 0.5,
+      snap_meters: params.snapMeters ?? 0.25,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Preview Split Poligon',
+  });
+}
+
+export async function commitSplitPostgisPolygons(params: {
+  tableName: string;
+  sourceIds: number[];
+  newPolygons: Array<{ geometry_4326: any; attrs: Record<string, any> }>;
+  summary?: string;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<{ history_id: number; deleted_count: number; inserted_ids: number[] }> {
+  return callSupabasePostgisRpc({
+    rpcName: 'commit_split_postgis_polygons',
+    body: {
+      layer_name: params.tableName,
+      source_ids: params.sourceIds,
+      new_polygons: params.newPolygons,
+      summary: params.summary || null,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Simpan Split Poligon ke PostGIS',
+  });
+}
+
+export async function commitMergePostgisPolygons(params: {
+  tableName: string;
+  sourceIds: number[];
+  mergedAttrs: Record<string, any>;
+  summary?: string;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<{ history_id: number; new_id: number; area_m2: number }> {
+  return callSupabasePostgisRpc({
+    rpcName: 'commit_merge_postgis_polygons',
+    body: {
+      layer_name: params.tableName,
+      source_ids: params.sourceIds,
+      merged_attrs: params.mergedAttrs,
+      summary: params.summary || null,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Gabung (Merge) Poligon PostGIS',
+  });
+}
+
+export async function deletePostgisPolygons(params: {
+  tableName: string;
+  sourceIds: number[];
+  summary?: string;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<{ history_id: number; deleted_count: number }> {
+  return callSupabasePostgisRpc({
+    rpcName: 'delete_postgis_polygons',
+    body: {
+      layer_name: params.tableName,
+      source_ids: params.sourceIds,
+      summary: params.summary || null,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Hapus Poligon PostGIS',
+  });
+}
+
+export async function updatePostgisPolygonAttrs(params: {
+  tableName: string;
+  updates: Array<{ id: number; attrs: Record<string, any> }>;
+  summary?: string;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<{ history_id: number | null; updated_count: number }> {
+  return callSupabasePostgisRpc({
+    rpcName: 'update_postgis_polygon_attrs',
+    body: {
+      layer_name: params.tableName,
+      updates: params.updates,
+      summary: params.summary || null,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Update Atribut Poligon PostGIS',
+  });
+}
+
+export interface KoridorNumberingChangeItem {
+  id: number;
+  desa: string;
+  span: string;
+  is_building: boolean;
+  area_m2: number;
+  old_nobiddis: string | null;
+  new_nobiddis: string;
+  old_nobiddc: number | null;
+  new_nobiddc: number;
+  old_driven: string | null;
+  new_driven: string | null;
+}
+
+export interface KoridorNumberingResult {
+  dry_run: boolean;
+  history_id: number | null;
+  updated_count: number;
+  land_count: number;
+  building_count: number;
+  unmatched_buildings_count: number;
+  changes: KoridorNumberingChangeItem[];
+}
+
+export async function autoNumberPostgisKoridor(params: {
+  tableName: string;
+  towers: Array<{ urut: number; lng: number; lat: number }>;
+  targetDesa?: string | null;
+  targetSpan?: string | null;
+  alsoUpdateDriven?: boolean;
+  dryRun?: boolean;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<KoridorNumberingResult> {
+  return callSupabasePostgisRpc<KoridorNumberingResult>({
+    rpcName: 'auto_number_postgis_koridor',
+    body: {
+      layer_name: params.tableName,
+      towers_jsonb: params.towers,
+      target_desa: params.targetDesa || null,
+      target_span: params.targetSpan || null,
+      also_update_driven: params.alsoUpdateDriven ?? true,
+      dry_run: params.dryRun ?? true,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    timeoutMs: 45000,
+    errorPrefix: 'Toolbox Penomoran Koridor',
+  });
+}
+
+export interface PostgisEditHistoryEntry {
+  history_id: number;
+  created_at: string;
+  layer_name: string;
+  action_type: string;
+  summary: string | null;
+  deleted_count: number;
+  inserted_count: number;
+  updated_count: number;
+  reverted_at: string | null;
+}
+
+export async function listPostgisEditHistory(params: {
+  tableName: string;
+  limit?: number;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<PostgisEditHistoryEntry[]> {
+  return callSupabasePostgisRpc<PostgisEditHistoryEntry[]>({
+    rpcName: 'list_postgis_edit_history',
+    body: {
+      p_layer_name: params.tableName,
+      p_limit: params.limit ?? 20,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Riwayat Edit PostGIS',
+  });
+}
+
+export async function undoPostgisEdit(params: {
+  historyId: number;
+  supabaseUrl?: string;
+  publishableKey?: string;
+}): Promise<{
+  history_id: number;
+  removed_inserted_count: number;
+  restored_deleted_count: number;
+  reverted_attrs_count: number;
+}> {
+  return callSupabasePostgisRpc({
+    rpcName: 'undo_postgis_edit',
+    body: {
+      p_history_id: params.historyId,
+    },
+    supabaseUrl: params.supabaseUrl,
+    publishableKey: params.publishableKey,
+    errorPrefix: 'Undo Edit PostGIS',
+  });
+}
+
+// Ensure Indonesian DGN95 / UTM zones are registered for client-side DWG->GeoJSON upload reprojection
+function ensurePostgisEditorProj4Def(epsgRaw: string): string {
+  const clean = epsgRaw.trim().toUpperCase();
+  if (clean === 'EPSG:4326' || clean === 'EPSG:3857') return clean;
+
+  if (clean === 'EPSG:23867') {
+    proj4.defs(clean, '+proj=utm +zone=47 +datum=DGN95 +units=m +no_defs');
+    return clean;
+  }
+  const utmNorth = clean.match(/^EPSG:326(\d{2})$/);
+  if (utmNorth) {
+    const z = parseInt(utmNorth[1], 10);
+    if (z >= 1 && z <= 60) {
+      proj4.defs(clean, `+proj=utm +zone=${z} +datum=WGS84 +units=m +no_defs`);
+      return clean;
+    }
+  }
+  const utmSouth = clean.match(/^EPSG:327(\d{2})$/);
+  if (utmSouth) {
+    const z = parseInt(utmSouth[1], 10);
+    if (z >= 1 && z <= 60) {
+      proj4.defs(clean, `+proj=utm +zone=${z} +south +datum=WGS84 +units=m +no_defs`);
+      return clean;
+    }
+  }
+  const dgnUtmNorth = clean.match(/^EPSG:238(6[6-9]|7\d|8[0-4])$/);
+  if (dgnUtmNorth) {
+    const z = 46 + (parseInt(dgnUtmNorth[1], 10) - 66);
+    proj4.defs(clean, `+proj=utm +zone=${z} +datum=DGN95 +units=m +no_defs`);
+    return clean;
+  }
+  const tm3 = clean.match(/^EPSG:238(3\d|4[0-5])$/);
+  if (tm3) {
+    const codeNum = parseInt(tm3[1], 10);
+    const lon0 = 94.5 + (codeNum - 30) * 3;
+    proj4.defs(clean, `+proj=tmerc +lat_0=0 +lon_0=${lon0} +k=0.9999 +x_0=200000 +y_0=1500000 +ellps=WGS84 +units=m +no_defs`);
+    return clean;
+  }
+  return clean;
+}
+
+/**
+ * Reprojects an uploaded GeoJSON (e.g. DWG->GeoJSON exported in UTM 23867/32647 or TM-3) to WGS84 (EPSG:4326)
+ * so it can render on Leaflet and split PostGIS polygons reliably.
+ */
+export function normalizeUploadedGeoJSONToWgs84(
+  rawGeo: any,
+  sourceEpsgOverride?: string
+): { geojson: any; detectedEpsg: string; reprojected: boolean } {
+  const sampleCoord = ((): [number, number] | null => {
+    const scanCoords = (c: any): [number, number] | null => {
+      if (!Array.isArray(c)) return null;
+      if (typeof c[0] === 'number' && typeof c[1] === 'number') return [c[0], c[1]];
+      for (const item of c) {
+        const res = scanCoords(item);
+        if (res) return res;
+      }
+      return null;
+    };
+    const feats = rawGeo?.type === 'FeatureCollection' ? rawGeo.features : [rawGeo];
+    for (const f of feats || []) {
+      const g = f?.geometry || f;
+      const found = scanCoords(g?.coordinates);
+      if (found) return found;
+    }
+    return null;
+  })();
+
+  const crsName = String(rawGeo?.crs?.properties?.name || '').trim();
+  const crsEpsgMatch = crsName.match(/(\d{4,5})$/);
+  let detectedEpsg = (sourceEpsgOverride || '').trim().toUpperCase();
+
+  if (!detectedEpsg && crsEpsgMatch) {
+    detectedEpsg = `EPSG:${crsEpsgMatch[1]}`;
+  }
+  if (!detectedEpsg && sampleCoord) {
+    const [sx, sy] = sampleCoord;
+    if (Math.abs(sx) <= 180 && Math.abs(sy) <= 90) {
+      detectedEpsg = 'EPSG:4326';
+    } else if (sx > 600000 && sx < 900000 && sy > 0 && sy < 150000) {
+      detectedEpsg = 'EPSG:23867';
+    } else if (sy > 8000000) {
+      detectedEpsg = 'EPSG:32749';
+    } else {
+      detectedEpsg = 'EPSG:32647';
+    }
+  }
+  if (!detectedEpsg) detectedEpsg = 'EPSG:4326';
+
+  const isWgs84 = detectedEpsg === 'EPSG:4326' && (!sampleCoord || (Math.abs(sampleCoord[0]) <= 180 && Math.abs(sampleCoord[1]) <= 90));
+  if (isWgs84) {
+    return { geojson: rawGeo, detectedEpsg: 'EPSG:4326', reprojected: false };
+  }
+
+  const defCode = ensurePostgisEditorProj4Def(detectedEpsg);
+  const transformCoord = (c: any): any => {
+    if (!Array.isArray(c)) return c;
+    if (typeof c[0] === 'number' && typeof c[1] === 'number') {
+      const [lng, lat] = proj4(defCode, 'EPSG:4326', [c[0], c[1]]);
+      return [Number(lng.toFixed(7)), Number(lat.toFixed(7))];
+    }
+    return c.map(transformCoord);
+  };
+
+  const transformGeometry = (g: any): any => {
+    if (!g || typeof g !== 'object') return g;
+    if (g.type === 'GeometryCollection' && Array.isArray(g.geometries)) {
+      return { ...g, geometries: g.geometries.map(transformGeometry) };
+    }
+    if (g.coordinates) {
+      return { ...g, coordinates: transformCoord(g.coordinates) };
+    }
+    return g;
+  };
+
+  const out = { ...rawGeo };
+  if (out.type === 'FeatureCollection' && Array.isArray(out.features)) {
+    out.features = out.features.map((f: any) => ({
+      ...f,
+      geometry: transformGeometry(f.geometry),
+    }));
+  } else if (out.type === 'Feature') {
+    out.geometry = transformGeometry(out.geometry);
+  } else {
+    return { geojson: transformGeometry(out), detectedEpsg, reprojected: true };
+  }
+  delete out.crs;
+  return { geojson: out, detectedEpsg, reprojected: true };
 }

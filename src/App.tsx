@@ -96,12 +96,13 @@ const DaftarNominatifPanel = lazy(() => import('./components/DaftarNominatifPane
 const ResumeProjectPanel = lazy(() => import('./components/ResumeProjectPanel'));
 const SuratInstansiPanel = lazy(() => import('./components/SuratInstansiPanel'));
 const AerialCogManagerPanel = lazy(() => import('./components/AerialCogManagerPanel'));
+const PostgisMapEditorPanel = lazy(() => import('./components/PostgisMapEditorPanel'));
 import { 
   Map as MapIcon, Database, UploadCloud, ShieldAlert, LogOut, 
   RefreshCw, FileSpreadsheet, KeyRound, CheckSquare, Search,
   Plus, User, UserCheck, Settings, Folder, Key, Eye, EyeOff, Lock, Unlock, Info, ShieldCheck, HelpCircle, Briefcase, Filter,
   Pin, Menu, Clock, LayoutGrid, Sun, Moon, Copy, Users, ExternalLink, Layers, Trash2, X, Globe, GitCompare,
-  CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout, Bell
+  CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout, Bell, Scissors
 } from 'lucide-react';
 
 const DEFAULT_PROJECTS: ProjectConfig[] = [
@@ -229,7 +230,7 @@ export default function App() {
   const location = useLocation();
 
   // Helper to map pathname to activeMenu
-  const getMenuFromPath = (pathname: string): 'dashboard' | 'nominatif' | 'input' | 'qc' | 'qc_sanding' | 'qc_sanding_esdm' | 'qc_tanaman' | 'map' | 'map_span' | 'resume_project' | 'surat_instansi' | 'logs' | 'project' => {
+  const getMenuFromPath = (pathname: string): 'dashboard' | 'nominatif' | 'input' | 'qc' | 'qc_sanding' | 'qc_sanding_esdm' | 'qc_tanaman' | 'map' | 'map_span' | 'map_editor' | 'resume_project' | 'surat_instansi' | 'logs' | 'project' => {
     const cleanPath = pathname.replace(/^\/+/, '').split('/')[0] || '';
     switch (cleanPath) {
       case 'nominatif': return 'nominatif';
@@ -240,6 +241,7 @@ export default function App() {
       case 'qc-tanaman': return 'qc_tanaman';
       case 'map': return 'map';
       case 'peta-bidang': return 'map_span';
+      case 'editor-peta': return 'map_editor';
       case 'resume-project':
       case 'resume': return 'resume_project';
       case 'surat-instansi':
@@ -262,6 +264,7 @@ export default function App() {
       case 'qc_tanaman': return '/qc-tanaman';
       case 'map': return '/map';
       case 'map_span': return '/peta-bidang';
+      case 'map_editor': return '/editor-peta';
       case 'resume_project': return '/resume-project';
       case 'surat_instansi': return '/surat-instansi';
       case 'logs': return '/logs';
@@ -447,12 +450,12 @@ export default function App() {
   const [records, setRecords] = useState<LandRecord[]>([]);
   const [spreadsheetId, setSpreadsheetId] = useState<string | null>(null);
   const [projectUploadsFolderId, setProjectUploadsFolderId] = useState<string | null>(null);
-  const [activeMenu, setActiveMenuState] = useState<'dashboard' | 'nominatif' | 'input' | 'qc' | 'qc_sanding' | 'qc_sanding_esdm' | 'qc_tanaman' | 'map' | 'map_span' | 'resume_project' | 'surat_instansi' | 'logs' | 'project'>(() => {
+  const [activeMenu, setActiveMenuState] = useState<'dashboard' | 'nominatif' | 'input' | 'qc' | 'qc_sanding' | 'qc_sanding_esdm' | 'qc_tanaman' | 'map' | 'map_span' | 'map_editor' | 'resume_project' | 'surat_instansi' | 'logs' | 'project'>(() => {
     return getMenuFromPath(window.location.pathname);
   });
 
   // Navigate function that syncs activeMenu state and URL
-  const setActiveMenu = useCallback((menu: 'dashboard' | 'nominatif' | 'input' | 'qc' | 'qc_sanding' | 'qc_sanding_esdm' | 'qc_tanaman' | 'map' | 'map_span' | 'resume_project' | 'surat_instansi' | 'logs' | 'project') => {
+  const setActiveMenu = useCallback((menu: 'dashboard' | 'nominatif' | 'input' | 'qc' | 'qc_sanding' | 'qc_sanding_esdm' | 'qc_tanaman' | 'map' | 'map_span' | 'map_editor' | 'resume_project' | 'surat_instansi' | 'logs' | 'project') => {
     setActiveMenuState(menu);
     const targetPath = getPathFromMenu(menu);
     if (location.pathname !== targetPath) {
@@ -5965,6 +5968,24 @@ export default function App() {
               1.3. Peta Bidang Tanah
             </button>
 
+            {/* Menu 1.3B. Editor & Split Peta PostGIS - Admin Only */}
+            {role === 'ADMIN' && (
+              <button
+                onClick={() => {
+                  setActiveMenu('map_editor');
+                  if (!isSidebarPinned) setIsSidebarHovered(false);
+                }}
+                className={`w-full text-left pl-7 pr-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2.5 cursor-pointer ${
+                  activeMenu === 'map_editor' 
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-inner' 
+                    : 'text-slate-400 hover:bg-white/5 hover:text-white border border-transparent'
+                }`}
+              >
+                <Scissors className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                1.3B. Editor &amp; Split Peta
+              </button>
+            )}
+
             {/* Menu 1.4. Resume Project - All roles can see */}
             <button
               id="sidebar_menu_resume_project_btn"
@@ -6941,6 +6962,22 @@ export default function App() {
                       setActiveMenu('input');
                     } : undefined}
                     onDeleteRecord={handleDeleteRecord}
+                  />
+                )}
+
+                {activeMenu === 'map_editor' && role === 'ADMIN' && (
+                  <PostgisMapEditorPanel
+                    key={`editor-${activeProjectId}`}
+                    activeProjectId={activeProjectId}
+                    activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
+                    loadedGeoJSONs={activeProjectGeoJSONs}
+                    accessToken={token || undefined}
+                    onRefreshSupabaseGeo={async () => {
+                      const activeProj = projects.find(p => p.id === activeProjectId);
+                      if (activeProj) {
+                        await syncSupabaseLayersForProject(activeProj, { force: true, silent: true });
+                      }
+                    }}
                   />
                 )}
 
