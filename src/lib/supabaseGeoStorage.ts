@@ -931,3 +931,85 @@ export function normalizeUploadedGeoJSONToWgs84(
   delete out.crs;
   return { geojson: out, detectedEpsg, reprojected: true };
 }
+
+export interface FeatureSymbologyFlags {
+  isRoad: boolean;
+  isWater: boolean;
+  isBatasDesa: boolean;
+  isBuilding1: boolean;
+  isBuilding2: boolean;
+}
+
+const SYMBOLOGY_CLASS_KEYS = new Set([
+  'symbology', 'symbologi', 'simbologi',
+  'penutup_lahan', 'penutup', 'landuse', 'land_use',
+  'obyek', 'objek', 'jenis_obyek', 'jenis_objek',
+  'kategori', 'category', 'kelas', 'class',
+  'layer', 'type', 'tipe', 'jenis', 'jenisbang'
+]);
+
+const SYMBOLOGY_NAME_KEYS = new Set([
+  'namaawal', 'namafinal', 'nama', 'name', 'pemilik', 'owner'
+]);
+
+const ROAD_CLASS_RE = /\b(jalan|jln|road|gang|akses|street|sarana_jalan|sarana_jln)\b/i;
+const WATER_CLASS_RE = /\b(sungai|kali|saluran|air|river|stream|drainase|parit|rawa|danau|badan_air|badan_sungai|irigasi)\b/i;
+const BATAS_DESA_CLASS_RE = /\bbatas[\s_-]?desa\b/i;
+const BUILDING_CLASS_RE = /\b(bangunan|building|rumah|pondok|gudang|kios|warung|ruko)\b/i;
+const BUILDING2_CLASS_RE = /\b(lantai[\s_-]?2|lt\.?[\s_-]?2|2[\s_-]?lantai|tingkat)\b/i;
+
+/**
+ * Classifies GeoJSON feature symbology strictly from symbology/classification/owner-name attributes
+ * (ignoring desa, DRIVEN, KECAMATAN, KABUPATEN, and boundary strings like Bts_Utara).
+ */
+export function classifyFeatureSymbology(
+  props: Record<string, any> | null | undefined,
+  opts?: {
+    isTowerOrJalur?: boolean;
+    isBatasDesaLayer?: boolean;
+    isBuildingLayer?: boolean;
+  }
+): FeatureSymbologyFlags {
+  const classParts: string[] = [];
+  const nameParts: string[] = [];
+
+  if (props && typeof props === 'object') {
+    for (const [rawKey, rawVal] of Object.entries(props)) {
+      if (rawVal === undefined || rawVal === null) continue;
+      const valStr = String(rawVal).trim();
+      if (!valStr) continue;
+      const keyLower = rawKey.toLowerCase();
+      if (SYMBOLOGY_CLASS_KEYS.has(keyLower)) {
+        classParts.push(valStr);
+      } else if (SYMBOLOGY_NAME_KEYS.has(keyLower)) {
+        nameParts.push(valStr);
+      }
+    }
+  }
+
+  const classText = classParts.join(' ');
+  const nameText = nameParts.join(' ');
+
+  const isBatasDesa = Boolean(opts?.isBatasDesaLayer) || BATAS_DESA_CLASS_RE.test(classText);
+  const hasBuildingClass = !opts?.isTowerOrJalur && (Boolean(opts?.isBuildingLayer) || BUILDING_CLASS_RE.test(classText));
+  const isBuilding2 = hasBuildingClass && BUILDING2_CLASS_RE.test(classText);
+  const isBuilding1 = hasBuildingClass && !isBuilding2;
+
+  let isRoad = false;
+  let isWater = false;
+
+  if (!opts?.isTowerOrJalur && !isBatasDesa && !isBuilding1 && !isBuilding2) {
+    // Explicit symbology/classification attribute takes precedence over owner/object name
+    if (WATER_CLASS_RE.test(classText)) {
+      isWater = true;
+    } else if (ROAD_CLASS_RE.test(classText)) {
+      isRoad = true;
+    } else if (ROAD_CLASS_RE.test(nameText)) {
+      isRoad = true;
+    } else if (WATER_CLASS_RE.test(nameText)) {
+      isWater = true;
+    }
+  }
+
+  return { isRoad, isWater, isBatasDesa, isBuilding1, isBuilding2 };
+}

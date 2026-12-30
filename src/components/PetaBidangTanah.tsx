@@ -12,7 +12,7 @@ import {
 import DeleteParcelModal from "./DeleteParcelModal";
 import type { LandRecord } from '../types';
 import { resolveProjectTitleByDesa } from '../lib/projectTitleHelper';
-import { isBangkinangProjectName } from '../lib/supabaseGeoStorage';
+import { isBangkinangProjectName, classifyFeatureSymbology } from '../lib/supabaseGeoStorage';
 import {
   CogDriveGridLayer,
   COG_CRS_OVERRIDE_OPTIONS,
@@ -2109,13 +2109,12 @@ export default function PetaBidangTanah({
           }
           const isHighlighted = isSameSpan || isJalurLayer || isFeatureTower;
 
-          // Feature classification matching reference PDF Legend
-          const propsStr = JSON.stringify(props).toLowerCase();
-          const isRoad = !isFeatureTower && !isJalurLayer && /\b(jalan|jln|road|gang|akses|street|sarana_jalan|sarana_jln)\b/i.test(propsStr);
-          const isWater = !isFeatureTower && !isJalurLayer && /\b(sungai|kali|saluran|air|river|stream|drainase|parit|rawa|danau|badan_air|badan_sungai)\b/i.test(propsStr);
-          const isBatasDesa = isBatasDesaLayer || /\bbatas[\s_-]?desa\b/i.test(propsStr);
-          const isBuilding2 = (isBuildingLayer || /\bbangunan\b/i.test(propsStr)) && /\b(lantai[\s_-]?2|lt[\.\s_-]?2|2[\s_-]?lantai|tingkat)\b/i.test(propsStr);
-          const isBuilding1 = !isBuilding2 && (isBuildingLayer || /\b(bangunan[\s_-]?lantai[\s_-]?1|lt[\.\s_-]?1)\b/i.test(propsStr));
+          // Feature classification matching reference PDF Legend (strictly from symbology/class/name fields, never desa/DRIVEN)
+          const { isRoad, isWater, isBatasDesa, isBuilding1, isBuilding2 } = classifyFeatureSymbology(props, {
+            isTowerOrJalur: isFeatureTower || isJalurLayer,
+            isBatasDesaLayer,
+            isBuildingLayer
+          });
 
           // Clean number string (strip 'No. ', 'No ', 'Bidang ', etc.)
           const cleanNum = featNobid ? String(featNobid).trim().replace(/^(no\.\s*|no\s+|bidang\s+|no:\s*)/i, '').trim() : '';

@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { type LandRecord, type ProjectConfig } from '../types';
 import { calculateGeometryArea } from '../lib/geoUtils';
-import { isBangkinangProjectName } from '../lib/supabaseGeoStorage';
+import { isBangkinangProjectName, classifyFeatureSymbology } from '../lib/supabaseGeoStorage';
 import {
   CogDriveGridLayer,
   type CogLayerMetadata
@@ -897,9 +897,7 @@ export default function ParcelInputPreviewMap({
         const resolvedSpanKey = explicitSpanKey || inferred?.spanKey || '';
         const resolvedSpanDisplay = spanRaw || inferred?.spanDisplay || '';
 
-        const propsStr = JSON.stringify(props).toLowerCase();
-        const isRoad = /\b(jalan|jln|road|gang|akses|street|sarana_jalan|sarana_jln)\b/i.test(propsStr);
-        const isWater = /\b(sungai|kali|saluran|air|river|stream|drainase|parit|rawa|danau|badan_air|badan_sungai)\b/i.test(propsStr);
+        const { isRoad, isWater } = classifyFeatureSymbology(props);
 
         const cleanNum = nobidRaw ? nobidRaw.replace(/^(no\.\s*|no\s+|bidang\s+|no:\s*)/i, '').trim() : '';
         let displayLabel = cleanNum;
