@@ -102,7 +102,7 @@ import {
   RefreshCw, FileSpreadsheet, KeyRound, CheckSquare, Search,
   Plus, User, UserCheck, Settings, Folder, Key, Eye, EyeOff, Lock, Unlock, Info, ShieldCheck, HelpCircle, Briefcase, Filter,
   Pin, Menu, Clock, LayoutGrid, Sun, Moon, Copy, Users, ExternalLink, Layers, Trash2, X, Globe, GitCompare,
-  CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout, Bell, Scissors
+  CheckCircle2, AlertCircle, FileText, Landmark, Mail, Sparkles, BookOpen, Save, Download, Table, Edit3, Sprout, Bell, Scissors, Link2, Check
 } from 'lucide-react';
 
 const DEFAULT_PROJECTS: ProjectConfig[] = [
@@ -224,6 +224,69 @@ async function fetchPublicCsvContent(url: string): Promise<string> {
 }
 
 import { rowToRecord, compactPlantsArray, compactBuildingsArray } from './types';
+
+const GUEST_SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+const ALLOWED_GUEST_MENUS = new Set([
+  'dashboard', 'nominatif', 'map', 'map_span', 'resume_project', 'surat_instansi'
+]);
+
+function extractGuestSlugFromLocation(pathname: string, search: string): string | null {
+  const pathMatch = String(pathname || '').match(/^\/t\/([a-zA-Z0-9_-]{3,40})\/?$/i);
+  if (pathMatch && pathMatch[1]) {
+    return pathMatch[1].trim();
+  }
+  try {
+    const params = new URLSearchParams(search || '');
+    const qSlug = params.get('t');
+    if (qSlug && /^[a-zA-Z0-9_-]{3,40}$/.test(qSlug.trim())) {
+      return qSlug.trim();
+    }
+  } catch {
+    // ignore URLSearchParams error
+  }
+  return null;
+}
+
+function generateUniqueGuestSlug(existingProjects: ProjectConfig[], excludeProjectId?: string): string {
+  const used = new Set(
+    existingProjects
+      .filter(p => p.id !== excludeProjectId && p.guestSlug)
+      .map(p => String(p.guestSlug).trim().toLowerCase())
+  );
+  for (let attempt = 0; attempt < 64; attempt++) {
+    let code = '';
+    for (let i = 0; i < 5; i++) {
+      code += GUEST_SLUG_ALPHABET[Math.floor(Math.random() * GUEST_SLUG_ALPHABET.length)];
+    }
+    if (!used.has(code)) return code;
+  }
+  return Math.random().toString(36).slice(2, 7);
+}
+
+async function copyStringToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 export default function App() {
   const navigate = useNavigate();
@@ -443,8 +506,22 @@ export default function App() {
   });
 
   const [activeProjectId, setActiveProjectId] = useState<string>(() => {
+    const savedRole = localStorage.getItem('project_ventura_role');
+    const guestLock = localStorage.getItem('project_ventura_guest_locked_project_id');
+    if (savedRole === 'GUEST' && guestLock) return guestLock;
     return localStorage.getItem('project_ventura_active_project_id') || 'proj-1';
   });
+
+  // Short Guest Link (/t/<slug>) resolution & per-jalur lock state
+  const [guestLockedProjectId, setGuestLockedProjectId] = useState<string>(() => {
+    return localStorage.getItem('project_ventura_guest_locked_project_id') || '';
+  });
+  const [pendingGuestSlug, setPendingGuestSlug] = useState<string | null>(() => {
+    return extractGuestSlugFromLocation(window.location.pathname, window.location.search);
+  });
+  const [guestLinkError, setGuestLinkError] = useState<string | null>(null);
+  const [hasLoadedCloudProjects, setHasLoadedCloudProjects] = useState<boolean>(false);
+  const [copiedGuestProjectId, setCopiedGuestProjectId] = useState<string | null>(null);
 
   // Main master records and Google Sheets states
   const [records, setRecords] = useState<LandRecord[]>([]);
@@ -463,11 +540,17 @@ export default function App() {
     }
   }, [navigate, location.pathname]);
 
-  // Keep activeMenu synced when user presses browser Back/Forward buttons
+  // Keep activeMenu & /t/<slug> synced when location changes
   useEffect(() => {
+    const slug = extractGuestSlugFromLocation(location.pathname, location.search);
+    if (slug) {
+      setGuestLinkError(null);
+      setPendingGuestSlug(slug);
+      return;
+    }
     const currentMenu = getMenuFromPath(location.pathname);
     setActiveMenuState(prev => prev !== currentMenu ? currentMenu : prev);
-  }, [location.pathname]);
+  }, [location.pathname, location.search]);
   
   // Sidebar state
   const [isSidebarPinned, setIsSidebarPinned] = useState<boolean>(() => {
@@ -610,6 +693,8 @@ export default function App() {
   const [operatorLockedProjectId, setOperatorLockedProjectId] = useState<string>(() => {
     return localStorage.getItem('project_ventura_operator_locked_project_id') || '';
   });
+  const isGuestJalurLocked = role === 'GUEST' && Boolean(guestLockedProjectId);
+  const isProjectSwitcherLocked = Boolean((isOperatorLocked && operatorLockedProjectId) || isGuestJalurLocked);
   const [activeOperatorUsername, setActiveOperatorUsername] = useState<string>(() => {
     return localStorage.getItem('project_ventura_operator_username') || '';
   });
@@ -721,7 +806,11 @@ export default function App() {
             console.log("Konfigurasi proyek disinkronkan dari Firestore cloud!");
             
             // Also verify active project still exists
-            const currentActive = localStorage.getItem('project_ventura_active_project_id') || 'proj-1';
+            const savedRole = localStorage.getItem('project_ventura_role');
+            const lockedGuestId = localStorage.getItem('project_ventura_guest_locked_project_id');
+            const currentActive = (savedRole === 'GUEST' && lockedGuestId)
+              ? lockedGuestId
+              : (localStorage.getItem('project_ventura_active_project_id') || 'proj-1');
             const activeExists = mergedList.some((p: any) => p.id === currentActive);
             if (!activeExists) {
               const fallbackId = mergedList[0].id;
@@ -737,6 +826,8 @@ export default function App() {
       }
     } catch (err) {
       console.warn("Gagal mengambil dari Firestore cloud (Menggunakan local storage):", err);
+    } finally {
+      setHasLoadedCloudProjects(true);
     }
   }, [mergePdfConfigsIntoProjects]);
 
@@ -1481,13 +1572,18 @@ export default function App() {
       setOperatorAssignedDesas([]);
       setIsOperatorLocked(false);
       setOperatorLockedProjectId('');
+      setGuestLockedProjectId('');
+      setPendingGuestSlug(null);
+      setGuestLinkError(null);
       localStorage.removeItem('project_ventura_role');
       localStorage.removeItem('project_ventura_operator_name');
       localStorage.removeItem('project_ventura_operator_username');
       localStorage.removeItem('project_ventura_operator_assigned_desas');
       localStorage.removeItem('project_ventura_operator_locked');
       localStorage.removeItem('project_ventura_operator_locked_project_id');
-      setActiveMenu('dashboard');
+      localStorage.removeItem('project_ventura_guest_locked_project_id');
+      setActiveMenuState('dashboard');
+      navigate('/', { replace: true });
     } catch (err) {
       console.error("Logout failed:", err);
     }
@@ -3478,6 +3574,119 @@ export default function App() {
     }
   }, [role, activeMenu, setActiveMenu]);
 
+  // Guard: Locked Guest (/t/<slug>) stays strictly on that 1 jalur and allowed read-only menus
+  useEffect(() => {
+    if (role === 'GUEST' && guestLockedProjectId && activeProjectId !== guestLockedProjectId) {
+      setActiveProjectId(guestLockedProjectId);
+      localStorage.setItem('project_ventura_active_project_id', guestLockedProjectId);
+    }
+  }, [role, guestLockedProjectId, activeProjectId]);
+
+  useEffect(() => {
+    if (role === 'GUEST' && !ALLOWED_GUEST_MENUS.has(activeMenu)) {
+      setActiveMenu('dashboard');
+    }
+  }, [role, activeMenu, setActiveMenu]);
+
+  // Resolve short Guest Link (/t/<slug>) once project configs load
+  useEffect(() => {
+    if (!pendingGuestSlug) return;
+    const slugLower = pendingGuestSlug.toLowerCase();
+    const matched = projects.find(
+      (p) =>
+        (p.guestSlug && String(p.guestSlug).trim().toLowerCase() === slugLower) ||
+        String(p.id).trim().toLowerCase() === slugLower
+    );
+
+    if (!matched) {
+      if (!hasLoadedCloudProjects) return;
+      setGuestLinkError(
+        `Link Tamu "/t/${pendingGuestSlug}" tidak ditemukan atau kode link sudah diperbarui oleh Admin.`
+      );
+      setPendingGuestSlug(null);
+      return;
+    }
+
+    // If an Admin/Operator/QC is already logged in on this browser, keep their role & switch to that jalur
+    if (user && token && role && role !== 'GUEST') {
+      setActiveProjectId(matched.id);
+      localStorage.setItem('project_ventura_active_project_id', matched.id);
+      setPendingGuestSlug(null);
+      setGuestLinkError(null);
+      setSyncFeedback({
+        type: 'warning',
+        message: `Link Tamu valid untuk jalur ${matched.name}. Anda sedang masuk sebagai ${role}; buka link di Incognito atau Logout untuk melihat tampilan Tamu terkunci.`,
+        timestamp: Date.now()
+      });
+      navigate('/dashboard', { replace: true });
+      return;
+    }
+
+    // Visitor / Guest: Auto-enter Read-Only Mode Tamu locked strictly to matched.id
+    localStorage.setItem('project_ventura_guest_bypass', 'true');
+    localStorage.setItem('project_ventura_guest_locked_project_id', matched.id);
+    localStorage.setItem('project_ventura_active_project_id', matched.id);
+    localStorage.setItem('project_ventura_role', 'GUEST');
+
+    setGuestLockedProjectId(matched.id);
+    setActiveProjectId(matched.id);
+    setUser({
+      uid: 'guest-bypass-user',
+      displayName: `Tamu Jalur (${matched.name.slice(0, 32)})`,
+      email: 'tamu@projectventura.com',
+      photoURL: '',
+      emailVerified: true,
+    } as any);
+    setToken('GUEST_BYPASS');
+    setRole('GUEST');
+    setGuestLinkError(null);
+    setPendingGuestSlug(null);
+    navigate('/dashboard', { replace: true });
+  }, [pendingGuestSlug, projects, hasLoadedCloudProjects, user, token, role, navigate]);
+
+  const visibleProjectsForSession = useMemo(() => {
+    if (isGuestJalurLocked) {
+      return projects.filter((p) => p.id === guestLockedProjectId || p.id === activeProjectId);
+    }
+    return projects;
+  }, [isGuestJalurLocked, projects, guestLockedProjectId, activeProjectId]);
+
+  const handleCopyGuestLink = useCallback(
+    async (proj: ProjectConfig, regenerate = false) => {
+      if (regenerate && !window.confirm(
+        `Buat kode link pendek baru untuk jalur "${proj.name}"?\n\nLink tamu lama untuk jalur ini tidak akan berlaku lagi.`
+      )) {
+        return;
+      }
+
+      let slug = !regenerate && proj.guestSlug ? String(proj.guestSlug).trim() : '';
+      let nextProjects = projects;
+      if (!slug) {
+        slug = generateUniqueGuestSlug(projects, proj.id);
+        nextProjects = projects.map((p) => (p.id === proj.id ? { ...p, guestSlug: slug } : p));
+        setProjects(nextProjects);
+        localStorage.setItem('project_ventura_projects', JSON.stringify(nextProjects));
+        await saveProjectsToCloud(nextProjects);
+      }
+
+      const shortUrl = `${window.location.origin}/t/${slug}`;
+      const ok = await copyStringToClipboard(shortUrl);
+      setCopiedGuestProjectId(proj.id);
+      window.setTimeout(() => {
+        setCopiedGuestProjectId((curr) => (curr === proj.id ? null : curr));
+      }, 2600);
+
+      setSyncFeedback({
+        type: ok ? 'success' : 'warning',
+        message: ok
+          ? `Link Tamu pendek tersalin: ${shortUrl} (Tamu hanya bisa melihat jalur ${proj.name}).`
+          : `Salin manual Link Tamu untuk ${proj.name}: ${shortUrl}`,
+        timestamp: Date.now()
+      });
+    },
+    [projects]
+  );
+
   // Admin action: Add new project path
   const handleAddProject = (e: React.FormEvent) => {
     e.preventDefault();
@@ -3516,6 +3725,7 @@ export default function App() {
       aerialCogUrl: cleanNewAerialCogUrl,
       aerialCogFileId: cleanNewAerialCogFileId,
       aerialCogEpsg: cleanNewAerialCogEpsg,
+      guestSlug: generateUniqueGuestSlug(projects),
       resumeStages: DEFAULT_RESUME_STAGES
     };
 
@@ -4902,8 +5112,8 @@ export default function App() {
           {user && role && (
             <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto self-stretch md:self-auto justify-end">
               {/* Interactive Jalur / Proyek Selector Dropdown */}
-              {isOperatorLocked && operatorLockedProjectId ? (
-                <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-xl w-full sm:w-auto sm:max-w-[320px] lg:max-w-[420px] truncate shadow-inner" title="Jalur dikunci oleh akun operator">
+              {isProjectSwitcherLocked ? (
+                <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 rounded-xl w-full sm:w-auto sm:max-w-[320px] lg:max-w-[420px] truncate shadow-inner" title={isGuestJalurLocked ? 'Link Tamu Khusus 1 Jalur (Terkunci)' : 'Jalur dikunci oleh akun operator'}>
                   <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   <span className="text-[9px] font-extrabold text-amber-300 uppercase tracking-wider shrink-0">Jalur:</span>
                   <span className="text-xs font-extrabold text-white truncate font-sans">
@@ -5482,7 +5692,37 @@ export default function App() {
       </header>
 
       {/* 2. AUTHENTICATION & PORTAL LOGINS GATE */}
-      {(!user || !token) ? (
+      {pendingGuestSlug ? (
+        <main className="flex-1 max-w-xl mx-auto w-full px-6 py-16 flex flex-col justify-center items-center z-10">
+          <div className="bg-slate-900/95 rounded-3xl p-8 w-full shadow-2xl border border-emerald-500/30 text-center space-y-4">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
+              <RefreshCw className="w-6 h-6 text-emerald-400 animate-spin" />
+            </div>
+            <h2 className="text-lg font-black text-white uppercase tracking-tight">Membuka Portal Tamu Jalur...</h2>
+            <p className="text-xs text-slate-400 font-mono">Memverifikasi kode tautan: /t/{pendingGuestSlug}</p>
+          </div>
+        </main>
+      ) : guestLinkError ? (
+        <main className="flex-1 max-w-xl mx-auto w-full px-6 py-16 flex flex-col justify-center items-center z-10">
+          <div className="bg-slate-900/95 rounded-3xl p-8 w-full shadow-2xl border border-rose-500/30 text-center space-y-4">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center">
+              <ShieldAlert className="w-6 h-6 text-rose-400" />
+            </div>
+            <h2 className="text-lg font-black text-white uppercase tracking-tight">Link Tamu Tidak Valid</h2>
+            <p className="text-xs text-slate-300 leading-relaxed">{guestLinkError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setGuestLinkError(null);
+                navigate('/', { replace: true });
+              }}
+              className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black cursor-pointer"
+            >
+              Kembali ke Halaman Login
+            </button>
+          </div>
+        </main>
+      ) : (!user || !token) ? (
         // A. Google Authentication Landing Card (Needs authorization first) - Ventura VSS Corporate Theme
         <main className="flex-1 max-w-5xl mx-auto w-full px-4 sm:px-6 py-8 md:py-12 flex flex-col justify-center items-center z-10" id="sip_auth_landing">
           
@@ -6219,11 +6459,11 @@ export default function App() {
                   Jalur Transmisi
                 </span>
                 <span className="text-[9px] font-mono text-amber-400 font-bold bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20">
-                  {projects.length} Jalur
+                  {isProjectSwitcherLocked ? 'Terkunci' : `${projects.length} Jalur`}
                 </span>
               </div>
 
-              {!isOperatorLocked ? (
+              {!isProjectSwitcherLocked ? (
                 <div className="relative">
                   <select
                     id="sidebar_active_project_select"
@@ -6894,7 +7134,7 @@ export default function App() {
                     records={scopedRecords}
                     role={role}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
-                    projects={projects}
+                    projects={visibleProjectsForSession}
                     activeProjectId={activeProjectId}
                     inventoryPdfConfig={projects.find(p => p.id === activeProjectId)?.inventoryPdfConfig}
                     loadedGeoJSONs={activeProjectGeoJSONs}
@@ -6914,7 +7154,7 @@ export default function App() {
                         await syncSupabaseLayersForProject(activeProj, { force: true, silent: true });
                       }
                     }}
-                    onSwitchProject={(newId) => {
+                    onSwitchProject={isProjectSwitcherLocked ? undefined : (newId) => {
                       setActiveProjectId(newId);
                       localStorage.setItem('project_ventura_active_project_id', newId);
                     }}
@@ -6994,7 +7234,7 @@ export default function App() {
                     operatorName={operatorName}
                     accessToken={token || undefined}
                     spreadsheetId={projects.find(p => p.id === activeProjectId)?.resumeSpreadsheetId || projects.find(p => p.id === activeProjectId)?.spreadsheetId || undefined}
-                    allProjects={projects}
+                    allProjects={visibleProjectsForSession}
                     uploadsFolderId={projectUploadsFolderId || undefined}
                     resumeUploadsFolderId={projects.find(p => p.id === activeProjectId)?.resumeUploadsFolderId || undefined}
                     onRefreshGoogleToken={handleRefreshGoogleAuth}
@@ -7045,10 +7285,10 @@ export default function App() {
                     onUpdateRecord={handleUpdateRecord} 
                     onDeleteRecord={handleDeleteRecord}
                     uploadsFolderId={projectUploadsFolderId || undefined}
-                    projects={projects}
+                    projects={visibleProjectsForSession}
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
-                    onSwitchProject={(newId) => {
+                    onSwitchProject={isProjectSwitcherLocked ? undefined : (newId) => {
                       setActiveProjectId(newId);
                       localStorage.setItem('project_ventura_active_project_id', newId);
                     }}
@@ -7076,10 +7316,10 @@ export default function App() {
                     onNavigateToSanding={() => setActiveMenu('qc_sanding')}
                     onNavigateToSandingEsdm={() => setActiveMenu('qc_sanding_esdm')}
                     onNavigateToPlantQC={() => setActiveMenu('qc_tanaman')}
-                    projects={projects}
+                    projects={visibleProjectsForSession}
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
-                    onSwitchProject={(newId) => {
+                    onSwitchProject={isProjectSwitcherLocked ? undefined : (newId) => {
                       setActiveProjectId(newId);
                       localStorage.setItem('project_ventura_active_project_id', newId);
                     }}
@@ -7093,7 +7333,7 @@ export default function App() {
                     activeProjectId={activeProjectId}
                     activeProjectName={projects.find(p => p.id === activeProjectId)?.name}
                     projects={projects}
-                    onSwitchProject={(newId) => {
+                    onSwitchProject={isProjectSwitcherLocked ? undefined : (newId) => {
                       setActiveProjectId(newId);
                       localStorage.setItem('project_ventura_active_project_id', newId);
                     }}
@@ -7713,6 +7953,37 @@ export default function App() {
                                       {/* Aksi & Pengaturan */}
                                       <td className="py-3 px-3">
                                         <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                                          <div className="inline-flex items-center rounded overflow-hidden border border-emerald-500/35 bg-emerald-500/10">
+                                            <button
+                                              type="button"
+                                              onClick={() => handleCopyGuestLink(proj, false)}
+                                              className="px-2 py-1 hover:bg-emerald-500/20 text-emerald-300 text-[10px] font-bold cursor-pointer flex items-center gap-1"
+                                              title={proj.guestSlug ? `Salin Link Tamu Pendek: ${window.location.origin}/t/${proj.guestSlug}` : 'Buat & Salin Link Tamu Pendek Per-Jalur'}
+                                            >
+                                              {copiedGuestProjectId === proj.id ? (
+                                                <Check className="w-2.5 h-2.5 text-emerald-300" />
+                                              ) : (
+                                                <Link2 className="w-2.5 h-2.5 text-emerald-400" />
+                                              )}
+                                              <span>
+                                                {copiedGuestProjectId === proj.id
+                                                  ? 'Tersalin!'
+                                                  : proj.guestSlug
+                                                    ? `/t/${proj.guestSlug}`
+                                                    : 'Link Tamu'}
+                                              </span>
+                                            </button>
+                                            {proj.guestSlug && (
+                                              <button
+                                                type="button"
+                                                onClick={() => handleCopyGuestLink(proj, true)}
+                                                className="px-1.5 py-1 border-l border-emerald-500/25 hover:bg-emerald-500/20 text-emerald-400 cursor-pointer"
+                                                title="Acak ulang kode link pendek (nonaktifkan link lama)"
+                                              >
+                                                <RefreshCw className="w-2.5 h-2.5" />
+                                              </button>
+                                            )}
+                                          </div>
                                           {activeProjectId !== proj.id && (
                                             <button
                                               type="button"
@@ -8114,6 +8385,37 @@ export default function App() {
                                     </div>
 
                                     <div className="flex items-center gap-1.5 flex-wrap">
+                                      <div className="inline-flex items-center rounded-lg overflow-hidden border border-emerald-500/35 bg-emerald-500/15">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCopyGuestLink(proj, false)}
+                                          className="text-emerald-300 hover:text-emerald-200 text-xs font-bold px-2.5 py-1 hover:bg-emerald-500/25 cursor-pointer transition-all flex items-center gap-1"
+                                          title={proj.guestSlug ? `Salin Link Tamu: ${window.location.origin}/t/${proj.guestSlug}` : 'Buat & Salin Link Tamu Pendek Per-Jalur'}
+                                        >
+                                          {copiedGuestProjectId === proj.id ? (
+                                            <Check className="w-3.5 h-3.5 text-emerald-300" />
+                                          ) : (
+                                            <Link2 className="w-3.5 h-3.5 text-emerald-400" />
+                                          )}
+                                          <span>
+                                            {copiedGuestProjectId === proj.id
+                                              ? 'Tersalin!'
+                                              : proj.guestSlug
+                                                ? `Link Tamu (/t/${proj.guestSlug})`
+                                                : 'Salin Link Tamu'}
+                                          </span>
+                                        </button>
+                                        {proj.guestSlug && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleCopyGuestLink(proj, true)}
+                                            className="px-2 py-1 border-l border-emerald-500/30 hover:bg-emerald-500/25 text-emerald-300 cursor-pointer"
+                                            title="Ganti kode link pendek (link lama tidak berlaku)"
+                                          >
+                                            <RefreshCw className="w-3 h-3" />
+                                          </button>
+                                        )}
+                                      </div>
                                       <button
                                         type="button"
                                         onClick={() => setEditingPdfConfigProjectId(proj.id)}

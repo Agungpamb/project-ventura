@@ -1221,6 +1221,8 @@ export interface ProjectConfig {
   aerialCogUrl?: string | null;
   aerialCogFileId?: string | null;
   aerialCogEpsg?: string | null;
+  // 6. Short Link Khusus Mode Tamu Per-Jalur (contoh: /t/k4m9x)
+  guestSlug?: string | null;
   status?: string;
   webhookUrl?: string;
   geojsonPolylineUrl?: string;
