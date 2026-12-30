@@ -28,7 +28,10 @@ import {
   Pentagon,
   ChevronLeft,
   ChevronRight,
-  X
+  X,
+  Copy,
+  Check,
+  ClipboardPaste
 } from 'lucide-react';
 import { CogDriveGridLayer } from '../lib/cogDriveLayer';
 import {
@@ -162,6 +165,37 @@ function buildDrivenString(desa: string, span: string, nobiddis: string): string
   const n = String(nobiddis || '').trim();
   if (!s || !n) return '';
   return `${d}_${s}_${n}`;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  const value = String(text || '');
+  if (!value) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fallback to textarea execCommand below
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function parseNumericFromTowerLabel(raw: any): number | null {
@@ -651,6 +685,26 @@ export default function PostgisMapEditorPanel({
   const [quickBatchSpan, setQuickBatchSpan] = useState<string>('');
   const [quickBatchSymbology, setQuickBatchSymbology] = useState<string>('');
   const [quickBatchNamaAwal, setQuickBatchNamaAwal] = useState<string>('');
+
+  // Copied CAD Annotation state (for instant clipboard copy + 1-click paste)
+  const [copiedAnnotation, setCopiedAnnotation] = useState<{ text: string; cadLayer?: string; copiedOk: boolean } | null>(null);
+  const [copyJustTriggered, setCopyJustTriggered] = useState<boolean>(false);
+  const copyPulseTimerRef = useRef<number | null>(null);
+
+  const handleCopyAnnotationText = useCallback(async (rawText: string, cadLayer?: string): Promise<boolean> => {
+    const clean = String(rawText || '').trim();
+    if (!clean) return false;
+    const ok = await copyTextToClipboard(clean);
+    setCopiedAnnotation({ text: clean, cadLayer, copiedOk: ok });
+    setCopyJustTriggered(true);
+    if (copyPulseTimerRef.current) {
+      window.clearTimeout(copyPulseTimerRef.current);
+    }
+    copyPulseTimerRef.current = window.setTimeout(() => {
+      setCopyJustTriggered(false);
+    }, 1800);
+    return ok;
+  }, []);
 
   // Split parameters & Preview Pieces
   const [extendMeters, setExtendMeters] = useState<number>(0.5);
@@ -1236,27 +1290,30 @@ export default function PostgisMapEditorPanel({
         })
       });
 
-      marker.on('click', (ev) => {
+      marker.on('click', async (ev) => {
         L.DomEvent.stopPropagation(ev);
-        if (selectedPolygonsList.length === 1) {
+        const copiedOk = await handleCopyAnnotationText(ann.text, ann.cadLayer);
+        const clipboardNote = copiedOk ? 'Tersalin otomatis ke clipboard (siap Ctrl+V)!' : 'Siap disalin lewat tombol Copy.';
+
+        if (selectedPolygonsList.length === 1 && activePopupPolyId === null && !activePreviewPopupUid) {
           setAttrForm(f => ({ ...f, namaawal: ann.text }));
           setEditorTab('MERGE_ATTR');
           setFeedback({
-            type: 'info',
-            text: `Teks anotasi "${ann.text}" disalin ke kolom Nama Awal untuk PG #${selectedPolygonsList[0].id}. Klik "Simpan Atribut ke PostGIS" jika sudah cocok.`
+            type: 'success',
+            text: `Anotasi "${ann.text}" tersalin ke clipboard & diisi ke Nama Awal PG #${selectedPolygonsList[0].id}.`
           });
         } else {
           setFeedback({
-            type: 'info',
-            text: `Anotasi CAD [${ann.cadLayer || 'TEXT'}]: "${ann.text}". Pilih 1 poligon terlebih dahulu bila ingin menyalin langsung ke Nama Awal, atau gunakan Spatial Join di Tab 2.`
+            type: copiedOk ? 'success' : 'info',
+            text: `Anotasi CAD [${ann.cadLayer || 'TEXT'}]: "${ann.text}" — ${clipboardNote}`
           });
         }
       });
 
-      marker.bindTooltip(`Anotasi CAD (${ann.cadLayer || '-'}): <b>${escaped}</b><br/><i>Klik untuk salin ke Nama Awal</i>`);
+      marker.bindTooltip(`Anotasi CAD (${ann.cadLayer || '-'}): <b>${escaped}</b><br/><i>Klik untuk copy nama ke clipboard</i>`);
       marker.addTo(aGroup);
     });
-  }, [resolvedAnnotations, showAnnotations, toolMode, selectedPolygonsList]);
+  }, [resolvedAnnotations, showAnnotations, toolMode, selectedPolygonsList, activePopupPolyId, activePreviewPopupUid, handleCopyAnnotationText]);
 
   // Render Uploaded GeoJSON Cutter Lines
   useEffect(() => {
@@ -2501,6 +2558,70 @@ export default function PostgisMapEditorPanel({
         </div>
       )}
 
+      {copiedAnnotation && (
+        <div className="px-3 py-2 rounded-xl bg-yellow-500/15 border border-yellow-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Tag className="w-3.5 h-3.5 text-yellow-300 shrink-0" />
+            <span className="text-yellow-200 font-semibold shrink-0">
+              {copyJustTriggered ? 'Tersalin ke Clipboard:' : 'Nama Anotasi:'}
+            </span>
+            <code
+              onClick={() => handleCopyAnnotationText(copiedAnnotation.text, copiedAnnotation.cadLayer)}
+              className="px-2 py-0.5 rounded bg-slate-950 border border-yellow-500/40 text-yellow-300 font-black select-all cursor-pointer truncate max-w-[320px]"
+              title="Klik untuk copy ke clipboard"
+            >
+              {copiedAnnotation.text}
+            </code>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleCopyAnnotationText(copiedAnnotation.text, copiedAnnotation.cadLayer)}
+              className="px-2.5 py-1 rounded-lg bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[11px] font-black inline-flex items-center gap-1 cursor-pointer"
+            >
+              {copyJustTriggered ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copyJustTriggered ? 'Tersalin!' : 'Copy Nama'}</span>
+            </button>
+            {selectedPolygonsList.length === 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttrForm(f => ({ ...f, namaawal: copiedAnnotation.text }));
+                    if (activePopupPolyId === null) setEditorTab('MERGE_ATTR');
+                  }}
+                  className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  title={`Isi namaawal PG #${selectedPolygonsList[0].id}`}
+                >
+                  <ClipboardPaste className="w-3 h-3" />
+                  <span>Tempel → Nama Awal</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttrForm(f => ({ ...f, namafinal: copiedAnnotation.text }));
+                    if (activePopupPolyId === null) setEditorTab('MERGE_ATTR');
+                  }}
+                  className="px-2 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  title={`Isi namafinal PG #${selectedPolygonsList[0].id}`}
+                >
+                  <ClipboardPaste className="w-3 h-3" />
+                  <span>Tempel → Nama Final</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setCopiedAnnotation(null)}
+              className="p-1 rounded hover:bg-white/10 text-slate-400 cursor-pointer"
+              title="Tutup info anotasi"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Split-Screen Workbench */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         {/* LEFT: Interactive Map Canvas (7 cols) */}
@@ -2842,14 +2963,23 @@ export default function PostgisMapEditorPanel({
                       <div className="text-[10px] font-bold text-yellow-300">Anotasi CAD di dalam pecahan ini:</div>
                       <div className="flex flex-wrap gap-1">
                         {matchedAnnTexts.map((txt, ti) => (
-                          <button
-                            key={ti}
-                            type="button"
-                            onClick={() => updateThisPiece({ namaawal: txt })}
-                            className="px-2 py-0.5 rounded bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[10.5px] font-black cursor-pointer"
-                          >
-                            Isi Nama Awal: "{txt}"
-                          </button>
+                          <div key={ti} className="inline-flex items-center rounded overflow-hidden border border-yellow-400/60">
+                            <button
+                              type="button"
+                              onClick={() => updateThisPiece({ namaawal: txt })}
+                              className="px-2 py-0.5 bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[10.5px] font-black cursor-pointer"
+                            >
+                              Isi Nama Awal: "{txt}"
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyAnnotationText(txt)}
+                              className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 text-yellow-300 text-[10.5px] cursor-pointer"
+                              title={`Copy "${txt}" ke clipboard`}
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
                         ))}
                       </div>
                     </div>
@@ -2933,7 +3063,20 @@ export default function PostgisMapEditorPanel({
                   </div>
 
                   <div>
-                    <label className="text-[10px] text-slate-400 block mb-0.5">Nama Awal (namaawal)</label>
+                    <div className="flex items-center justify-between gap-1 mb-0.5">
+                      <label className="text-[10px] text-slate-400">Nama Awal (namaawal)</label>
+                      {copiedAnnotation && (
+                        <button
+                          type="button"
+                          onClick={() => updateThisPiece({ namaawal: copiedAnnotation.text })}
+                          className="text-[9.5px] text-yellow-300 hover:text-yellow-200 font-bold inline-flex items-center gap-0.5 cursor-pointer"
+                          title={`Tempel "${copiedAnnotation.text}"`}
+                        >
+                          <ClipboardPaste className="w-2.5 h-2.5" />
+                          <span>Tempel: {copiedAnnotation.text.slice(0, 16)}</span>
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       value={piece.namaawal}
@@ -2998,14 +3141,23 @@ export default function PostgisMapEditorPanel({
                       <div className="text-[10px] font-bold text-yellow-300">Anotasi CAD di dalam bidang ini:</div>
                       <div className="flex flex-wrap gap-1">
                         {matchedAnnTexts.map((txt, ti) => (
-                          <button
-                            key={ti}
-                            type="button"
-                            onClick={() => setAttrForm(f => ({ ...f, namaawal: txt }))}
-                            className="px-2 py-0.5 rounded bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[10.5px] font-black cursor-pointer"
-                          >
-                            Isi Nama Awal: "{txt}"
-                          </button>
+                          <div key={ti} className="inline-flex items-center rounded overflow-hidden border border-yellow-400/60">
+                            <button
+                              type="button"
+                              onClick={() => setAttrForm(f => ({ ...f, namaawal: txt }))}
+                              className="px-2 py-0.5 bg-yellow-400 hover:bg-yellow-300 text-slate-950 text-[10.5px] font-black cursor-pointer"
+                            >
+                              Isi Nama Awal: "{txt}"
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyAnnotationText(txt)}
+                              className="px-1.5 py-0.5 bg-slate-900 hover:bg-slate-800 text-yellow-300 text-[10.5px] cursor-pointer"
+                              title={`Copy "${txt}" ke clipboard`}
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
                         ))}
                       </div>
                     </div>
@@ -3105,7 +3257,20 @@ export default function PostgisMapEditorPanel({
 
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="text-[10px] text-slate-400 block mb-0.5">Nama Awal</label>
+                      <div className="flex items-center justify-between gap-1 mb-0.5">
+                        <label className="text-[10px] text-slate-400">Nama Awal</label>
+                        {copiedAnnotation && (
+                          <button
+                            type="button"
+                            onClick={() => setAttrForm(f => ({ ...f, namaawal: copiedAnnotation.text }))}
+                            className="text-[9.5px] text-yellow-300 hover:text-yellow-200 font-bold inline-flex items-center gap-0.5 cursor-pointer"
+                            title={`Tempel "${copiedAnnotation.text}"`}
+                          >
+                            <ClipboardPaste className="w-2.5 h-2.5" />
+                            <span>Tempel</span>
+                          </button>
+                        )}
+                      </div>
                       <input
                         type="text"
                         value={attrForm.namaawal}
