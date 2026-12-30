@@ -1707,7 +1707,8 @@ export default function PetaBidangTanah({
 
     // Bottom Basemap: Satellite imagery (Esri World Imagery supports CORS for crisp PNG/PDF export; COG Drone overrides on top when configured)
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-      maxZoom: 20,
+      maxNativeZoom: 18,
+      maxZoom: 21,
       crossOrigin: 'anonymous'
     }).addTo(bottomMap);
 
@@ -3578,6 +3579,26 @@ export default function PetaBidangTanah({
                   Azimuth: <strong>{Number(spanSlopeDetails.azimuthDeg || 0).toFixed(2)}°</strong>
                 </span>
               </div>
+            </div>
+          </div>
+        )}
+
+        {cogError && !cogPanelOpen && (
+          <div className="pt-2 border-t border-white/10">
+            <div className="text-[11px] text-rose-200 bg-rose-950/60 border border-rose-500/40 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                <span>
+                  <b>Foto Udara (COG) tidak termuat:</b> {cogError}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCogPanelOpen(true)}
+                className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-[10px] font-bold text-rose-200 shrink-0 cursor-pointer"
+              >
+                Detail COG
+              </button>
             </div>
           </div>
         )}

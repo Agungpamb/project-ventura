@@ -346,8 +346,8 @@ class GoogleDriveRangeClient extends BaseClient {
 
     const detail = await this.parseDriveErrorReason(keyResponse);
     if (keyResponse.status === 403) {
-      if (/has not been used|disabled|accessNotConfigured/i.test(detail)) {
-        throw new Error('Google Drive API belum diaktifkan di Google Cloud Console untuk API Key ini. Aktifkan "Google Drive API" di Google Cloud Console (gratis) agar Tamu bisa melihat Foto Udara COG.');
+      if (/has not been used|disabled|accessNotConfigured|permission denied on the service/i.test(detail)) {
+        throw new Error('Google Drive API (drive.googleapis.com) belum diaktifkan atau dibatasi pada API Key ini. Aktifkan "Google Drive API" di Google Cloud Console (atau isi Custom Drive API Key di 5. Manajemen Proyek) agar Tamu bisa melihat Foto Udara COG.');
       }
       if (/API key not valid|referer|blocked/i.test(detail)) {
         throw new Error(`API Key Google Drive ditolak (403): ${detail || 'Periksa pembatasan domain / API Key di Google Cloud Console.'}`);
