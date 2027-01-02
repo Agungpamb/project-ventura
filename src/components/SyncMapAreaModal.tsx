@@ -526,11 +526,14 @@ export default function SyncMapAreaModal({
   const [isRefreshingGeo, setIsRefreshingGeo] = useState<boolean>(false);
   const [resultFeedback, setResultFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const prevOpenRef = useRef<boolean>(false);
+  const onRefreshSupabaseGeoRef = useRef(onRefreshSupabaseGeo);
+  onRefreshSupabaseGeoRef.current = onRefreshSupabaseGeo;
 
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = isOpen;
-    if (!isOpen) return;
+    if (!isOpen || wasOpen) return;
+
     setDesaFilter(initialDesa || '__ALL__');
     setSearchQuery('');
     setAreaTab('NEEDS_UPDATE');
@@ -542,14 +545,14 @@ export default function SyncMapAreaModal({
     setIsPostgisPreviewConfirmed(false);
     setManualTargetNobidByKey({});
 
-    // Selalu tarik data PostGIS live terbaru setiap modal baru dibuka agar tidak memakai cache lama
-    if (!wasOpen && onRefreshSupabaseGeo) {
+    // Tarik data PostGIS live terbaru HANYA saat modal baru dibuka (tidak me-reset filter Desa saat re-render)
+    if (onRefreshSupabaseGeoRef.current) {
       setIsRefreshingGeo(true);
-      onRefreshSupabaseGeo()
+      onRefreshSupabaseGeoRef.current()
         .catch(() => {})
         .finally(() => setIsRefreshingGeo(false));
     }
-  }, [isOpen, initialDesa, onRefreshSupabaseGeo]);
+  }, [isOpen, initialDesa]);
 
   const bidangLayers = useMemo(() => {
     return (Array.isArray(loadedGeoJSONs) ? loadedGeoJSONs : []).filter(
