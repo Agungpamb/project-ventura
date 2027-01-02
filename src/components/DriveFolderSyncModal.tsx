@@ -940,14 +940,14 @@ export default function DriveFolderSyncModal({
             <div>
               <div className="flex items-center gap-2">
                 <span className="px-2 py-0.5 bg-amber-500 text-slate-950 text-[10px] font-black uppercase tracking-wider rounded-md flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" /> WORKFLOW OTOMATISASI DRIVE ADMIN
+                  <ShieldCheck className="w-3 h-3" /> DRIVE ADMIN
                 </span>
                 <span className="text-[11px] font-mono text-emerald-400 font-bold truncate">
                   {activeProjectName}
                 </span>
               </div>
               <h2 className="text-base md:text-lg font-black text-white tracking-tight mt-0.5">
-                Cek ID Folder DB, Komparasi & Rename Nama, Gabung Duplikat, & Buat Folder Baru (Batch)
+                Audit &amp; Sinkronisasi Folder Drive
               </h2>
             </div>
           </div>
@@ -965,52 +965,12 @@ export default function DriveFolderSyncModal({
 
         {/* Modal Body */}
         <div className="p-5 overflow-y-auto space-y-4 flex-1">
-          {/* Alur Kerja 4 Tahap sesuai instruksi user */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 bg-slate-950/90 border border-amber-500/20 rounded-2xl p-3 text-[11px]">
-            <div className="bg-slate-900/90 border border-white/10 rounded-xl p-2.5 flex items-start gap-2">
-              <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 font-black flex items-center justify-center shrink-0 text-[10px]">1</span>
-              <div>
-                <div className="font-black text-amber-300 uppercase">Cek ID Folder di DB</div>
-                <p className="text-slate-400 text-[10px] leading-snug mt-0.5">
-                  Periksa apakah kolom <code className="text-white">DRIVE_FOLDER_ID</code> sudah terisi & cek struktur foldernya di Drive.
-                </p>
-              </div>
-            </div>
-            <div className="bg-slate-900/90 border border-white/10 rounded-xl p-2.5 flex items-start gap-2">
-              <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 font-black flex items-center justify-center shrink-0 text-[10px]">2</span>
-              <div>
-                <div className="font-black text-amber-300 uppercase">Komparasi & Edit Nama</div>
-                <p className="text-slate-400 text-[10px] leading-snug mt-0.5">
-                  Bandingkan dengan <code className="text-emerald-300">DESA_SPAN_NOBID_NAMA</code>. Jika tidak pas, otomatis di-rename.
-                </p>
-              </div>
-            </div>
-            <div className="bg-slate-900/90 border border-white/10 rounded-xl p-2.5 flex items-start gap-2">
-              <span className="w-5 h-5 rounded-full bg-purple-400 text-slate-950 font-black flex items-center justify-center shrink-0 text-[10px]">3</span>
-              <div>
-                <div className="font-black text-purple-300 uppercase">Gabungkan Duplikat</div>
-                <p className="text-slate-400 text-[10px] leading-snug mt-0.5">
-                  Jika di dalam jalur ada folder Desa, Span, atau Bidang bernama sama/ganda, isinya otomatis digabung jadi satu.
-                </p>
-              </div>
-            </div>
-            <div className="bg-slate-900/90 border border-white/10 rounded-xl p-2.5 flex items-start gap-2">
-              <span className="w-5 h-5 rounded-full bg-emerald-400 text-slate-950 font-black flex items-center justify-center shrink-0 text-[10px]">4</span>
-              <div>
-                <div className="font-black text-emerald-300 uppercase">Buat dari 0 (Bila Kosong)</div>
-                <p className="text-slate-400 text-[10px] leading-snug mt-0.5">
-                  Jika belum ada ID Folder, cek dulu struktur Desa & Span yang ada (gabung bila sudah ada), lalu buat folder & isi ke DB.
-                </p>
-              </div>
-            </div>
-          </div>
-
           {/* 1. Scope & Settings Card */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 bg-slate-950/60 border border-white/10 rounded-2xl p-4">
             {/* Filter Cakupan Desa & Span */}
             <div className="lg:col-span-5 space-y-3">
-              <div className="text-xs font-extrabold text-amber-400 uppercase tracking-wider flex items-center gap-1.5">
-                <FolderOpen className="w-4 h-4" /> Pilih Cakupan Desa & Span
+              <div className="text-xs font-extrabold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                <FolderOpen className="w-4 h-4 text-amber-400" /> Filter Cakupan
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
@@ -1216,13 +1176,13 @@ export default function DriveFolderSyncModal({
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <h3 className="text-sm font-black text-white">Pindahkan Folder Bidang di Google Drive</h3>
+                      <h3 className="text-sm font-black text-white">Pindah Folder Drive</h3>
                       <span className="px-2 py-0.5 rounded-md bg-indigo-500 text-white text-[9px] font-black uppercase tracking-wider">
-                        Khusus Admin
+                        Admin
                       </span>
                     </div>
-                    <p className="text-[11px] text-indigo-200/85 mt-0.5">
-                      Memindahkan folder fisik dari Desa/Span lama ke Desa/Span baru via Google Drive API (<code className="text-emerald-300">DRIVE_FOLDER_ID</code> &amp; seluruh link berkas/foto di dalamnya 100% tetap aman).
+                    <p className="text-[11px] text-indigo-200/80 mt-0.5">
+                      ID Folder &amp; link berkas di dalamnya tetap aman.
                     </p>
                   </div>
                 </div>
@@ -1255,13 +1215,13 @@ export default function DriveFolderSyncModal({
                   />
                   <div>
                     <div className="text-xs font-black flex items-center gap-1.5">
-                      <span>Ikuti DESA &amp; SPAN di Database Saat Ini</span>
+                      <span>Ikuti DESA &amp; SPAN Database</span>
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] uppercase font-black">
-                        Direkomendasikan
+                        Disarankan
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-300/90 mt-0.5 leading-snug">
-                      Cocok bila kolom <code className="text-amber-300">DESA / SPAN / NOBID</code> sudah Anda ubah terlebih dahulu di Database. Folder Drive langsung dipindahkan ke Desa &amp; Span sesuai DB dan di-rename otomatis.
+                    <p className="text-[11px] text-slate-300/80 mt-0.5 leading-snug">
+                      Pindahkan &amp; rename folder sesuai <code className="text-amber-300">DESA / SPAN / NOBID</code> terbaru di DB.
                     </p>
                   </div>
                 </label>
@@ -1282,9 +1242,9 @@ export default function DriveFolderSyncModal({
                     className="mt-1 text-indigo-500 focus:ring-indigo-500"
                   />
                   <div>
-                    <div className="text-xs font-black">Pilih Desa / Span Tujuan Manual</div>
-                    <p className="text-[11px] text-slate-300/90 mt-0.5 leading-snug">
-                      Pilih langsung Desa &amp; Span tujuan baru di bawah ini (bisa sekalian mengubah kolom <code className="text-amber-300">DESA / CODE</code> di Database dalam 1 klik).
+                    <div className="text-xs font-black">Pilih Desa / Span Tujuan</div>
+                    <p className="text-[11px] text-slate-300/80 mt-0.5 leading-snug">
+                      Pilih tujuan manual, opsional sekalian update kolom DB.
                     </p>
                   </div>
                 </label>
@@ -1438,13 +1398,10 @@ export default function DriveFolderSyncModal({
                   </div>
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-sm font-black text-white">Alat Pemisah File Tercampur &amp; ID Folder Drive Kembar</h3>
-                      <span className="px-2 py-0.5 rounded-md bg-rose-500 text-white text-[9px] font-black uppercase tracking-wider">
-                        Pemulihan Pecah Bidang
-                      </span>
+                      <h3 className="text-sm font-black text-white">Pisah File Tercampur &amp; ID Drive Kembar</h3>
                     </div>
                     <p className="text-[11px] text-rose-100/80 mt-0.5">
-                      Mendeteksi bidang yang berbagi <code className="text-amber-300">DRIVE_FOLDER_ID</code> yang sama, memindai isi folder untuk mencari file pemilik lain yang sempat tergabung, membuatkan Folder &amp; ID Drive baru yang unik, dan memindahkan file secara aman tanpa upload ulang.
+                      Deteksi folder berbagi ID sama, buat Folder &amp; ID Drive baru, dan pindahkan file tanpa upload ulang.
                     </p>
                   </div>
                 </div>
@@ -2191,7 +2148,7 @@ export default function DriveFolderSyncModal({
         {/* Footer */}
         <div className="px-6 py-3.5 bg-slate-950/90 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-3 text-[11px] text-slate-400 shrink-0">
           <div>
-            Format Standar Nama Folder Bidang: <code className="text-amber-300 font-mono">&lt;DESA&gt;_&lt;SPAN&gt;_&lt;NOBID&gt;_&lt;NAMA&gt;</code> (Contoh: <code className="text-emerald-300 font-mono">{scopedRecords[0] ? buildSanitizedParcelFolderName(scopedRecords[0]) : 'KEBRAON_T23_LLG1_1_PARTO'}</code>)
+            Format folder: <code className="text-amber-300 font-mono">&lt;DESA&gt;_&lt;SPAN&gt;_&lt;NOBID&gt;_&lt;NAMA&gt;</code>
           </div>
           <button
             type="button"

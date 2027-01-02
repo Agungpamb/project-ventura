@@ -558,6 +558,12 @@ export default function App() {
     return saved === null ? true : saved === 'true';
   });
   const [isSidebarHovered, setIsSidebarHovered] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
+  // Close mobile drawer automatically on menu switch
+  useEffect(() => {
+    setMobileDrawerOpen(false);
+  }, [activeMenu]);
   
   // Loading and feedback states
   const [isLoadingData, setIsLoadingData] = useState(false);
@@ -5065,46 +5071,68 @@ export default function App() {
       <div className="absolute top-[35%] right-[5%] w-[400px] h-[400px] bg-yellow-500/5 rounded-full blur-[120px] pointer-events-none z-0"></div>
 
       {/* 1. TOP BAR NAVBAR */}
-      <header className="glass-card border-t-0 border-x-0 sticky top-0 z-40 px-6 py-3.5 flex flex-col md:flex-row justify-between items-center gap-4 shadow-xl border-b border-amber-500/20 bg-slate-950/80">
-        <div className="flex items-center gap-3.5">
-          {/* Compass Icon Badge reflecting VSS Geodetic/GIS Logo */}
-          <div className="p-2 bg-amber-500/15 text-amber-400 rounded-xl border border-amber-500/30 shadow-inner flex items-center justify-center">
-            <Globe className="w-5 h-5 text-amber-400" />
-          </div>
-          <div className="flex items-center gap-2">
-            <div className="w-2.5 h-2.5 bg-amber-400 rounded-full animate-pulse shadow-md shadow-amber-400/50"></div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-base font-black text-white tracking-tight leading-none font-sans uppercase">
-                  VENTURA <span className="text-amber-400 font-extrabold">SKALA SIMETRIS</span>
-                </span>
-                <span className="text-[9px] font-black bg-amber-400/20 text-amber-300 border border-amber-400/30 px-1.5 py-0.5 rounded tracking-wider">
-                  VSS
-                </span>
+      <header className="glass-card border-t-0 border-x-0 sticky top-0 z-40 px-3 py-2 sm:px-6 sm:py-3.5 flex flex-col md:flex-row justify-between items-stretch md:items-center gap-2 md:gap-4 shadow-xl border-b border-amber-500/20 bg-slate-950/80">
+        <div className="flex items-center justify-between gap-2.5 w-full md:w-auto">
+          <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+            {user && role && !pendingGuestSlug && !guestLinkError && (
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(true)}
+                className="md:hidden p-2 rounded-xl bg-white/5 hover:bg-white/10 text-amber-400 border border-white/10 cursor-pointer shrink-0 active:scale-95 transition"
+                aria-label="Buka Menu Navigasi"
+              >
+                <Menu className="w-4 h-4" />
+              </button>
+            )}
+            {/* Compass Icon Badge reflecting VSS Geodetic/GIS Logo */}
+            <div className="hidden sm:flex p-2 bg-amber-500/15 text-amber-400 rounded-xl border border-amber-500/30 shadow-inner items-center justify-center shrink-0">
+              <Globe className="w-5 h-5 text-amber-400" />
+            </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-2 h-2 sm:w-2.5 sm:h-2.5 bg-amber-400 rounded-full animate-pulse shadow-md shadow-amber-400/50 shrink-0"></div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-sm sm:text-base font-black text-white tracking-tight leading-none font-sans uppercase truncate">
+                    VENTURA <span className="hidden sm:inline text-amber-400 font-extrabold">SKALA SIMETRIS</span>
+                  </span>
+                  <span className="text-[9px] font-black bg-amber-400/20 text-amber-300 border border-amber-400/30 px-1.5 py-0.5 rounded tracking-wider shrink-0">
+                    VSS
+                  </span>
+                </div>
+                <p className="hidden sm:block text-[9px] text-slate-400 font-bold tracking-wider uppercase mt-1">Sistem Informasi Pertanahan & Jalur Transmisi</p>
               </div>
-              <p className="text-[9px] text-slate-400 font-bold tracking-wider uppercase mt-1">Sistem Informasi Pertanahan & Jalur Transmisi</p>
             </div>
           </div>
+
+          {/* Mobile-only compact Theme toggle in first header row */}
+          <button
+            type="button"
+            onClick={() => setIsLightMode(prev => !prev)}
+            className="md:hidden p-2 bg-white/5 hover:bg-white/10 text-slate-300 rounded-xl border border-white/10 cursor-pointer flex items-center justify-center shrink-0"
+            title={isLightMode ? 'Aktifkan Mode Malam' : 'Aktifkan Mode Terang'}
+          >
+            {isLightMode ? <Moon className="w-4 h-4 text-amber-500" /> : <Sun className="w-4 h-4 text-amber-400" />}
+          </button>
         </div>
 
         {/* Project Display Banner and Profile Area */}
-        <div className="flex flex-col md:flex-row items-center gap-3 w-full md:w-auto self-stretch md:self-auto justify-end z-10">
-          {/* Day/Night Toggle Button */}
+        <div className="flex flex-col md:flex-row items-stretch md:items-center gap-2 md:gap-3 w-full md:w-auto justify-end z-10">
+          {/* Desktop Day/Night Toggle Button */}
           <button
             onClick={() => setIsLightMode(prev => !prev)}
-            className="p-2 bg-white/5 hover:bg-white/10 text-slate-300 rounded-xl border border-white/10 hover:border-white/20 transition-all cursor-pointer flex items-center justify-center gap-2 text-xs font-bold shrink-0 self-stretch md:self-auto"
+            className="hidden md:flex p-2 bg-white/5 hover:bg-white/10 text-slate-300 rounded-xl border border-white/10 hover:border-white/20 transition-all cursor-pointer items-center justify-center gap-2 text-xs font-bold shrink-0"
             title={isLightMode ? 'Aktifkan Mode Malam' : 'Aktifkan Mode Terang'}
             id="theme_toggle_btn"
           >
             {isLightMode ? (
               <>
                 <Moon className="w-4 h-4 text-amber-500 shrink-0" />
-                <span className="md:hidden lg:inline">Mode Malam</span>
+                <span className="lg:inline hidden">Mode Malam</span>
               </>
             ) : (
               <>
                 <Sun className="w-4 h-4 text-amber-400 shrink-0" />
-                <span className="md:hidden lg:inline">Mode Siang</span>
+                <span className="lg:inline hidden">Mode Siang</span>
               </>
             )}
           </button>
@@ -5144,7 +5172,7 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
+              <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-end flex-wrap">
                 {/* Sync Button & Connection Status */}
                 <div className="flex items-center gap-2">
                   <button
@@ -5232,7 +5260,7 @@ export default function App() {
                             className="fixed inset-0 z-40"
                             onClick={() => setIsFieldNotifOpen(false)}
                           />
-                          <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl z-50 overflow-hidden animate-fadeIn">
+                          <div className="absolute right-0 mt-2 w-[calc(100vw-1.5rem)] max-w-[384px] sm:w-96 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl z-50 overflow-hidden animate-fadeIn">
                             <div className="px-4 py-3 bg-slate-950/80 border-b border-white/10 flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2">
                                 <Bell className="w-4 h-4 text-amber-400" />
@@ -5392,7 +5420,7 @@ export default function App() {
                             className="fixed inset-0 z-40"
                             onClick={() => setIsQcNotifOpen(false)}
                           />
-                          <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl z-50 overflow-hidden animate-fadeIn">
+                          <div className="absolute right-0 mt-2 w-[calc(100vw-1.5rem)] max-w-[384px] sm:w-96 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl z-50 overflow-hidden animate-fadeIn">
                             <div className="px-4 py-3 bg-slate-950/80 border-b border-white/10 flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 min-w-0">
                                 <Bell className="w-4 h-4 text-amber-400 shrink-0" />
@@ -5543,7 +5571,7 @@ export default function App() {
                           className="fixed inset-0 z-40"
                           onClick={() => setIsOnlineUsersPopoverOpen(false)}
                         />
-                        <div className="absolute right-0 mt-2 w-80 sm:w-96 max-h-[70vh] flex flex-col bg-slate-900 border border-white/15 rounded-2xl shadow-2xl z-50 overflow-hidden">
+                        <div className="absolute right-0 mt-2 w-[calc(100vw-1.5rem)] max-w-[384px] sm:w-96 max-h-[70vh] flex flex-col bg-slate-900 border border-white/15 rounded-2xl shadow-2xl z-50 overflow-hidden">
                           <div className="px-4 py-3 bg-slate-950/80 border-b border-white/10 flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -5630,7 +5658,7 @@ export default function App() {
                 {/* Role Badge and Switch */}
                 <div className="flex items-center gap-2 pl-2.5 border-l border-white/10 shrink-0">
                   {operatorName && (
-                    <div className="flex flex-col text-right pr-1">
+                    <div className="hidden sm:flex flex-col text-right pr-1">
                       <span className="text-[10px] font-extrabold text-slate-200 uppercase leading-none">{operatorName}</span>
                       <span className="text-[8px] font-mono text-amber-400 mt-0.5">
                         {normalizedAssignedDesas.length > 0
@@ -5639,7 +5667,7 @@ export default function App() {
                       </span>
                     </div>
                   )}
-                  <span className={`text-[10px] font-extrabold px-2.5 py-1 rounded-lg border uppercase tracking-wider ${
+                  <span className={`text-[10px] font-extrabold px-2 py-1 rounded-lg border uppercase tracking-wider ${
                     role === 'ADMIN' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' :
                     role === 'FIELD' ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' :
                     role === 'QC' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' :
@@ -5651,12 +5679,12 @@ export default function App() {
 
                   <button
                     onClick={() => setIsTutorialModalOpen(true)}
-                    className="p-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 rounded-lg border border-amber-500/30 hover:border-amber-500/50 transition-all text-[10px] font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                    className="hidden md:flex p-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 rounded-lg border border-amber-500/30 hover:border-amber-500/50 transition-all text-[10px] font-bold items-center gap-1.5 cursor-pointer shrink-0"
                     title="Buku Panduan Pengguna & Tutorial Resmi (PDF)"
                   >
                     <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-                    <span className="hidden md:inline">Buku Panduan (PDF)</span>
-                    <span className="md:hidden">Panduan</span>
+                    <span className="hidden lg:inline">Buku Panduan (PDF)</span>
+                    <span className="lg:hidden">Panduan</span>
                   </button>
 
                   <button
@@ -5664,7 +5692,8 @@ export default function App() {
                     className="p-1.5 bg-white/5 hover:bg-white/10 text-slate-300 rounded-lg border border-white/10 hover:border-white/20 transition-all text-[10px] font-bold cursor-pointer shrink-0"
                     title="Ganti Jalur Proyek atau Hak Akses / Peran"
                   >
-                    Ganti Jalur/Peran
+                    <span className="hidden sm:inline">Ganti Jalur/Peran</span>
+                    <span className="sm:hidden">Peran</span>
                   </button>
                 </div>
 
@@ -6076,19 +6105,22 @@ export default function App() {
         )
       ) : (
         /* 3. CORE APP VIEW (NAVBAR + VIEW PANEL) */
-        <div className="flex-1 flex flex-col md:flex-row max-w-full w-full p-4 sm:p-6 lg:p-8 gap-6 relative" id="sip_main_layout">
+        <div className="flex-1 flex flex-col md:flex-row max-w-full w-full p-2.5 sm:p-5 lg:p-8 gap-4 lg:gap-6 pb-20 md:pb-8 relative" id="sip_main_layout">
           
-          {/* Backdrop overlay when sidebar is auto-hiding and opened */}
-          {!isSidebarPinned && isSidebarHovered && (
+          {/* Backdrop overlay when mobile drawer or auto-hiding desktop sidebar is open */}
+          {(mobileDrawerOpen || (!isSidebarPinned && isSidebarHovered)) && (
             <div 
-              className="fixed inset-0 bg-black/50 backdrop-blur-xs z-45 transition-opacity duration-300"
-              onClick={() => setIsSidebarHovered(false)}
+              className="fixed inset-0 bg-black/55 backdrop-blur-xs z-45 transition-opacity duration-300"
+              onClick={() => {
+                setMobileDrawerOpen(false);
+                setIsSidebarHovered(false);
+              }}
             />
           )}
 
-          {/* Floating trigger button and hover strip when unpinned */}
+          {/* Desktop-only floating trigger button and hover strip when unpinned */}
           {!isSidebarPinned && (
-            <div className="fixed left-0 top-[120px] z-40 flex items-center">
+            <div className="hidden md:flex fixed left-0 top-[120px] z-40 items-center">
               {/* Floating Tab Button */}
               <button
                 onMouseEnter={() => setIsSidebarHovered(true)}
@@ -6107,41 +6139,53 @@ export default function App() {
             </div>
           )}
 
-          {/* Menu Sidebar */}
+          {/* Menu Sidebar (Mobile: slide-over drawer; Desktop: pinned card or auto-hide drawer) */}
           <aside 
             onMouseEnter={() => setIsSidebarHovered(true)}
             onMouseLeave={() => setIsSidebarHovered(false)}
             className={`
-              transition-all duration-300 ease-in-out shadow-lg flex flex-col gap-1.5 shrink-0
+              transition-all duration-300 ease-in-out shadow-lg flex flex-col gap-1.5 shrink-0 overflow-y-auto
+              fixed top-0 left-0 h-full w-72 max-w-[85vw] p-5 z-50 bg-slate-950/98 backdrop-blur-md border-r border-amber-500/20 shadow-2xl
+              ${mobileDrawerOpen ? 'translate-x-0' : '-translate-x-full'}
               ${isSidebarPinned 
-                ? 'md:w-64 glass-card p-4 rounded-2xl h-fit border-amber-500/15' 
-                : `fixed top-0 left-0 h-full w-72 p-6 z-50 bg-slate-950/98 backdrop-blur-md border-r border-amber-500/20 shadow-2xl transform ${
-                    isSidebarHovered ? 'translate-x-0' : '-translate-x-full'
+                ? 'md:static md:translate-x-0 md:w-64 md:max-w-none md:glass-card md:p-4 md:rounded-2xl md:h-fit md:border md:border-amber-500/15' 
+                : `md:fixed md:top-0 md:left-0 md:h-full md:w-72 md:p-6 md:z-50 ${
+                    isSidebarHovered ? 'md:translate-x-0' : 'md:-translate-x-full'
                   }`
               }
             `}
           >
-            {/* Sidebar Title with Pinned/Unpinned toggle button */}
+            {/* Sidebar Title with Mobile Close + Desktop Pin toggle */}
             <div className="flex items-center justify-between border-b border-white/5 pb-2.5 mb-2.5 px-1">
               <span className="text-[10px] font-extrabold text-amber-400 tracking-wider uppercase">
                 Menu Aplikasi VSS
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const newPinned = !isSidebarPinned;
-                  setIsSidebarPinned(newPinned);
-                  localStorage.setItem('project_ventura_sidebar_pinned', String(newPinned));
-                }}
-                className="p-1.5 text-slate-400 hover:text-white hover:bg-white/5 rounded-lg transition-all cursor-pointer"
-                title={isSidebarPinned ? "Sembunyikan menu otomatis (Auto-hide)" : "Sematkan menu di samping (Pinned)"}
-              >
-                {isSidebarPinned ? (
-                  <Pin className="w-3.5 h-3.5 text-amber-400" />
-                ) : (
-                  <Pin className="w-3.5 h-3.5 rotate-45 text-slate-500 hover:text-amber-400" />
-                )}
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const newPinned = !isSidebarPinned;
+                    setIsSidebarPinned(newPinned);
+                    localStorage.setItem('project_ventura_sidebar_pinned', String(newPinned));
+                  }}
+                  className="hidden md:block p-1.5 text-slate-400 hover:text-white hover:bg-white/5 rounded-lg transition-all cursor-pointer"
+                  title={isSidebarPinned ? "Sembunyikan menu otomatis (Auto-hide)" : "Sematkan menu di samping (Pinned)"}
+                >
+                  {isSidebarPinned ? (
+                    <Pin className="w-3.5 h-3.5 text-amber-400" />
+                  ) : (
+                    <Pin className="w-3.5 h-3.5 rotate-45 text-slate-500 hover:text-amber-400" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileDrawerOpen(false)}
+                  className="md:hidden p-1.5 text-slate-400 hover:text-white hover:bg-white/10 rounded-lg cursor-pointer"
+                  aria-label="Tutup Menu"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             {/* Menu 1. Dashboard Utama - All roles can see */}
@@ -7428,7 +7472,7 @@ export default function App() {
                         }`}
                       >
                         <Briefcase className="w-4 h-4 text-amber-400" />
-                        Jalur Transmisi / Proyek
+                        Jalur Proyek
                       </button>
                       <button
                         onClick={() => setProjectSubTab('geojson')}
@@ -7439,7 +7483,7 @@ export default function App() {
                         }`}
                       >
                         <Layers className="w-4 h-4 text-amber-400" />
-                        Manajemen GeoJSON &amp; Foto Udara (COG)
+                        GeoJSON &amp; COG
                       </button>
                       <button
                         onClick={() => setProjectSubTab('operators')}
@@ -7450,7 +7494,7 @@ export default function App() {
                         }`}
                       >
                         <Users className="w-4 h-4 text-amber-400" />
-                        Registrasi & Kelola Operator
+                        Kelola Operator
                       </button>
                       <button
                         onClick={() => setProjectSubTab('pins')}
@@ -7461,7 +7505,7 @@ export default function App() {
                         }`}
                       >
                         <Settings className="w-4 h-4 text-amber-400" />
-                        PIN Keamanan Peran
+                        PIN Peran
                       </button>
                       <button
                         onClick={() => setProjectSubTab('migration')}
@@ -7472,7 +7516,7 @@ export default function App() {
                         }`}
                       >
                         <RefreshCw className="w-4 h-4 text-amber-400" />
-                        Ekspor & Impor Database
+                        Migrasi DB
                       </button>
                     </div>
 
@@ -7480,85 +7524,53 @@ export default function App() {
                     {projectSubTab === 'projects' && (
                       <div className="space-y-6">
                         {/* Global Dashboard Display Settings Card */}
-                        <div className="glass-card p-6 rounded-2xl border border-amber-500/25 bg-slate-900/80 shadow-xl space-y-4">
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-3">
-                            <div className="flex items-center gap-2.5">
-                              <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                                <Filter className="w-4 h-4" />
-                              </div>
-                              <div>
-                                <h3 className="text-sm font-bold text-white tracking-tight">Pengaturan Filter Data Dashboard Utama</h3>
-                                <p className="text-[11px] text-slate-400">
-                                  Atur penyaringan data otomatis yang berlaku secara global untuk seluruh peran pengguna (Admin, QC, Lapangan, Tamu) pada Menu 1: Dashboard Utama.
-                                </p>
-                              </div>
-                            </div>
-                            <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/20 self-start sm:self-auto">
-                              Global Admin Setting
-                            </span>
-                          </div>
-
+                        <div className="glass-card p-5 rounded-2xl border border-white/10 bg-slate-900/80 shadow-xl space-y-3">
                           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-950/70 p-4 rounded-xl border border-white/5">
                             <div className="space-y-1">
                               <div className="flex items-center gap-2">
-                                <span className="text-xs font-bold text-slate-200">Sembunyikan Bidang dengan LUAS = 0 / Kosong / Null</span>
-                                <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${hideZeroLuas ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
-                                  {hideZeroLuas ? 'AKTIF (Data Disembunyikan)' : 'NONAKTIF (Seluruh Data Tampil)'}
+                                <Filter className="w-4 h-4 text-amber-400 shrink-0" />
+                                <span className="text-xs font-bold text-slate-200">Filter Dashboard Utama: Sembunyikan LUAS = 0 / Kosong</span>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${hideZeroLuas ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'bg-slate-800 text-slate-400 border border-slate-700'}`}>
+                                  {hideZeroLuas ? 'AKTIF' : 'NONAKTIF'}
                                 </span>
                               </div>
-                              <p className="text-[11px] text-slate-400 leading-relaxed max-w-2xl">
-                                Jika tombol ini diaktifkan oleh Administrator, data bidang tanah yang belum memiliki nilai LUAS atau bertuliskan LUAS = 0 m² tidak akan dihitung dalam statistik, diagram pie, dan grafik di <strong>Menu 1: Dashboard Utama</strong> untuk SEMUA PENGGUNA (QC, Lapangan, Tamu, Admin).
+                              <p className="text-[11px] text-slate-400 max-w-2xl">
+                                Hanya memengaruhi statistik Menu 1 (Dashboard Utama) untuk semua peran; Peta, Danom, dan QC tetap tampil penuh.
                               </p>
                             </div>
 
                             <button
                               type="button"
                               onClick={() => handleToggleHideZeroLuas(!hideZeroLuas)}
-                              className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 shrink-0 border ${
+                              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-2 shrink-0 border ${
                                 hideZeroLuas
-                                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-lg shadow-amber-500/20 font-black border-amber-400'
-                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 shadow-md border-slate-600'
+                                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-black border-amber-400'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-600'
                               }`}
                             >
                               <Filter className="w-4 h-4" />
-                              {hideZeroLuas ? 'Matikan Filter (Tampilkan Semua Data)' : 'Aktifkan Filter (Sembunyikan Luas 0/Null)'}
+                              {hideZeroLuas ? 'Tampilkan Semua Data' : 'Sembunyikan Luas 0 / Null'}
                             </button>
-                          </div>
-
-                          <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-start gap-2.5 text-[11px] text-amber-200">
-                            <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                            <p>
-                              <strong>Aturan Lingkup Filter:</strong> Aturan ini <u>HANYA BERLAKU DI DASHBOARD UTAMA (MENU 1)</u>. Seluruh sub-menu lainnya seperti <strong>Peta Spasial (GIS), Peta Bidang Tanah, Form Input Data, Verifikasi QC, dan Log Aktivitas</strong> tetap menampilkan 100% seluruh data bidang tanah secara lengkap.
-                            </p>
                           </div>
                         </div>
 
                         {/* List of current projects with Delete & Edit option */}
                         <div className="glass-card p-6 rounded-2xl border border-white/10 shadow-xl space-y-4">
                           {/* Banner 3 Spreadsheet Terpisah Per Jalur & Web Publish CSV */}
-                          <div className="p-4 bg-gradient-to-r from-sky-950/40 via-slate-900 to-amber-950/30 border border-sky-500/30 rounded-2xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-                            <div className="flex items-start gap-3">
-                              <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 shrink-0">
-                                <FileSpreadsheet className="w-5 h-5" />
-                              </div>
+                          <div className="p-4 bg-slate-950/70 border border-white/10 rounded-2xl flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
+                            <div className="flex items-center gap-3">
+                              <FileSpreadsheet className="w-5 h-5 text-sky-400 shrink-0" />
                               <div className="space-y-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <h4 className="text-xs font-bold text-white uppercase tracking-wider">
-                                    Arsitektur 3 Google Spreadsheet Terpisah Per Jalur
-                                  </h4>
-                                  <span className="text-[9px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono">
-                                    1. Data Lahan (267 Kolom)
-                                  </span>
-                                  <span className="text-[9px] font-bold px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono">
-                                    2. Resume Proyek (36 Kolom)
-                                  </span>
-                                  <span className="text-[9px] font-bold px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono">
-                                    3. Surat Instansi (13 Kolom)
-                                  </span>
+                                <h4 className="text-xs font-bold text-white uppercase tracking-wider">
+                                  Template Spreadsheet &amp; Web Publish CSV
+                                </h4>
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
+                                  <span>Data Lahan (267 kol)</span>
+                                  <span>&bull;</span>
+                                  <span>Resume (36 kol)</span>
+                                  <span>&bull;</span>
+                                  <span>Surat Instansi (13 kol)</span>
                                 </div>
-                                <p className="text-[11px] text-slate-400 leading-relaxed max-w-3xl">
-                                  Setiap jalur transmisi memiliki 3 file Google Spreadsheet terpisah agar data independen, bebas bentrok, dan mudah dibagikan. Masing-masing file dapat dimasukkan <strong>Tautan Web Publish CSV</strong> (read-only) untuk tamu/stakeholder tanpa perlu login Google.
-                                </p>
                               </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -9360,14 +9372,11 @@ export default function App() {
 
                     {/* Tab 2: PIN Keamanan Peran */}
                     {projectSubTab === 'pins' && (
-                      <form onSubmit={handleSavePins} className="glass-card p-6 rounded-2xl border border-amber-500/30 shadow-xl space-y-4 animate-fadeIn" id="admin_manage_pins">
-                        <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/5 pb-2.5">
+                      <form onSubmit={handleSavePins} className="glass-card p-6 rounded-2xl border border-white/10 shadow-xl space-y-4 animate-fadeIn" id="admin_manage_pins">
+                        <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/10 pb-2.5">
                           <Settings className="w-5 h-5 text-amber-400" />
-                          Pengaturan Keamanan: Kelola PIN Akses Peran
+                          PIN Akses Peran
                         </div>
-                        <p className="text-xs text-slate-400 leading-normal">
-                          Kustomisasi PIN sandi untuk masing-masing level peran pekerjaan lapangan agar keamanan berkas dan spreadsheet terjamin.
-                        </p>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
                           <div className="space-y-1.5">
                             <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wide block">Sandi Admin</label>
@@ -9413,44 +9422,34 @@ export default function App() {
 
                     {/* Tab 3: Ekspor & Impor Database */}
                     {projectSubTab === 'migration' && (
-                      <div className="glass-card p-6 rounded-2xl border border-amber-500/30 shadow-xl space-y-4 animate-fadeIn" id="admin_backup_sync">
-                        <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/5 pb-2.5">
+                      <div className="glass-card p-6 rounded-2xl border border-white/10 shadow-xl space-y-4 animate-fadeIn" id="admin_backup_sync">
+                        <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/10 pb-2.5">
                           <RefreshCw className="w-5 h-5 text-amber-400" />
-                          Alat Migrasi & Sinkronisasi Database (Google Drive & Sheets)
+                          Migrasi Konfigurasi (Drive &amp; Sheets)
                         </div>
-                        
-                        <p className="text-xs text-slate-400 leading-relaxed">
-                          Gunakan alat ini untuk memindahkan konfigurasi ID Spreadsheet/Folder Google Drive Anda dari halaman Pratinjau (AI Studio) ke Web Mandiri Anda (atau sebaliknya). Ini memastikan data Anda yang berisi ribuan baris langsung tersambung sempurna tanpa harus setup ulang.
-                        </p>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-1">
                           {/* Export section */}
-                          <div className="bg-slate-900/60 p-4 rounded-xl border border-white/5 space-y-3">
-                            <span className="text-[10px] font-extrabold text-amber-300 uppercase tracking-wider block">1. Ekspor Konfigurasi</span>
-                            <p className="text-[11px] text-slate-400">
-                              Klik tombol di bawah untuk menyalin seluruh konfigurasi ID jalur proyek saat ini ke clipboard Anda.
-                            </p>
+                          <div className="bg-slate-900/60 p-4 rounded-xl border border-white/10 space-y-3">
+                            <span className="text-[10px] font-extrabold text-amber-300 uppercase tracking-wider block">Ekspor Konfigurasi</span>
                             <button
                               type="button"
                               onClick={handleExportConfig}
                               className="w-full py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs rounded-lg shadow-md transition-all cursor-pointer flex items-center justify-center gap-1.5"
                             >
                               <Copy className="w-3.5 h-3.5" />
-                              Salin Semua ID Konfigurasi
+                              Salin ID Konfigurasi
                             </button>
                           </div>
 
                           {/* Import section */}
-                          <form onSubmit={handleImportConfig} className="bg-slate-900/60 p-4 rounded-xl border border-white/5 space-y-3">
-                            <span className="text-[10px] font-extrabold text-amber-300 uppercase tracking-wider block">2. Impor Konfigurasi</span>
-                            <p className="text-[11px] text-slate-400">
-                              Tempelkan kode hasil ekspor ke dalam kolom di bawah untuk memuat seluruh ID jalur proyek instan.
-                            </p>
+                          <form onSubmit={handleImportConfig} className="bg-slate-900/60 p-4 rounded-xl border border-white/10 space-y-3">
+                            <span className="text-[10px] font-extrabold text-amber-300 uppercase tracking-wider block">Impor Konfigurasi</span>
                             <div className="space-y-2">
                               <textarea
                                 value={backupJsonString}
                                 onChange={(e) => setBackupJsonString(e.target.value)}
-                                placeholder='Tempel kode JSON di sini (diawali dengan "[" dan diakhiri "]")'
+                                placeholder='Tempel JSON konfigurasi ([...])'
                                 className="w-full h-16 p-2 bg-slate-950 border border-white/10 rounded-lg text-[10px] text-amber-300 font-mono focus:outline-none focus:ring-1 focus:ring-amber-500 font-sans"
                               />
                               
@@ -9499,33 +9498,20 @@ export default function App() {
                         </Suspense>
 
                         {/* A. Info & Description */}
-                        <div className="glass-card p-6 rounded-2xl border border-amber-500/30 shadow-xl space-y-5">
-                          <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/5 pb-2.5">
+                        <div className="glass-card p-6 rounded-2xl border border-white/10 shadow-xl space-y-5">
+                          <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/10 pb-2.5">
                             <Layers className="w-5 h-5 text-amber-400" />
-                            Manajemen File Spasial GeoJSON
+                            Spasial GeoJSON &amp; PostGIS
                           </div>
-                          <p className="text-xs text-slate-400 leading-normal">
-                            Tarik layer SHP langsung secara live dari <strong>PostgreSQL / PostGIS (Supabase)</strong> tanpa convert GeoJSON manual, atau sinkronkan berkas <code>.geojson</code> dari Google Drive / unggah manual. Semua peta (Spasial, Input Data, Peta Bidang Tanah, Sketsa PDF) otomatis membaca layer aktif jalur.
-                          </p>
 
                           {/* Fitur Live PostGIS: Tarik Langsung SHP dari Supabase (0 Convert GeoJSON) */}
-                          <div className="p-4 bg-gradient-to-br from-emerald-950/50 via-slate-900/90 to-sky-950/40 rounded-2xl border border-emerald-500/35 space-y-3.5 shadow-inner">
+                          <div className="p-4 bg-slate-950/70 rounded-2xl border border-white/10 space-y-3.5">
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                               <div className="flex items-center gap-2">
-                                <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-300 flex items-center justify-center border border-emerald-500/35 shrink-0">
-                                  <Database className="w-4 h-4" />
-                                </div>
-                                <div>
-                                  <h4 className="text-xs font-black text-emerald-300 uppercase tracking-wide flex items-center gap-2 flex-wrap">
-                                    Live PostGIS / SHP dari Supabase (Tanpa Convert GeoJSON)
-                                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 text-[9px] font-mono">
-                                      Single Source of Truth
-                                    </span>
-                                  </h4>
-                                  <p className="text-[10px] text-slate-400">
-                                    Edit SHP di QGIS langsung ke Postgres Supabase — website otomatis menarik geometri WGS84 live saat dibuka/refresh (0 MB kuota Firestore).
-                                  </p>
-                                </div>
+                                <Database className="w-4 h-4 text-emerald-400 shrink-0" />
+                                <h4 className="text-xs font-black text-emerald-300 uppercase tracking-wide">
+                                  Live PostGIS (Supabase)
+                                </h4>
                               </div>
 
                               <button
@@ -9699,24 +9685,17 @@ export default function App() {
                           </div>
 
                           {/* Fitur Utama: Tarik Otomatis dari Google Drive Folder */}
-                          <div className="p-4 bg-amber-500/10 rounded-2xl border border-amber-500/30 space-y-3.5">
+                          <div className="p-4 bg-slate-950/70 rounded-2xl border border-white/10 space-y-3.5">
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                               <div className="flex items-center gap-2">
-                                <div className="w-8 h-8 rounded-lg bg-amber-500/20 text-amber-400 flex items-center justify-center border border-amber-500/30 shrink-0">
-                                  <Layers className="w-4 h-4" />
-                                </div>
-                                <div>
-                                  <h4 className="text-xs font-black text-amber-300 uppercase tracking-wide">
-                                    Auto-Sync 3 Berkas GeoJSON dari Google Drive Folder → Firestore
-                                  </h4>
-                                  <p className="text-[10px] text-slate-400">
-                                    Tautan folder akan disimpan per jalur &amp; otomatis disinkronkan ke Firestore saat ada pembaruan di Drive. Semua level (Admin, Operator, QC, Tamu) otomatis membaca peta terbaru dari Firestore.
-                                  </p>
-                                </div>
+                                <Layers className="w-4 h-4 text-amber-400 shrink-0" />
+                                <h4 className="text-xs font-black text-amber-300 uppercase tracking-wide">
+                                  Auto-Sync GeoJSON dari Folder Drive
+                                </h4>
                               </div>
 
                               <div className="flex items-center gap-2">
-                                <span className="text-[10px] font-bold text-slate-400">Untuk Jalur:</span>
+                                <span className="text-[10px] font-bold text-slate-400">Jalur:</span>
                                 <select
                                   value={driveGeoJsonTargetProjectId || activeProjectId || projects[0]?.id || ''}
                                   onChange={(e) => {
@@ -9775,111 +9754,75 @@ export default function App() {
 
                             {/* Kotak Panduan Contoh Nama Berkas */}
                             <div className="p-3 bg-slate-950/80 rounded-xl border border-white/10 space-y-2">
-                              <div className="flex items-center gap-1.5 text-amber-300 font-bold text-[11px]">
+                              <div className="flex items-center gap-1.5 text-slate-300 font-bold text-[11px]">
                                 <Info className="w-3.5 h-3.5 text-amber-400" />
-                                <span>Contoh Standar Penamaan 3 Berkas GeoJSON di Google Drive:</span>
+                                <span>Deteksi Otomatis Berkas Drive (.geojson):</span>
                               </div>
-                              <p className="text-[10px] text-slate-400 leading-relaxed">
-                                Letakkan 3 berkas <code>.geojson</code> di dalam folder Google Drive tersebut. Sistem mendeteksi otomatis berdasarkan kata kunci nama file atau tipe geometri:
-                              </p>
-                              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-1 text-[10px]">
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[10px]">
                                 {/* 1. Bidang Tanah */}
-                                <div className="p-2 bg-slate-900 rounded-lg border border-emerald-500/30 space-y-1">
-                                  <div className="flex items-center gap-1 font-bold text-emerald-300">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                                    <span>1. Bidang Tanah (Polygon)</span>
-                                  </div>
-                                  <div className="font-mono text-[9px] text-emerald-200 bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-500/20 break-all select-all">
-                                    KOMPENSASI_ROW_BIDANG_WARGA.geojson
-                                  </div>
-                                  <p className="text-[9px] text-slate-400">
-                                    Kata kunci: <span className="text-slate-200 font-semibold">bidang, warga, persil, tanah, lahan</span>
-                                  </p>
+                                <div className="p-2 bg-slate-900 rounded-lg border border-white/10 space-y-1">
+                                  <div className="font-bold text-emerald-300">1. Bidang (Polygon)</div>
+                                  <div className="text-[9px] text-slate-400">Kata kunci: <span className="text-slate-200">bidang, warga, persil, tanah, lahan</span></div>
                                 </div>
 
                                 {/* 2. Jalur ROW */}
-                                <div className="p-2 bg-slate-900 rounded-lg border border-amber-500/30 space-y-1">
-                                  <div className="flex items-center gap-1 font-bold text-amber-300">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
-                                    <span>2. Jalur / Koridor (LineString)</span>
-                                  </div>
-                                  <div className="font-mono text-[9px] text-amber-200 bg-amber-950/60 px-1.5 py-0.5 rounded border border-amber-500/20 break-all select-all">
-                                    KOMPENSASI_ROW_JALUR_TRANSMISI.geojson
-                                  </div>
-                                  <p className="text-[9px] text-slate-400">
-                                    Kata kunci: <span className="text-slate-200 font-semibold">jalur, row, koridor, span, line</span>
-                                  </p>
+                                <div className="p-2 bg-slate-900 rounded-lg border border-white/10 space-y-1">
+                                  <div className="font-bold text-amber-300">2. Jalur ROW (Line)</div>
+                                  <div className="text-[9px] text-slate-400">Kata kunci: <span className="text-slate-200">jalur, row, koridor, span, line</span></div>
                                 </div>
 
                                 {/* 3. Tapak Tower */}
-                                <div className="p-2 bg-slate-900 rounded-lg border border-sky-500/30 space-y-1">
-                                  <div className="flex items-center gap-1 font-bold text-sky-300">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-sky-400"></span>
-                                    <span>3. Tapak Tower (Point)</span>
-                                  </div>
-                                  <div className="font-mono text-[9px] text-sky-200 bg-sky-950/60 px-1.5 py-0.5 rounded border border-sky-500/20 break-all select-all">
-                                    KOMPENSASI_ROW_TITIK_TOWER.geojson
-                                  </div>
-                                  <p className="text-[9px] text-slate-400">
-                                    Kata kunci: <span className="text-slate-200 font-semibold">tower, tapak, tiang, titik, point</span>
-                                  </p>
+                                <div className="p-2 bg-slate-900 rounded-lg border border-white/10 space-y-1">
+                                  <div className="font-bold text-sky-300">3. Tapak Tower (Point)</div>
+                                  <div className="text-[9px] text-slate-400">Kata kunci: <span className="text-slate-200">tower, tapak, tiang, titik, point</span></div>
                                 </div>
                               </div>
                             </div>
                           </div>
 
-                          <div className="pt-2">
+                          <div className="pt-1">
                             <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block mb-2">
-                              Atau Unggah Manual dari Perangkat (Opsional):
+                              Unggah Manual (.geojson):
                             </span>
                           </div>
 
                           {/* Upload Cards Grid */}
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             {/* Card upload Bidang */}
-                            <div className="p-4 bg-emerald-950/20 rounded-xl border border-emerald-500/30 flex flex-col justify-between space-y-3">
-                              <div>
-                                <h4 className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
-                                  <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                                  1. GeoJSON Bidang Tanah
-                                </h4>
-                                <p className="text-[11px] text-slate-400 mt-1">Poligon bidang per-desa/per-jalur untuk memetakan kepemilikan lahan.</p>
-                              </div>
-                              <label className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/30 text-white rounded-lg text-xs font-bold text-center cursor-pointer transition-all flex items-center justify-center gap-1.5 shadow-md hover:scale-[1.02]">
+                            <div className="p-4 bg-slate-950/70 rounded-xl border border-white/10 flex flex-col justify-between space-y-3">
+                              <h4 className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+                                GeoJSON Bidang Tanah
+                              </h4>
+                              <label className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold text-center cursor-pointer transition-all flex items-center justify-center gap-1.5">
                                 <UploadCloud className="w-4 h-4 text-white" />
-                                Unggah Bidang Tanah
+                                Unggah Bidang
                                 <input type="file" accept=".geojson,application/json" onChange={(e) => handleGeoJSONUpload(e, 'bidang')} className="hidden" />
                               </label>
                             </div>
 
                             {/* Card upload Jalur */}
-                            <div className="p-4 bg-amber-950/20 rounded-xl border border-amber-500/30 flex flex-col justify-between space-y-3">
-                              <div>
-                                <h4 className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                                  <span className="w-2 h-2 rounded-full bg-amber-400"></span>
-                                  2. GeoJSON Jalur Corridor
-                                </h4>
-                                <p className="text-[11px] text-slate-400 mt-1">Garis koridor/buffer bebas hambatan ROW transmisi 150 kV.</p>
-                              </div>
-                              <label className="px-3 py-2 bg-amber-600 hover:bg-amber-500 border border-amber-400/30 text-white rounded-lg text-xs font-bold text-center cursor-pointer transition-all flex items-center justify-center gap-1.5 shadow-md hover:scale-[1.02]">
+                            <div className="p-4 bg-slate-950/70 rounded-xl border border-white/10 flex flex-col justify-between space-y-3">
+                              <h4 className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-amber-400"></span>
+                                GeoJSON Jalur ROW
+                              </h4>
+                              <label className="px-3 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-bold text-center cursor-pointer transition-all flex items-center justify-center gap-1.5">
                                 <UploadCloud className="w-4 h-4 text-white" />
-                                Unggah Jalur Corridor
+                                Unggah Jalur
                                 <input type="file" accept=".geojson,application/json" onChange={(e) => handleGeoJSONUpload(e, 'jalur')} className="hidden" />
                               </label>
                             </div>
 
                             {/* Card upload Tower */}
-                            <div className="p-4 bg-orange-950/20 rounded-xl border border-orange-500/30 flex flex-col justify-between space-y-3">
-                              <div>
-                                <h4 className="text-xs font-bold text-orange-300 flex items-center gap-1.5">
-                                  <span className="w-2 h-2 rounded-full bg-orange-400"></span>
-                                  3. GeoJSON Tapak Tower
-                                </h4>
-                                <p className="text-[11px] text-slate-400 mt-1">Titik posisi koordinat tower penyangga lengkap dengan nomor tower.</p>
-                              </div>
-                              <label className="px-3 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-black text-center cursor-pointer transition-all flex items-center justify-center gap-1.5 shadow-md hover:scale-[1.02]">
+                            <div className="p-4 bg-slate-950/70 rounded-xl border border-white/10 flex flex-col justify-between space-y-3">
+                              <h4 className="text-xs font-bold text-orange-300 flex items-center gap-1.5">
+                                <span className="w-2 h-2 rounded-full bg-orange-400"></span>
+                                GeoJSON Tapak Tower
+                              </h4>
+                              <label className="px-3 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-black text-center cursor-pointer transition-all flex items-center justify-center gap-1.5">
                                 <UploadCloud className="w-4 h-4 text-slate-950" />
-                                Unggah Tapak Tower
+                                Unggah Tower
                                 <input type="file" accept=".geojson,application/json" onChange={(e) => handleGeoJSONUpload(e, 'tower')} className="hidden" />
                               </label>
                             </div>
@@ -9889,14 +9832,9 @@ export default function App() {
                         {/* B. List of currently loaded GeoJSONs */}
                         <div className="glass-card p-6 rounded-2xl border border-white/10 shadow-xl space-y-4">
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-white/10">
-                            <div>
-                              <span className="text-xs font-bold text-slate-200 uppercase tracking-wider block">
-                                Daftar Berkas GeoJSON Cloud Terpasang ({loadedGeoJSONs.length})
-                              </span>
-                              <p className="text-[11px] text-slate-400 mt-0.5">
-                                Berkas tersimpan permanen di Cloud Database Firestore dan disinkronkan ke seluruh operator.
-                              </p>
-                            </div>
+                            <span className="text-xs font-bold text-slate-200 uppercase tracking-wider block">
+                              Berkas GeoJSON Terpasang ({loadedGeoJSONs.length})
+                            </span>
 
                             {/* Jalur / Project Filter for GeoJSON list */}
                             <div className="flex items-center gap-2">
@@ -10067,49 +10005,37 @@ export default function App() {
                               {/* Modal Content */}
                               <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto scrollbar-thin">
                                 {/* Tipe / Kategori Layer Selection */}
-                                <div className="bg-amber-950/20 p-3.5 rounded-xl border border-amber-500/20 space-y-1.5">
+                                <div className="bg-slate-950/60 p-3.5 rounded-xl border border-white/10 space-y-1.5">
                                   <label className="text-[11px] font-bold text-amber-200 flex justify-between">
-                                    <span>Tipe / Kategori Lapisan GeoJSON:</span>
-                                    <span className="text-amber-400 font-bold text-[10px]">Ubah jika salah tipe</span>
+                                    <span>Tipe Lapisan</span>
                                   </label>
                                   <select
                                     value={tempLayerType}
                                     onChange={(e) => setTempLayerType(e.target.value as 'bidang' | 'jalur' | 'tower')}
-                                    className="w-full px-3 py-2 bg-slate-950 border border-amber-500/30 text-amber-100 rounded-xl text-xs font-bold focus:outline-none focus:border-amber-400"
+                                    className="w-full px-3 py-2 bg-slate-950 border border-white/15 text-amber-100 rounded-xl text-xs font-bold focus:outline-none focus:border-amber-400"
                                   >
-                                    <option value="tower">🗼 Tapak Tower (Koordinat / Point / Tapak Tower)</option>
-                                    <option value="bidang">🏞️ Bidang Tanah (Polygon Batas Lahan / Kepemilikan)</option>
-                                    <option value="jalur">🛣️ Jalur Corridor (Line / Koridor Transmisi ROW)</option>
+                                    <option value="tower">Tapak Tower (Point)</option>
+                                    <option value="bidang">Bidang Tanah (Polygon)</option>
+                                    <option value="jalur">Jalur ROW (Line)</option>
                                   </select>
-                                  <p className="text-[10px] text-slate-400">
-                                    Pilih jenis lapisan agar kolom atribut dan fungsi visualisasi peta disesuaikan dengan benar.
-                                  </p>
                                 </div>
 
                                 {/* Project / Jalur Association */}
                                 <div className="bg-slate-950/60 p-3.5 rounded-xl border border-white/10 space-y-1.5">
                                   <label className="text-[11px] font-bold text-slate-300 flex justify-between">
-                                    <span>Asosiasikan Berkas ke Jalur / Proyek:</span>
-                                    <span className="text-amber-400 font-normal text-[10px]">Filter per Jalur</span>
+                                    <span>Jalur Proyek</span>
                                   </label>
                                   <select
                                     value={tempLayerProjectId}
                                     onChange={(e) => setTempLayerProjectId(e.target.value)}
                                     className="w-full px-3 py-2 bg-slate-950 border border-white/10 text-slate-200 rounded-xl text-xs font-bold focus:outline-none focus:border-amber-400"
                                   >
-                                    <option value="global">🌐 Semua Jalur (Global - Selalu Tampak)</option>
+                                    <option value="global">Semua Jalur (Global)</option>
                                     {projects.map(p => (
-                                      <option key={p.id} value={p.id}>📍 {p.name}</option>
+                                      <option key={p.id} value={p.id}>{p.name}</option>
                                     ))}
                                   </select>
-                                  <p className="text-[10px] text-slate-400">
-                                    Menghubungkan berkas GeoJSON ini dengan Jalur Transmisi tertentu agar dapat difilter secara otomatis.
-                                  </p>
                                 </div>
-
-                                <p className="text-xs text-slate-300 leading-relaxed pt-1">
-                                  Pilih nama field (kolom) dari file GeoJSON Anda yang menyimpan data berikut untuk dicocokkan dengan database aplikasi secara real-time.
-                                </p>
 
                                 {/* List of fields in GeoJSON to show for reference */}
                                 <div className="bg-slate-950 p-3 rounded-xl border border-white/5">
@@ -10393,14 +10319,11 @@ export default function App() {
                     {/* Tab: Registrasi & Kelola Operator */}
                     {projectSubTab === 'operators' && (
                       <div className="space-y-6 animate-fadeIn" id="admin_manage_operators">
-                        <div className="glass-card p-6 rounded-2xl border border-amber-500/30 shadow-xl space-y-4">
-                          <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/5 pb-2.5">
+                        <div className="glass-card p-6 rounded-2xl border border-white/10 shadow-xl space-y-4">
+                          <div className="flex items-center gap-1.5 text-amber-300 text-sm font-bold uppercase tracking-wider border-b border-white/10 pb-2.5">
                             <Users className="w-5 h-5 text-amber-400" />
-                            Registrasi & Kelola Akun Operator
+                            Kelola Akun Operator
                           </div>
-                          <p className="text-xs text-slate-400 leading-normal">
-                            Tambahkan akun khusus untuk staf lapangan, verifikator QC, atau admin tambahan. Operator akan masuk menggunakan <strong>Nama Pengguna (Username)</strong> dan <strong>Sandi/PIN</strong> unik mereka tanpa harus memilih status secara manual. Log aktivitas perubahan data akan mencatat nama masing-masing operator secara otomatis.
-                          </p>
                           
                           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 pt-2">
                             {/* Form Pendaftaran */}
@@ -10471,9 +10394,6 @@ export default function App() {
                                     <option key={p.id} value={p.id}>{p.name}</option>
                                   ))}
                                 </select>
-                                <span className="text-[8px] text-slate-500 leading-tight block pt-0.5">
-                                  Jika dikunci ke jalur tertentu, operator tidak akan bisa melihat atau mengedit data dari jalur proyek lainnya.
-                                </span>
                               </div>
 
                               {/* Kunci Wilayah Desa Tugas (Opsi A — kosong = Semua Desa) */}
@@ -10753,9 +10673,6 @@ export default function App() {
                                       <option key={p.id} value={p.id}>{p.name}</option>
                                     ))}
                                   </select>
-                                  <span className="text-[9px] text-slate-500 leading-tight block pt-0.5">
-                                    Operator hanya akan dapat mengakses jalur yang dipilih. Pilih "Semua Jalur" jika ingin akses menyeluruh.
-                                  </span>
                                 </div>
 
                                 {/* Kunci Wilayah Desa Tugas (Opsi A — mudah ditambah saat diperbantukan ke desa lain) */}
@@ -10879,6 +10796,96 @@ export default function App() {
               </div>
             )}
           </main>
+
+          {/* MOBILE STICKY BOTTOM NAVIGATION BAR (< 768px) */}
+          <nav
+            aria-label="Navigasi Cepat Mobile"
+            className="md:hidden fixed bottom-0 inset-x-0 z-40 glass-card border-x-0 border-b-0 border-t border-white/15 bg-slate-950/95 backdrop-blur-md px-1 py-1.5 flex items-center justify-around shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => setActiveMenu('dashboard')}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                activeMenu === 'dashboard' ? 'text-amber-400 bg-amber-500/15' : 'text-slate-400'
+              }`}
+            >
+              <LayoutGrid className="w-4 h-4" />
+              <span>Beranda</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveMenu('nominatif')}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                activeMenu === 'nominatif' ? 'text-emerald-400 bg-emerald-500/15' : 'text-slate-400'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Danom</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveMenu('map')}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                activeMenu === 'map' ? 'text-amber-400 bg-amber-500/15' : 'text-slate-400'
+              }`}
+            >
+              <MapIcon className="w-4 h-4" />
+              <span>Peta GIS</span>
+            </button>
+
+            {canEditLahan ? (
+              <button
+                type="button"
+                onClick={() => setActiveMenu('input')}
+                className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                  activeMenu === 'input' ? 'text-sky-400 bg-sky-500/15' : 'text-slate-400'
+                }`}
+              >
+                <Database className="w-4 h-4" />
+                <span>Input</span>
+              </button>
+            ) : isQcRole ? (
+              <button
+                type="button"
+                onClick={() => setActiveMenu('qc')}
+                className={`relative flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                  activeMenu === 'qc' ? 'text-amber-400 bg-amber-500/15' : 'text-slate-400'
+                }`}
+              >
+                <CheckSquare className="w-4 h-4" />
+                <span>QC</span>
+                {qcNotifications.allIncoming.length > 0 && (
+                  <span className="absolute top-0.5 right-3 px-1 min-w-[14px] h-[14px] rounded-full bg-amber-500 text-slate-950 text-[8px] font-black flex items-center justify-center">
+                    {qcNotifications.allIncoming.length}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setActiveMenu('map_span')}
+                className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                  activeMenu === 'map_span' ? 'text-amber-400 bg-amber-500/15' : 'text-slate-400'
+                }`}
+              >
+                <Layers className="w-4 h-4" />
+                <span>Peta Span</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl text-[10px] font-bold transition cursor-pointer ${
+                mobileDrawerOpen ? 'text-amber-400 bg-amber-500/15' : 'text-slate-400'
+              }`}
+            >
+              <Menu className="w-4 h-4" />
+              <span>Menu</span>
+            </button>
+          </nav>
         </div>
       )}
 

@@ -240,46 +240,33 @@ export default function AerialCogManagerPanel({
   });
 
   return (
-    <div className="glass-card p-6 rounded-2xl border border-sky-500/30 shadow-xl space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/5 pb-3">
+    <div className="glass-card p-5 rounded-2xl border border-white/10 shadow-xl space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/10 pb-3">
         <div className="flex items-center gap-2 text-sky-300 text-sm font-bold uppercase tracking-wider">
           <ImageIcon className="w-5 h-5 text-sky-400" />
-          Manajemen Foto Udara / Drone (COG Google Drive)
+          <span>Foto Udara COG (Google Drive)</span>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            Akses Tamu Aktif (Opsi A · API Key)
-          </span>
-          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
-            0 MB Kuota Firebase
-          </span>
-        </div>
+        <span
+          className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1 self-start sm:self-auto"
+          title="File di Drive di-stream per tile via HTTP Range (set akses file Drive ke Viewer untuk mode Tamu)"
+        >
+          <ShieldCheck className="w-3.5 h-3.5" />
+          Akses Tamu (API Key)
+        </span>
       </div>
 
-      <p className="text-xs text-slate-400 leading-relaxed">
-        Tempel link Google Drive file foto udara berformat <strong className="text-sky-200">COG (.tif WebP / JPEG / UTM)</strong> untuk setiap jalur proyek. File tetap berada di Google Drive dan di-stream per potongan tile (<span className="font-mono text-slate-300">HTTP Range</span>) di menu <strong className="text-white">1.3. Peta Bidang Tanah</strong> — Firestore hanya menyimpan tautannya (~200 byte).
-      </p>
-
       {/* Main Form Card */}
-      <div className="p-4 bg-sky-500/10 rounded-2xl border border-sky-500/30 space-y-3.5">
+      <div className="p-4 bg-slate-950/75 rounded-2xl border border-white/10 space-y-3.5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-sky-500/20 text-sky-300 flex items-center justify-center border border-sky-500/30 shrink-0">
-              <Link2 className="w-4 h-4" />
-            </div>
-            <div>
-              <h4 className="text-xs font-black text-sky-200 uppercase tracking-wide">
-                Pasang Link Google Drive Foto Udara (COG) Per Jalur
-              </h4>
-              <p className="text-[10px] text-slate-400">
-                Agar <strong>Tamu (tanpa login Google)</strong> bisa ikut melihat, set izin file di Google Drive ke <em>"Siapa saja yang memiliki link → Pelihat (Viewer)"</em>.
-              </p>
-            </div>
+            <Link2 className="w-4 h-4 text-sky-400 shrink-0" />
+            <h4 className="text-xs font-black text-slate-200 uppercase tracking-wide">
+              Tautan COG per Jalur
+            </h4>
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-bold text-slate-400">Untuk Jalur:</span>
+            <span className="text-[10px] font-bold text-slate-400">Jalur:</span>
             <select
               value={targetProjectId}
               onChange={(e) => setTargetProjectId(e.target.value)}
@@ -384,26 +371,22 @@ export default function AerialCogManagerPanel({
 
         {/* Optional Custom Google Drive API Key Drawer */}
         {showApiKeySettings && (
-          <div className="p-3.5 bg-slate-950/90 border border-amber-500/30 rounded-xl space-y-2.5">
-            <div className="text-[11px] text-slate-300 space-y-1">
-              <div className="font-bold text-amber-300 flex items-center gap-1.5">
+          <div className="p-3 bg-slate-950/90 border border-white/10 rounded-xl space-y-2">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-bold text-amber-300 flex items-center gap-1.5">
                 <KeyRound className="w-3.5 h-3.5" />
-                Pengaturan Google Drive API Key untuk Mode Tamu (Opsional)
-              </div>
-              <p className="text-[10px] text-slate-400">
-                Secara otomatis web app memakai API Key bawaan Google Cloud / Firebase proyek ini (
-                <span className="font-mono text-slate-300">
-                  {effectiveKey ? `${effectiveKey.slice(0, 8)}••••${effectiveKey.slice(-4)}` : 'Belum diset'}
-                </span>
-                ). Jika kamu membuat API Key terpisah di Google Cloud Console yang dibatasi khusus untuk <strong>Google Drive API</strong>, tempel di bawah ini (kosongkan untuk kembali ke default):
-              </p>
+                <span>API Key Google Drive (Opsional)</span>
+              </span>
+              <span className="font-mono text-[10px] text-slate-400">
+                Aktif: {effectiveKey ? `${effectiveKey.slice(0, 8)}••••${effectiveKey.slice(-4)}` : 'Default'}
+              </span>
             </div>
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="text"
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="Kosongkan untuk pakai default proyek, atau tempel AIzaSy..."
+                placeholder="Kosongkan untuk default proyek, atau tempel AIzaSy..."
                 className="flex-1 px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs font-mono text-amber-200 focus:outline-none focus:border-amber-400"
               />
               <button
@@ -460,11 +443,11 @@ export default function AerialCogManagerPanel({
       {/* Configured Jalur List */}
       <div className="space-y-2">
         <h4 className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
-          Daftar Jalur yang Terhubung Foto Udara COG ({configuredEntries.length})
+          Jalur Terhubung ({configuredEntries.length})
         </h4>
         {configuredEntries.length === 0 ? (
           <div className="p-4 rounded-xl bg-slate-950/60 border border-white/5 text-center text-xs text-slate-500">
-            Belum ada jalur yang terhubung dengan Foto Udara COG. Pilih jalur di atas lalu tempel link Google Drive file <span className="font-mono">.tif</span> COG.
+            Belum ada jalur terhubung COG.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">

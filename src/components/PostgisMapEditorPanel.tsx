@@ -32,7 +32,13 @@ import {
   Copy,
   Check,
   ClipboardPaste,
-  Magnet
+  Magnet,
+  Maximize2,
+  Minimize2,
+  PanelLeft,
+  PanelRight,
+  Layers,
+  Undo2
 } from 'lucide-react';
 import { CogDriveGridLayer } from '../lib/cogDriveLayer';
 import {
@@ -455,8 +461,26 @@ export default function PostgisMapEditorPanel({
   const snapLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const rubberbandLineRef = useRef<L.Polyline | null>(null);
   const towerLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const cursorCoordsElRef = useRef<HTMLSpanElement | null>(null);
+  const ribbonUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [isFullscreenPro, setIsFullscreenPro] = useState<boolean>(true);
+  const [ribbonTab, setRibbonTab] = useState<'MAP' | 'SPLIT' | 'MERGE_ATTR' | 'TOOLBOX_NOMOR' | 'HISTORY'>('SPLIT');
+  const [isContentsOpen, setIsContentsOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const [isRightDockOpen, setIsRightDockOpen] = useState<boolean>(true);
+  const [showPolysOnMap, setShowPolysOnMap] = useState<boolean>(true);
+  const [showBuildingsOnMap, setShowBuildingsOnMap] = useState<boolean>(true);
+  const [showTowersOnMap, setShowTowersOnMap] = useState<boolean>(true);
+  const [showCuttersOnMap, setShowCuttersOnMap] = useState<boolean>(true);
 
   const [editorTab, setEditorTab] = useState<EditorTab>('SPLIT');
+
+  // Sinkronkan tab Ribbon atas setiap kali editorTab berubah dari aksi di peta/query
+  useEffect(() => {
+    setRibbonTab(editorTab);
+  }, [editorTab]);
   const [toolMode, setToolMode] = useState<MapToolMode>('SELECT_POLYGON');
   const [basemap, setBasemap] = useState<BasemapId>('GOOGLE_SAT');
   const [showLabels, setShowLabels] = useState<boolean>(true);
@@ -1155,14 +1179,33 @@ export default function PostgisMapEditorPanel({
     snapLayerGroupRef.current = L.layerGroup().addTo(map);
 
     const handleZoom = () => setMapZoom(map.getZoom());
+    const handleLiveCoords = (ev: L.LeafletMouseEvent) => {
+      if (cursorCoordsElRef.current) {
+        cursorCoordsElRef.current.textContent = `${ev.latlng.lat.toFixed(6)}, ${ev.latlng.lng.toFixed(6)}`;
+      }
+    };
     map.on('zoomend', handleZoom);
+    map.on('mousemove', handleLiveCoords);
 
     return () => {
       map.off('zoomend', handleZoom);
+      map.off('mousemove', handleLiveCoords);
       map.remove();
       mapRef.current = null;
     };
   }, []);
+
+  // Re-calculate Leaflet map size whenever Fullscreen / Side Docks toggle
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      try {
+        mapRef.current?.invalidateSize({ animate: false });
+      } catch {
+        // ignore
+      }
+    }, 120);
+    return () => window.clearTimeout(t);
+  }, [isFullscreenPro, isContentsOpen, isRightDockOpen]);
 
   // Update Basemap tiles
   useEffect(() => {
@@ -1451,6 +1494,8 @@ export default function PostgisMapEditorPanel({
     lblGroup.clearLayers();
 
     filteredPolygons.forEach((pf) => {
+      if (pf.isBuilding && !showBuildingsOnMap) return;
+      if (!pf.isBuilding && !showPolysOnMap) return;
       const isSelected = selectedPolyIds.has(pf.id);
       const isPopupFocused = activePopupPolyId === pf.id;
       const color = isPopupFocused ? '#f97316' : isSelected ? '#10b981' : pf.isBuilding ? '#f59e0b' : '#38bdf8';
@@ -1508,7 +1553,7 @@ export default function PostgisMapEditorPanel({
         badge.addTo(lblGroup);
       }
     });
-  }, [filteredPolygons, selectedPolyIds, activePopupPolyId, toolMode, showLabels]);
+  }, [filteredPolygons, selectedPolyIds, activePopupPolyId, toolMode, showLabels, showPolysOnMap, showBuildingsOnMap]);
 
   // Zoom to any list of polygons
   const zoomMapToPolygonList = useCallback((items: typeof postgisFeatures) => {
@@ -1543,6 +1588,7 @@ export default function PostgisMapEditorPanel({
     const tGroup = towerLayerGroupRef.current;
     if (!tGroup) return;
     tGroup.clearLayers();
+    if (!showTowersOnMap) return;
     towerSourceInfo.points.forEach((tp) => {
       const m = L.circleMarker([tp.lat, tp.lng], {
         radius: 5,
@@ -1555,7 +1601,7 @@ export default function PostgisMapEditorPanel({
       m.bindTooltip(`Tower #${tp.urut} (${tp.label})`, { direction: 'top' });
       m.addTo(tGroup);
     });
-  }, [towerSourceInfo.points]);
+  }, [towerSourceInfo.points, showTowersOnMap]);
 
   // Render CAD Annotation Labels on Map (supports True DWG Height + Rotation + Center, or Fixed Badge)
   useEffect(() => {
@@ -1624,6 +1670,7 @@ export default function PostgisMapEditorPanel({
     const cGroup = cutterLayerGroupRef.current;
     if (!cGroup) return;
     cGroup.clearLayers();
+    if (!showCuttersOnMap) return;
 
     uploadedLines.forEach((lineItem) => {
       const isSelected = selectedLineUids.has(lineItem.uid);
@@ -1657,7 +1704,7 @@ export default function PostgisMapEditorPanel({
       );
       lyr.addTo(cGroup);
     });
-  }, [uploadedLines, selectedLineUids, toolMode]);
+  }, [uploadedLines, selectedLineUids, toolMode, showCuttersOnMap]);
 
   // Render Manual Drawn Line
   useEffect(() => {
@@ -2530,29 +2577,40 @@ export default function PostgisMapEditorPanel({
     );
   };
 
-  return (
-    <div className="space-y-4">
-      {/* Top Workbench Header */}
-      <div className="p-4 rounded-2xl bg-slate-900/90 border border-white/10 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="p-2.5 rounded-xl bg-gradient-to-br from-emerald-500/20 to-sky-500/20 border border-emerald-500/30 text-emerald-400 shrink-0">
-            <Scissors className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-base sm:text-lg font-black text-white tracking-tight truncate">
-              EDITOR PETA &amp; SPLIT POLIGON POSTGIS (ADMIN)
-            </h1>
-            <p className="text-xs text-slate-400 truncate">
-              Upload garis + anotasi AutoCAD (DWG → GeoJSON), Query Select Poligon, Split/Merge, Edit Atribut Massal, &amp; Toolbox Penomoran Koridor.
-            </p>
-          </div>
-        </div>
+  const activeUndoHistory = useMemo(
+    () => editHistory.find(h => !h.reverted_at) || null,
+    [editHistory]
+  );
 
-        <div className="flex flex-wrap items-center gap-2">
+  return (
+    <div
+      className={
+        isFullscreenPro
+          ? 'fixed inset-0 z-[999] bg-[#16191f] text-slate-100 flex flex-col overflow-hidden'
+          : 'space-y-3'
+      }
+    >
+      {/* Hidden input for Ribbon Upload CAD .GeoJSON */}
+      <input
+        ref={ribbonUploadInputRef}
+        type="file"
+        accept=".geojson,.json"
+        onChange={handleUploadCutterGeoJSON}
+        className="hidden"
+      />
+
+      {/* TOP QUICK ACCESS TITLE BAR */}
+      <div className={`px-3 py-1.5 bg-[#10141b] border-b border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0 ${!isFullscreenPro ? 'rounded-t-2xl border-x border-t' : ''}`}>
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="px-2 py-0.5 rounded bg-gradient-to-r from-sky-500 to-cyan-500 text-slate-950 font-black text-[10px] tracking-wider uppercase flex items-center gap-1 shrink-0">
+            <Scissors className="w-3 h-3" />
+            <span>VENTURA EDITOR PETA</span>
+          </div>
+
           <select
             value={selectedTableName}
             onChange={(e) => setSelectedTableName(e.target.value)}
-            className="px-3 py-1.5 rounded-xl bg-slate-950 border border-sky-500/35 text-xs font-bold text-sky-300 focus:outline-none"
+            className="px-2 py-1 rounded-lg bg-slate-900 border border-sky-500/35 text-[11px] font-bold text-sky-300 focus:outline-none max-w-[260px] truncate"
           >
             {postgisTables.length > 0 ? (
               postgisTables.map((t) => (
@@ -2567,37 +2625,760 @@ export default function PostgisMapEditorPanel({
 
           <button
             type="button"
-            onClick={() => setShowQueryBuilder(v => !v)}
-            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
-              showQueryBuilder
-                ? 'bg-amber-500 text-slate-950 border-amber-300'
-                : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/35'
-            }`}
+            onClick={handleRefreshAll}
+            disabled={isRefreshingMap || isBusy}
+            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-[11px] font-bold text-emerald-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+            title="Sinkronkan ulang layer langsung dari Supabase PostGIS"
           >
-            <Filter className="w-3.5 h-3.5" />
-            <span>Query Poligon (Select)</span>
+            <RefreshCw className={`w-3 h-3 ${isRefreshingMap ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">{isRefreshingMap ? 'Memuat...' : 'Refresh PostGIS'}</span>
           </button>
+
+          {activeUndoHistory && (
+            <button
+              type="button"
+              onClick={() => handleUndoHistory(activeUndoHistory)}
+              disabled={isBusy}
+              className="px-2 py-1 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-[11px] font-bold text-violet-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+              title={`Undo cepat: ${activeUndoHistory.summary || activeUndoHistory.action_type}`}
+            >
+              <Undo2 className="w-3 h-3" />
+              <span className="hidden md:inline">Undo (#{activeUndoHistory.history_id})</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {selectedPolyIds.size > 0 && (
+            <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10.5px] font-black font-mono">
+              {selectedPolyIds.size} Terpilih
+            </span>
+          )}
+
+          {isFullscreenPro && (
+            <>
+              <button
+                type="button"
+                onClick={() => setIsContentsOpen(v => !v)}
+                className={`px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                  isContentsOpen
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                    : 'bg-slate-900 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Tampilkan / Sembunyikan Panel Contents (Kiri)"
+              >
+                <PanelLeft className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Contents</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsRightDockOpen(v => !v)}
+                className={`px-2 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                  isRightDockOpen
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-slate-900 text-slate-400 border-white/10 hover:text-white'
+                }`}
+                title="Tampilkan / Sembunyikan Panel Tool & Atribut (Kanan)"
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Panel Tool</span>
+              </button>
+            </>
+          )}
 
           <button
             type="button"
-            onClick={handleRefreshAll}
-            disabled={isRefreshingMap || isBusy}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/15 text-xs font-bold text-emerald-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+            onClick={() => setIsFullscreenPro(v => !v)}
+            className={`px-2.5 py-1 rounded-lg border text-[11px] font-black flex items-center gap-1 cursor-pointer transition ${
+              isFullscreenPro
+                ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border-rose-500/40'
+                : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 border-cyan-300'
+            }`}
+            title={isFullscreenPro ? 'Keluar dari Mode Layar Penuh' : 'Buka Mode Layar Penuh (Full Screen)'}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingMap ? 'animate-spin' : ''}`} />
-            <span>{isRefreshingMap ? 'Memuat...' : 'Refresh PostGIS Live'}</span>
+            {isFullscreenPro ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span>{isFullscreenPro ? 'Keluar Full Screen' : 'Full Screen'}</span>
           </button>
         </div>
       </div>
 
-      {/* Collapsible Query Builder (Select By Attributes) */}
+      {/* TOP RIBBON (TABS + COMMAND GROUPS ABOVE MAP) */}
+      <div className={`bg-[#1b2029] border-b border-white/10 shrink-0 ${!isFullscreenPro ? 'rounded-b-2xl border-x shadow-xl' : ''}`}>
+        {/* Ribbon Tab Switcher Strip */}
+        <div className="px-3 pt-1 bg-[#141820] border-b border-white/10 flex flex-wrap items-center gap-1 text-[11px] font-black uppercase tracking-wider">
+          {([
+            { id: 'MAP', label: 'Peta', activeClass: 'text-cyan-300' },
+            { id: 'SPLIT', label: 'Potong', activeClass: 'text-emerald-400' },
+            { id: 'MERGE_ATTR', label: 'Atribut & Gabung', activeClass: 'text-sky-400' },
+            { id: 'TOOLBOX_NOMOR', label: 'Toolbox Nomor', activeClass: 'text-amber-400' },
+            { id: 'HISTORY', label: `Riwayat (${editHistory.filter(h => !h.reverted_at).length})`, activeClass: 'text-violet-400' }
+          ] as const).map((rt) => (
+            <button
+              key={rt.id}
+              type="button"
+              onClick={() => {
+                setRibbonTab(rt.id);
+                if (rt.id !== 'MAP') {
+                  setEditorTab(rt.id);
+                  setIsRightDockOpen(true);
+                  if (rt.id === 'HISTORY') loadHistory();
+                }
+              }}
+              className={`px-3 py-1.5 rounded-t-lg border-t border-x transition cursor-pointer ${
+                ribbonTab === rt.id
+                  ? `bg-[#1b2029] ${rt.activeClass} border-white/15 -mb-px pb-[7px]`
+                  : 'bg-transparent text-slate-400 hover:text-white border-transparent'
+              }`}
+            >
+              {rt.label}
+            </button>
+          ))}
+
+          {/* Quick Filters always reachable on right side of tab bar */}
+          <div className="ml-auto flex items-center gap-1.5 pb-1 normal-case tracking-normal">
+            <select
+              value={desaFilter}
+              onChange={(e) => {
+                setDesaFilter(e.target.value);
+                setSpanFilter('__ALL__');
+              }}
+              className="px-2 py-0.5 rounded bg-slate-900 border border-white/15 text-[11px] font-bold text-white"
+            >
+              <option value="__ALL__">Semua Desa ({desaOptions.length})</option>
+              {emptyDesaCount > 0 && (
+                <option value={EMPTY_DESA_TOKEN}>Desa Kosong ({emptyDesaCount})</option>
+              )}
+              {desaOptions.map(d => (
+                <option key={d} value={d}>Desa {d}</option>
+              ))}
+            </select>
+
+            <select
+              value={spanFilter}
+              onChange={(e) => setSpanFilter(e.target.value)}
+              className="px-2 py-0.5 rounded bg-slate-900 border border-white/15 text-[11px] font-bold text-white max-w-[175px]"
+            >
+              <option value="__ALL__">Semua Span ({spanOptions.length})</option>
+              {emptySpanCount > 0 && (
+                <option value={EMPTY_SPAN_TOKEN}>Span Kosong ({emptySpanCount})</option>
+              )}
+              {spanOptions.map(s => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Ribbon Command Strip */}
+        <div className="px-3 py-2 flex flex-wrap items-stretch gap-3 overflow-x-auto text-[11px]">
+          {ribbonTab === 'MAP' && (
+            <>
+              {/* Group 1: Navigate */}
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleZoomToFiltered}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-slate-100 font-bold flex items-center gap-1.5 cursor-pointer"
+                    title="Zoom ke seluruh poligon sesuai filter"
+                  >
+                    <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Zoom Filter</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedPolygonsList.length === 0}
+                    onClick={() => zoomMapToPolygonList(selectedPolygonsList)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-emerald-300 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    title="Zoom ke poligon yang sedang dipilih"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    <span>Zoom Selected</span>
+                  </button>
+                  <select
+                    value={basemap}
+                    onChange={(e) => setBasemap(e.target.value as BasemapId)}
+                    className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-xs font-bold text-slate-200"
+                  >
+                    <option value="GOOGLE_SAT">Basemap: Google Satelit</option>
+                    <option value="ESRI_SAT">Basemap: ESRI Imagery</option>
+                    <option value="OSM">Basemap: OpenStreetMap</option>
+                    <option value="DARK">Basemap: Gelap (GIS)</option>
+                  </select>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Navigate &amp; Basemap</span>
+              </div>
+
+              {/* Group 2: Selection */}
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_POLYGON')}
+                    className={`px-2.5 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_POLYGON'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                        : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
+                    }`}
+                  >
+                    <MousePointerClick className="w-3.5 h-3.5" />
+                    <span>Select</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_BY_POLYGON')}
+                    className={`px-2.5 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_BY_POLYGON'
+                        ? 'bg-purple-500 text-white border-purple-300'
+                        : 'bg-slate-900 text-purple-300 border-purple-500/35 hover:text-white'
+                    }`}
+                  >
+                    <Pentagon className="w-3.5 h-3.5" />
+                    <span>Select by Polygon</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowQueryBuilder(v => !v)}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1 border cursor-pointer ${
+                      showQueryBuilder
+                        ? 'bg-amber-500 text-slate-950 border-amber-300'
+                        : 'bg-slate-900 text-amber-300 border-amber-500/35'
+                    }`}
+                  >
+                    <Filter className="w-3.5 h-3.5" />
+                    <span>Select by Attributes</span>
+                  </button>
+                  {selectedPolyIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPolyIds(new Set());
+                        setActivePopupPolyId(null);
+                        setQuickBatchOpen(false);
+                        setSplitPreviewPieces([]);
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10 font-bold cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Selection</span>
+              </div>
+
+              {/* Group 3: Layer Overlays */}
+              <div className="flex flex-col justify-between">
+                <div className="flex items-center gap-1.5">
+                  {cogConfig?.fileId && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCog(v => !v)}
+                      className={`px-2.5 py-1.5 rounded-lg font-bold border flex items-center gap-1 cursor-pointer ${
+                        showCog ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
+                      }`}
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>COG</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowLabels(v => !v)}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold border flex items-center gap-1 cursor-pointer ${
+                      showLabels ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
+                    }`}
+                  >
+                    {showLabels ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    <span>Label</span>
+                  </button>
+                  {rawAnnotations.length > 0 && (
+                    <div className="inline-flex items-center rounded-lg overflow-hidden border border-yellow-500/40">
+                      <button
+                        type="button"
+                        onClick={() => setShowAnnotations(v => !v)}
+                        className={`px-2.5 py-1.5 font-bold flex items-center gap-1 cursor-pointer ${
+                          showAnnotations ? 'bg-yellow-500/20 text-yellow-300' : 'bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <Tag className="w-3.5 h-3.5" />
+                        <span>Anotasi ({resolvedAnnotations.length})</span>
+                      </button>
+                      {showAnnotations && (
+                        <button
+                          type="button"
+                          onClick={() => setAnnotationStyleMode(m => (m === 'DWG_TRUE' ? 'BADGE' : 'DWG_TRUE'))}
+                          className="px-2 py-1.5 bg-slate-900 hover:bg-slate-800 border-l border-yellow-500/30 text-[10px] font-bold text-yellow-200 cursor-pointer"
+                        >
+                          {annotationStyleMode === 'DWG_TRUE' ? 'Skala DWG' : 'Badge'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Layers Display</span>
+              </div>
+            </>
+          )}
+
+          {ribbonTab === 'SPLIT' && (
+            <>
+              {/* Group 1: Selection & CAD Tools */}
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_POLYGON')}
+                    className={`px-2 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_POLYGON'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                        : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
+                    }`}
+                  >
+                    <MousePointerClick className="w-3.5 h-3.5" />
+                    <span>Select ({selectedPolyIds.size})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_BY_POLYGON')}
+                    className={`px-2 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_BY_POLYGON'
+                        ? 'bg-purple-500 text-white border-purple-300'
+                        : 'bg-slate-900 text-purple-300 border-purple-500/35 hover:text-white'
+                    }`}
+                  >
+                    <Pentagon className="w-3.5 h-3.5" />
+                    <span>Lasso</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('POPUP_EDIT')}
+                    className={`px-2 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'POPUP_EDIT'
+                        ? 'bg-orange-500 text-slate-950 border-orange-300'
+                        : 'bg-slate-900 text-orange-300 border-orange-500/35 hover:text-white'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Attributes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_LINE')}
+                    className={`px-2 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_LINE'
+                        ? 'bg-pink-500 text-white border-pink-300'
+                        : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
+                    }`}
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>Garis CAD ({selectedLineUids.size}/{uploadedLines.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => ribbonUploadInputRef.current?.click()}
+                    className="px-2 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-black flex items-center gap-1 cursor-pointer"
+                    title="Upload file .GeoJSON hasil export DWG (Garis + Anotasi)"
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" />
+                    <span>Upload DWG JSON</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowQueryBuilder(v => !v)}
+                    className={`px-2 py-1.5 rounded-lg font-bold border flex items-center gap-1 cursor-pointer ${
+                      showQueryBuilder ? 'bg-amber-500 text-slate-950 border-amber-300' : 'bg-slate-900 text-amber-300 border-amber-500/35'
+                    }`}
+                    title="Query Poligon (Select by Attributes)"
+                  >
+                    <Filter className="w-3.5 h-3.5" />
+                    <span>Query</span>
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Selection &amp; Features</span>
+              </div>
+
+              {/* Group 2: Create / Draw Split Line */}
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('DRAW_LINE')}
+                    className={`px-2.5 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'DRAW_LINE'
+                        ? 'bg-rose-500 text-white border-rose-300 shadow'
+                        : 'bg-slate-900 text-slate-200 border-white/15 hover:text-white'
+                    }`}
+                  >
+                    <PenTool className="w-3.5 h-3.5" />
+                    <span>Split Manual (Draw)</span>
+                  </button>
+                  {drawnLinePts.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCompletedDrawnLines(prev => [...prev, drawnLinePts]);
+                        setDrawnLinePts([]);
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-black cursor-pointer"
+                    >
+                      Selesai Garis
+                    </button>
+                  )}
+                  {(drawnLinePts.length > 0 || completedDrawnLines.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawnLinePts([]);
+                        setCompletedDrawnLines([]);
+                        setSplitPreviewPieces([]);
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 text-rose-300 border border-rose-500/30 font-bold cursor-pointer"
+                    >
+                      Reset Garis
+                    </button>
+                  )}
+                  {selectedPolygonsList.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditorTab('MERGE_ATTR');
+                        setIsRightDockOpen(true);
+                      }}
+                      className="px-2 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Combine className="w-3.5 h-3.5" />
+                      <span>Merge ({selectedPolygonsList.length})</span>
+                    </button>
+                  )}
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Create &amp; Modify</span>
+              </div>
+
+              {/* Group 3: Magnet Snapping */}
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSnapEnabled(v => !v)}
+                    className={`px-2 py-1.5 rounded-lg font-black border inline-flex items-center gap-1 cursor-pointer ${
+                      snapEnabled
+                        ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+                        : 'bg-slate-900 text-slate-400 border-white/15'
+                    }`}
+                  >
+                    <Magnet className="w-3.5 h-3.5" />
+                    <span>{snapEnabled ? 'Snap ON' : 'Snap OFF'}</span>
+                  </button>
+                  {(['POINT', 'END', 'VERTEX', 'EDGE', 'INTERSECTION', 'MIDPOINT'] as ArcGisSnapKind[]).map((k) => {
+                    const meta = SNAP_KIND_META[k];
+                    const active = snapModes[k];
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        disabled={!snapEnabled}
+                        onClick={() => setSnapModes(prev => ({ ...prev, [k]: !prev[k] }))}
+                        className={`px-1.5 py-1.5 rounded-lg font-bold border inline-flex items-center gap-1 cursor-pointer transition disabled:opacity-40 ${
+                          active && snapEnabled
+                            ? 'bg-slate-800 border-white/30'
+                            : 'bg-slate-950 text-slate-500 border-white/10'
+                        }`}
+                        style={active && snapEnabled ? { borderColor: meta.color, color: meta.color } : undefined}
+                        title={`Snap: ${meta.label}`}
+                      >
+                        <span className="font-mono font-black">{meta.glyph}</span>
+                        <span className="hidden 2xl:inline">{meta.label}</span>
+                      </button>
+                    );
+                  })}
+                  <div className="flex items-center gap-1 bg-slate-900 border border-white/10 rounded-lg px-1.5 py-1">
+                    <input
+                      type="range"
+                      min={6}
+                      max={30}
+                      step={2}
+                      value={snapTolerancePx}
+                      onChange={(e) => setSnapTolerancePx(parseInt(e.target.value, 10) || 14)}
+                      className="w-12 accent-cyan-400 cursor-pointer"
+                      title="Toleransi Snapping (pixel)"
+                    />
+                    <span className="text-[10px] font-mono text-cyan-300 font-bold">{snapTolerancePx}px</span>
+                  </div>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Snapping (Magnet)</span>
+              </div>
+
+              {/* Group 4: Execute Split */}
+              <div className="flex flex-col justify-between">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorTab('SPLIT');
+                      setIsRightDockOpen(true);
+                      handlePreviewSplit();
+                    }}
+                    disabled={isBusy || selectedPolyIds.size === 0 || activeCutterCount === 0}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    title="Preview hasil pemotongan PostGIS ST_Split"
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>Preview Split ({activeCutterCount})</span>
+                  </button>
+                  {splitPreviewPieces.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleCommitSplit}
+                      disabled={isBusy}
+                      className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-black flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Simpan ({splitPreviewPieces.length})</span>
+                    </button>
+                  )}
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Split PostGIS</span>
+              </div>
+            </>
+          )}
+
+          {ribbonTab === 'MERGE_ATTR' && (
+            <>
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_POLYGON')}
+                    className={`px-2.5 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_POLYGON'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                        : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
+                    }`}
+                  >
+                    <MousePointerClick className="w-3.5 h-3.5" />
+                    <span>Select ({selectedPolyIds.size})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('SELECT_BY_POLYGON')}
+                    className={`px-2.5 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'SELECT_BY_POLYGON'
+                        ? 'bg-purple-500 text-white border-purple-300'
+                        : 'bg-slate-900 text-purple-300 border-purple-500/35 hover:text-white'
+                    }`}
+                  >
+                    <Pentagon className="w-3.5 h-3.5" />
+                    <span>Lasso</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setToolMode('POPUP_EDIT')}
+                    className={`px-2.5 py-1.5 rounded-lg font-black flex items-center gap-1 border cursor-pointer ${
+                      toolMode === 'POPUP_EDIT'
+                        ? 'bg-orange-500 text-slate-950 border-orange-300'
+                        : 'bg-slate-900 text-orange-300 border-orange-500/35 hover:text-white'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Attributes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowQueryBuilder(v => !v)}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold border flex items-center gap-1 cursor-pointer ${
+                      showQueryBuilder ? 'bg-amber-500 text-slate-950 border-amber-300' : 'bg-slate-900 text-amber-300 border-amber-500/35'
+                    }`}
+                  >
+                    <Filter className="w-3.5 h-3.5" />
+                    <span>Query</span>
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Selection &amp; Batch Edit</span>
+              </div>
+
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorTab('MERGE_ATTR');
+                      setIsRightDockOpen(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-yellow-500/20 hover:bg-yellow-500/30 border border-yellow-500/40 text-yellow-300 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Anotasi CAD ({resolvedAnnotations.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRunAnnotationSpatialJoin(true)}
+                    disabled={isBusy || resolvedAnnotations.length === 0}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-yellow-200 font-bold cursor-pointer disabled:opacity-40"
+                  >
+                    Preview Spatial Join
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Spatial Join Anotasi</span>
+              </div>
+
+              <div className="flex flex-col justify-between">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={selectedPolygonsList.length === 0}
+                    onClick={() => zoomMapToPolygonList(selectedPolygonsList)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-emerald-300 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    <span>Zoom Selected</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsRightDockOpen(true)}
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Combine className="w-3.5 h-3.5" />
+                    <span>Gabung Bidang ({selectedPolygonsList.length} terpilih)</span>
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Atribut &amp; Merge</span>
+              </div>
+            </>
+          )}
+
+          {ribbonTab === 'TOOLBOX_NOMOR' && (
+            <>
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorTab('TOOLBOX_NOMOR');
+                      setIsRightDockOpen(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span>Panel Toolbox Koridor</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorTab('TOOLBOX_NOMOR');
+                      setIsRightDockOpen(true);
+                      handleRunKoridorToolbox(true);
+                    }}
+                    disabled={isBusy || towerSourceInfo.points.length < 2}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black cursor-pointer disabled:opacity-40"
+                  >
+                    Preview Penomoran
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Geoprocessing Koridor</span>
+              </div>
+
+              <div className="flex flex-col justify-between">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowQueryBuilder(v => !v)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-slate-200 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Filter className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Select by Attributes</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleZoomToFiltered}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-slate-100 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Zoom Filter</span>
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Seleksi &amp; Tampilan</span>
+              </div>
+            </>
+          )}
+
+          {ribbonTab === 'HISTORY' && (
+            <>
+              <div className="flex flex-col justify-between pr-3 border-r border-white/10">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditorTab('HISTORY');
+                      setIsRightDockOpen(true);
+                      loadHistory();
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-300 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Muat Ulang Riwayat ({editHistory.filter(h => !h.reverted_at).length})</span>
+                  </button>
+                  {activeUndoHistory && (
+                    <button
+                      type="button"
+                      onClick={() => handleUndoHistory(activeUndoHistory)}
+                      disabled={isBusy}
+                      className="px-2.5 py-1.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      <span>Undo Terakhir (#{activeUndoHistory.history_id})</span>
+                    </button>
+                  )}
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">History &amp; Rollback</span>
+              </div>
+
+              <div className="flex flex-col justify-between">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsContentsOpen(v => !v)}
+                    className={`px-2.5 py-1.5 rounded-lg border font-bold flex items-center gap-1.5 cursor-pointer ${
+                      isContentsOpen ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
+                    }`}
+                  >
+                    <PanelLeft className="w-3.5 h-3.5" />
+                    <span>Panel Contents (Kiri)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsRightDockOpen(v => !v)}
+                    className={`px-2.5 py-1.5 rounded-lg border font-bold flex items-center gap-1.5 cursor-pointer ${
+                      isRightDockOpen ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
+                    }`}
+                  >
+                    <PanelRight className="w-3.5 h-3.5" />
+                    <span>Panel Inspector (Kanan)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsFullscreenPro(v => !v)}
+                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isFullscreenPro ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                    <span>{isFullscreenPro ? 'Mode Embedded' : 'Full Screen'}</span>
+                  </button>
+                </div>
+                <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider mt-1">Workspace Panes</span>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Collapsible Query Builder Overlay (Select By Attributes) */}
       {showQueryBuilder && (
-        <div className="p-4 rounded-2xl bg-slate-900/95 border border-amber-500/35 space-y-3 shadow-xl">
+        <div className={`p-4 bg-slate-900/95 border border-amber-500/35 space-y-3 shadow-2xl ${isFullscreenPro ? 'mx-3 mt-2 rounded-2xl max-h-[55vh] overflow-y-auto shrink-0' : 'rounded-2xl'}`}>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
             <div className="flex items-center gap-2">
               <Filter className="w-4 h-4 text-amber-400" />
               <h3 className="text-xs font-black text-white uppercase tracking-wider">
-                Query Selection Builder (Select by Attributes — Desa, Multi-Span, Nama Kosong, dll.)
+                Query Poligon
               </h3>
             </div>
             <div className="flex items-center gap-2 text-xs">
@@ -2626,8 +3407,8 @@ export default function PostgisMapEditorPanel({
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
             {/* Column 1: Multi-Select Desa (termasuk Desa Kosong) */}
             <div className="p-3 rounded-xl bg-slate-950 border border-white/10 space-y-2">
-              <div className="text-[10.5px] font-extrabold text-sky-300 uppercase">
-                1. Pilih Desa (Bisa Multi-Pilih / Kosong)
+              <div className="text-[10.5px] font-extrabold text-slate-300 uppercase">
+                Desa
               </div>
               <div className="flex flex-wrap gap-1.5 max-h-[115px] overflow-y-auto">
                 <button
@@ -2677,8 +3458,8 @@ export default function PostgisMapEditorPanel({
 
             {/* Column 2: Multi-Select Span (termasuk Span Kosong) */}
             <div className="p-3 rounded-xl bg-slate-950 border border-white/10 space-y-2">
-              <div className="text-[10.5px] font-extrabold text-emerald-300 uppercase">
-                2. Pilih Span (Bisa Banyak Span Sekaligus)
+              <div className="text-[10.5px] font-extrabold text-slate-300 uppercase">
+                Span
               </div>
               <div className="flex flex-wrap gap-1.5 max-h-[115px] overflow-y-auto">
                 <button
@@ -2728,8 +3509,8 @@ export default function PostgisMapEditorPanel({
 
             {/* Column 3: Attribute Rules (namaawal kosong, bangunan, driven kosong, cari teks) */}
             <div className="p-3 rounded-xl bg-slate-950 border border-white/10 space-y-2">
-              <div className="text-[10.5px] font-extrabold text-amber-300 uppercase">
-                3. Kondisi Atribut Tambahan
+              <div className="text-[10.5px] font-extrabold text-slate-300 uppercase">
+                Filter Atribut
               </div>
               <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                 <select
@@ -2794,10 +3575,7 @@ export default function PostgisMapEditorPanel({
           </div>
 
           {/* Query Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div className="text-[11px] text-slate-400">
-              Contoh: Pilih <b>[Desa Kosong]</b> + centang <b>Span BP 11 - BP 12</b>, lalu klik <b>Pilih Poligon</b> dan langsung isi Desa massal di Tab 2!
-            </div>
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -2841,7 +3619,7 @@ export default function PostgisMapEditorPanel({
         </div>
       )}
 
-      {feedback && (
+      {feedback && isFullscreenPro && !isRightDockOpen && (
         <div
           className={`p-3 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
             feedback.type === 'success'
@@ -2926,346 +3704,180 @@ export default function PostgisMapEditorPanel({
         </div>
       )}
 
-      {/* Main Split-Screen Workbench */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* LEFT: Interactive Map Canvas (7 cols) */}
-        <div className="xl:col-span-7 flex flex-col rounded-2xl bg-slate-900 border border-white/10 overflow-hidden shadow-xl">
-          {/* Map Filters & Tool Bar */}
-          <div className="p-3 bg-slate-950/90 border-b border-white/10 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={desaFilter}
-                onChange={(e) => {
-                  setDesaFilter(e.target.value);
-                  setSpanFilter('__ALL__');
-                }}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-bold text-white"
-              >
-                <option value="__ALL__">Semua Desa ({desaOptions.length})</option>
-                {emptyDesaCount > 0 && (
-                  <option value={EMPTY_DESA_TOKEN}>Desa Kosong / NULL ({emptyDesaCount})</option>
-                )}
-                {desaOptions.map(d => (
-                  <option key={d} value={d}>Desa {d}</option>
-                ))}
-              </select>
-
-              <select
-                value={spanFilter}
-                onChange={(e) => setSpanFilter(e.target.value)}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-bold text-white"
-              >
-                <option value="__ALL__">Semua Span ({spanOptions.length})</option>
-                {emptySpanCount > 0 && (
-                  <option value={EMPTY_SPAN_TOKEN}>Span Kosong ({emptySpanCount})</option>
-                )}
-                {spanOptions.map(s => (
-                  <option key={s} value={s}>{s}</option>
-                ))}
-              </select>
-
+      {/* Main 3-Pane Split-Screen Workbench */}
+      <div className={isFullscreenPro ? 'flex-1 flex flex-col md:flex-row relative min-h-0 overflow-hidden' : 'grid grid-cols-1 xl:grid-cols-12 gap-4'}>
+        {/* LEFT DOCK: Contents Pane (Layers & Selection List) */}
+        {isFullscreenPro && isContentsOpen && (
+          <aside className="absolute md:static inset-y-0 left-0 z-[520] w-[250px] max-w-[82vw] md:w-[245px] shrink-0 bg-[#1a1f28] border-r border-white/10 flex flex-col overflow-hidden shadow-2xl md:shadow-none">
+            <div className="px-3 py-2 bg-[#141820] border-b border-white/10 flex items-center justify-between">
+              <span className="text-[11px] font-black uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                Contents
+              </span>
               <button
                 type="button"
-                onClick={handleZoomToFiltered}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-white/10 text-xs font-bold flex items-center gap-1 cursor-pointer"
-                title="Zoom peta ke cakupan filter Desa/Span"
+                onClick={() => setIsContentsOpen(false)}
+                className="p-0.5 rounded hover:bg-white/10 text-slate-400 cursor-pointer"
+                title="Tutup Contents"
               >
-                <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-                <span>Zoom</span>
+                <X className="w-3.5 h-3.5" />
               </button>
+            </div>
 
-              <select
-                value={basemap}
-                onChange={(e) => setBasemap(e.target.value as BasemapId)}
-                className="ml-auto px-2.5 py-1.5 rounded-xl bg-slate-900 border border-white/15 text-xs font-bold text-slate-200"
-              >
-                <option value="GOOGLE_SAT">Google Satelit</option>
-                <option value="ESRI_SAT">ESRI Imagery</option>
-                <option value="OSM">OpenStreetMap</option>
-                <option value="DARK">Gelap (GIS)</option>
-              </select>
+            <div className="flex-1 overflow-y-auto p-2.5 space-y-3 text-[11px]">
+              <div className="space-y-1">
+                <div className="text-[9.5px] font-black uppercase tracking-wider text-slate-400 px-1">Drawing Order</div>
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer">
+                  <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                    <input type="checkbox" checked={showPolysOnMap} onChange={(e) => setShowPolysOnMap(e.target.checked)} className="accent-sky-400" />
+                    <span className="w-2.5 h-2.5 rounded-xs bg-sky-400/70 border border-sky-300 inline-block" />
+                    <span>Bidang Tanah</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">{filteredPolygons.filter(p => !p.isBuilding).length}</span>
+                </label>
 
-              {cogConfig?.fileId && (
-                <button
-                  type="button"
-                  onClick={() => setShowCog(v => !v)}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer ${
-                    showCog ? 'bg-sky-500/20 text-sky-300 border-sky-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
-                  }`}
-                >
-                  <ImageIcon className="w-3.5 h-3.5" />
-                  <span>COG</span>
-                </button>
-              )}
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer">
+                  <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                    <input type="checkbox" checked={showBuildingsOnMap} onChange={(e) => setShowBuildingsOnMap(e.target.checked)} className="accent-amber-400" />
+                    <span className="w-2.5 h-2.5 rounded-xs bg-amber-400/70 border border-amber-300 inline-block" />
+                    <span>Bangunan</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">{filteredPolygons.filter(p => p.isBuilding).length}</span>
+                </label>
 
-              {rawAnnotations.length > 0 && (
-                <div className="inline-flex items-center rounded-xl overflow-hidden border border-yellow-500/40">
-                  <button
-                    type="button"
-                    onClick={() => setShowAnnotations(v => !v)}
-                    className={`px-2.5 py-1.5 text-xs font-bold flex items-center gap-1 cursor-pointer ${
-                      showAnnotations ? 'bg-yellow-500/20 text-yellow-300' : 'bg-slate-900 text-slate-400'
-                    }`}
-                    title="Tampilkan / Sembunyikan Label Anotasi AutoCAD"
-                  >
-                    <Tag className="w-3.5 h-3.5" />
-                    <span>Anotasi ({resolvedAnnotations.length})</span>
-                  </button>
-                  {showAnnotations && (
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer">
+                  <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                    <input type="checkbox" checked={showLabels} onChange={(e) => setShowLabels(e.target.checked)} className="accent-amber-400" />
+                    <Tag className="w-3 h-3 text-amber-300" />
+                    <span>Label Nomor Bidang</span>
+                  </span>
+                </label>
+
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer">
+                  <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                    <input type="checkbox" checked={showTowersOnMap} onChange={(e) => setShowTowersOnMap(e.target.checked)} className="accent-red-400" />
+                    <span className="w-2.5 h-2.5 rounded-full bg-yellow-300 border border-red-500 inline-block" />
+                    <span>Titik As Tower</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">{towerSourceInfo.points.length}</span>
+                </label>
+
+                <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer">
+                  <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                    <input type="checkbox" checked={showCuttersOnMap} onChange={(e) => setShowCuttersOnMap(e.target.checked)} className="accent-pink-400" />
+                    <span className="w-3 h-0.5 bg-pink-500 inline-block" />
+                    <span>Garis CAD / Potong</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">{uploadedLines.length}</span>
+                </label>
+
+                <div className="px-2 py-1.5 rounded-lg hover:bg-white/5 space-y-1">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                      <input type="checkbox" checked={showAnnotations} onChange={(e) => setShowAnnotations(e.target.checked)} className="accent-yellow-400" />
+                      <MessageSquare className="w-3 h-3 text-yellow-300" />
+                      <span>Anotasi DWG</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400">{resolvedAnnotations.length}</span>
+                  </label>
+                  {rawAnnotations.length > 0 && showAnnotations && (
                     <button
                       type="button"
                       onClick={() => setAnnotationStyleMode(m => (m === 'DWG_TRUE' ? 'BADGE' : 'DWG_TRUE'))}
-                      className="px-2 py-1.5 bg-slate-900 hover:bg-slate-800 border-l border-yellow-500/30 text-[10.5px] font-bold text-yellow-200 cursor-pointer"
-                      title="Ganti gaya Anotasi: Sesuai DWG (ukuran & rotasi asli ikut zoom) vs Badge Label"
+                      className="w-full py-1 px-2 rounded bg-yellow-500/15 border border-yellow-500/30 text-[10px] font-bold text-yellow-200 cursor-pointer"
                     >
-                      {annotationStyleMode === 'DWG_TRUE' ? 'Skala DWG' : 'Badge'}
+                      Gaya: {annotationStyleMode === 'DWG_TRUE' ? 'Sesuai DWG (Skala & Rotasi)' : 'Badge Label'}
                     </button>
                   )}
                 </div>
-              )}
 
-              <button
-                type="button"
-                onClick={() => setShowLabels(v => !v)}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer ${
-                  showLabels ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
-                }`}
-              >
-                {showLabels ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                <span>Label</span>
-              </button>
-            </div>
+                {cogConfig?.fileId && (
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/5 cursor-pointer">
+                    <span className="flex items-center gap-2 text-slate-200 font-semibold">
+                      <input type="checkbox" checked={showCog} onChange={(e) => setShowCog(e.target.checked)} className="accent-sky-400" />
+                      <ImageIcon className="w-3 h-3 text-sky-400" />
+                      <span>Foto Udara COG</span>
+                    </span>
+                  </label>
+                )}
 
-            {/* Tool Selection Buttons */}
-            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/5">
-              <button
-                type="button"
-                onClick={() => setToolMode('SELECT_POLYGON')}
-                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
-                  toolMode === 'SELECT_POLYGON'
-                    ? 'bg-emerald-500 text-slate-950 border-emerald-300'
-                    : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
-                }`}
-              >
-                <MousePointerClick className="w-3.5 h-3.5" />
-                <span>Pilih Poligon ({selectedPolyIds.size})</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setToolMode('SELECT_BY_POLYGON')}
-                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
-                  toolMode === 'SELECT_BY_POLYGON'
-                    ? 'bg-purple-500 text-white border-purple-300'
-                    : 'bg-slate-900 text-purple-300 border-purple-500/35 hover:text-white'
-                }`}
-                title="Gambar poligon seleksi (lasso) di peta untuk memilih banyak poligon sekaligus"
-              >
-                <Pentagon className="w-3.5 h-3.5" />
-                <span>Seleksi Area (Gambar Poligon)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setToolMode('POPUP_EDIT')}
-                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
-                  toolMode === 'POPUP_EDIT'
-                    ? 'bg-orange-500 text-slate-950 border-orange-300'
-                    : 'bg-slate-900 text-orange-300 border-orange-500/35 hover:text-white'
-                }`}
-                title="Klik 1 poligon langsung muncul Popup Edit Atribut di peta"
-              >
-                <MessageSquare className="w-3.5 h-3.5" />
-                <span>Klik → Popup Edit</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setToolMode('SELECT_LINE')}
-                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
-                  toolMode === 'SELECT_LINE'
-                    ? 'bg-pink-500 text-white border-pink-300'
-                    : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
-                }`}
-              >
-                <Scissors className="w-3.5 h-3.5" />
-                <span>Pilih Garis ({selectedLineUids.size}/{uploadedLines.length})</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setToolMode('DRAW_LINE')}
-                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
-                  toolMode === 'DRAW_LINE'
-                    ? 'bg-rose-500 text-white border-rose-300'
-                    : 'bg-slate-900 text-slate-300 border-white/15 hover:text-white'
-                }`}
-              >
-                <PenTool className="w-3.5 h-3.5" />
-                <span>Gambar Garis Potong</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSnapPanelOpen(v => !v)}
-                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
-                  snapEnabled
-                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
-                    : 'bg-slate-900 text-slate-400 border-white/15'
-                }`}
-                title="Pengaturan Snapping ala ArcGIS Pro (Point, End, Vertex, Edge, Intersection, Midpoint)"
-              >
-                <Magnet className="w-3.5 h-3.5" />
-                <span>Snapping {snapEnabled ? 'ON' : 'OFF'}</span>
-              </button>
-
-              {toolMode === 'DRAW_LINE' && (
-                <div className="flex items-center gap-1.5 ml-auto">
-                  {drawnLinePts.length >= 2 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCompletedDrawnLines(prev => [...prev, drawnLinePts]);
-                        setDrawnLinePts([]);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 text-[11px] font-black cursor-pointer"
-                    >
-                      Selesai Garis
-                    </button>
-                  )}
-                  {(drawnLinePts.length > 0 || completedDrawnLines.length > 0) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDrawnLinePts([]);
-                        setCompletedDrawnLines([]);
-                        setSplitPreviewPieces([]);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 text-rose-300 border border-rose-500/30 text-[11px] font-bold cursor-pointer"
-                    >
-                      Reset Gambar
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {toolMode === 'SELECT_BY_POLYGON' && (
-                <div className="flex flex-wrap items-center gap-1.5 ml-auto">
-                  <span className="text-[10.5px] text-purple-300 font-mono">
-                    Titik Area: {lassoPts.length} {lassoPts.length < 3 ? '(klik min. 3 titik)' : ''}
-                  </span>
-                  {lassoPts.length >= 3 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => applyLassoToPolygons(lassoPts, false)}
-                        className="px-2.5 py-1 rounded-lg bg-purple-500 hover:bg-purple-400 text-white text-[11px] font-black cursor-pointer"
-                      >
-                        Pilih Poligon (Ganti)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => applyLassoToPolygons(lassoPts, true)}
-                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-purple-300 border border-purple-500/40 text-[11px] font-bold cursor-pointer"
-                      >
-                        + Tambah
-                      </button>
-                      {uploadedLines.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => applyLassoToLines(lassoPts, false)}
-                          className="px-2 py-1 rounded-lg bg-pink-500 hover:bg-pink-400 text-white text-[11px] font-black cursor-pointer"
-                        >
-                          Pilih Garis
-                        </button>
-                      )}
-                    </>
-                  )}
-                  {lassoPts.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setLassoPts([])}
-                      className="px-2 py-1 rounded-lg bg-slate-800 text-rose-300 border border-rose-500/30 text-[11px] font-bold cursor-pointer"
-                    >
-                      Batal Area
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {selectedPolyIds.size > 0 && toolMode !== 'DRAW_LINE' && toolMode !== 'SELECT_BY_POLYGON' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedPolyIds(new Set());
-                    setActivePopupPolyId(null);
-                    setQuickBatchOpen(false);
-                    setSplitPreviewPieces([]);
-                  }}
-                  className="ml-auto px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-bold border border-white/10 cursor-pointer"
-                >
-                  Clear Terpilih ({selectedPolyIds.size})
-                </button>
-              )}
-            </div>
-            {(snapPanelOpen || toolMode === 'DRAW_LINE') && (
-              <div className="pt-1.5 border-t border-white/10 flex flex-wrap items-center gap-1.5 text-[10.5px]">
-                <button
-                  type="button"
-                  onClick={() => setSnapEnabled(v => !v)}
-                  className={`px-2 py-1 rounded-lg font-black border inline-flex items-center gap-1 cursor-pointer ${
-                    snapEnabled
-                      ? 'bg-cyan-500 text-slate-950 border-cyan-300'
-                      : 'bg-slate-900 text-slate-400 border-white/15'
-                  }`}
-                  title="Aktif/Nonaktifkan Magnet Snapping (ArcGIS Pro)"
-                >
-                  <Magnet className="w-3 h-3" />
-                  <span>{snapEnabled ? 'Magnet: ON' : 'Magnet: OFF'}</span>
-                </button>
-
-                {(['POINT', 'END', 'VERTEX', 'EDGE', 'INTERSECTION', 'MIDPOINT'] as ArcGisSnapKind[]).map((k) => {
-                  const meta = SNAP_KIND_META[k];
-                  const active = snapModes[k];
-                  return (
-                    <button
-                      key={k}
-                      type="button"
-                      disabled={!snapEnabled}
-                      onClick={() => setSnapModes(prev => ({ ...prev, [k]: !prev[k] }))}
-                      className={`px-2 py-1 rounded-lg font-bold border inline-flex items-center gap-1 cursor-pointer transition disabled:opacity-40 ${
-                        active && snapEnabled
-                          ? 'bg-slate-800 text-white border-white/30 shadow-inner'
-                          : 'bg-slate-950 text-slate-500 border-white/10 hover:text-slate-300'
-                      }`}
-                      style={active && snapEnabled ? { borderColor: meta.color, color: meta.color } : undefined}
-                      title={`Snap ${meta.label} (${k})`}
-                    >
-                      <span className="font-mono font-black">{meta.glyph}</span>
-                      <span>{meta.label}</span>
-                    </button>
-                  );
-                })}
-
-                <div className="flex items-center gap-1.5 ml-auto bg-slate-900 border border-white/10 rounded-lg px-2 py-0.5">
-                  <span className="text-[10px] text-slate-400 font-semibold">Toleransi:</span>
-                  <input
-                    type="range"
-                    min={6}
-                    max={30}
-                    step={2}
-                    value={snapTolerancePx}
-                    onChange={(e) => setSnapTolerancePx(parseInt(e.target.value, 10) || 14)}
-                    className="w-16 accent-cyan-400 cursor-pointer"
-                  />
-                  <span className="text-[10px] font-mono text-cyan-300 font-bold w-8">{snapTolerancePx}px</span>
+                <div className="pt-1.5">
+                  <select
+                    value={basemap}
+                    onChange={(e) => setBasemap(e.target.value as BasemapId)}
+                    className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-bold text-slate-200"
+                  >
+                    <option value="GOOGLE_SAT">Basemap: Google Satelit</option>
+                    <option value="ESRI_SAT">Basemap: ESRI Imagery</option>
+                    <option value="OSM">Basemap: OpenStreetMap</option>
+                    <option value="DARK">Basemap: Gelap (GIS)</option>
+                  </select>
                 </div>
               </div>
-            )}
-          </div>
+
+              {/* Selected Polygons Quick Inspector List */}
+              <div className="pt-2 border-t border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[9.5px] font-black uppercase tracking-wider text-emerald-300">
+                    Selected ({selectedPolygonsList.length})
+                  </span>
+                  {selectedPolygonsList.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => zoomMapToPolygonList(selectedPolygonsList)}
+                      className="text-[10px] text-cyan-300 hover:underline cursor-pointer font-bold"
+                    >
+                      Zoom
+                    </button>
+                  )}
+                </div>
+                {selectedPolygonsList.length === 0 ? (
+                  <p className="text-[10px] text-slate-500 px-1 italic">Belum ada poligon dipilih.</p>
+                ) : (
+                  <div className="space-y-1 max-h-[210px] overflow-y-auto pr-0.5">
+                    {selectedPolygonsList.slice(0, 60).map((sp) => (
+                      <button
+                        key={sp.id}
+                        type="button"
+                        onClick={() => {
+                          zoomMapToPolygonList([sp]);
+                          setActivePopupPolyId(sp.id);
+                        }}
+                        className="w-full text-left px-2 py-1 rounded bg-slate-900/90 hover:bg-slate-800 border border-emerald-500/25 flex items-center justify-between gap-1.5 cursor-pointer"
+                      >
+                        <span className="truncate font-bold text-slate-200">
+                          #{sp.id} No.{sp.nobiddis || '-'} {sp.namaawal ? `· ${sp.namaawal}` : ''}
+                        </span>
+                        <span className="text-[9.5px] font-mono text-emerald-400 shrink-0">{sp.areaRaw}m²</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
+
+        {/* CENTER: Interactive Map Canvas */}
+        <div className={isFullscreenPro ? 'flex-1 relative min-w-0 flex flex-col bg-slate-950 overflow-hidden' : 'xl:col-span-7 flex flex-col rounded-2xl bg-slate-900 border border-white/10 overflow-hidden shadow-xl'}>
+          {!isFullscreenPro && (
+            <div className="px-3 py-1.5 bg-slate-950/90 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={handleZoomToFiltered}
+                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-white/10 font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Crosshair className="w-3 h-3 text-amber-400" />
+                <span>Zoom Filter</span>
+              </button>
+              <span className="text-slate-500 text-[10.5px]">
+                {filteredPolygons.length} poligon
+              </span>
+            </div>
+          )}
 
           {/* Map Viewport */}
-          <div className="relative h-[540px] sm:h-[640px] w-full bg-slate-950">
+          <div className={isFullscreenPro ? 'relative flex-1 w-full min-h-0 bg-slate-950' : 'relative h-[540px] sm:h-[640px] w-full bg-slate-950'}>
             <div ref={mapContainerRef} className="w-full h-full z-10" />
 
             {/* Floating Popup 1: Edit Clicked Preview Split Piece right on Map */}
@@ -3298,10 +3910,10 @@ export default function PostgisMapEditorPanel({
                   <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
                     <div>
                       <div className="font-black text-emerald-300">
-                        Popup Pecahan #{pIdx + 1} / {splitPreviewPieces.length}
+                        Pecahan #{pIdx + 1} / {splitPreviewPieces.length}
                       </div>
                       <div className="text-[10.5px] text-slate-400 font-mono">
-                        Induk PG #{piece.source_id} &bull; Luas: <strong className="text-white">{piece.area_m2.toFixed(2)} m²</strong>
+                        Induk #{piece.source_id} &bull; <strong className="text-white">{piece.area_m2.toFixed(2)} m²</strong>
                       </div>
                     </div>
                     <div className="flex items-center gap-1">
@@ -3477,7 +4089,7 @@ export default function PostgisMapEditorPanel({
                         disabled={isBusy}
                         className="flex-1 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-black cursor-pointer"
                       >
-                        Simpan Semua ke PostGIS
+                        Simpan Pecahan
                       </button>
                     )}
                   </div>
@@ -3496,10 +4108,10 @@ export default function PostgisMapEditorPanel({
                   <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
                     <div>
                       <div className="font-black text-orange-300">
-                        Popup Edit Poligon PG #{poly.id}
+                        Poligon PG #{poly.id}
                       </div>
                       <div className="text-[10.5px] text-slate-400 font-mono">
-                        No. {poly.nobiddis || '-'} &bull; Luas: <strong className="text-white">{poly.areaRaw || '-'} m²</strong>
+                        No. {poly.nobiddis || '-'} &bull; <strong className="text-white">{poly.areaRaw || '-'} m²</strong>
                       </div>
                     </div>
                     <button
@@ -3671,7 +4283,7 @@ export default function PostgisMapEditorPanel({
                     className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
                   >
                     {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                    <span>Simpan Perubahan ke PostGIS</span>
+                    <span>Simpan Perubahan</span>
                   </button>
                 </div>
               );
@@ -3760,69 +4372,71 @@ export default function PostgisMapEditorPanel({
               </div>
             </div>
           </div>
+
+          {/* Bottom Map Status Bar */}
+          <div className="h-7 px-3 bg-[#12161e] border-t border-white/10 flex items-center justify-between gap-3 text-[10.5px] font-mono text-slate-300 shrink-0">
+            <div className="flex items-center gap-3">
+              <span>Zoom: <strong className="text-cyan-300">{mapZoom}</strong></span>
+              <span>Poligon: <strong className="text-white">{filteredPolygons.length}</strong></span>
+              <span>Garis Potong: <strong className="text-pink-400">{activeCutterCount}</strong></span>
+              {toolMode === 'DRAW_LINE' && snapEnabled && (
+                <span className="text-cyan-300 font-bold hidden sm:inline">Magnet Snap Aktif ({snapTolerancePx}px)</span>
+              )}
+              {toolMode === 'SELECT_BY_POLYGON' && lassoPts.length > 0 && (
+                <span className="text-purple-300 font-bold">Lasso: {lassoPts.length} titik (double-click tutup)</span>
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              <span ref={cursorCoordsElRef} className="text-amber-300 font-semibold">0.000000, 0.000000</span>
+              <span className="text-slate-500 hidden md:inline">WGS84 / PostGIS</span>
+            </div>
+          </div>
         </div>
 
-        {/* RIGHT: 4-Tab Workbench Panel (5 cols) */}
-        <div className="xl:col-span-5 flex flex-col rounded-2xl bg-slate-900 border border-white/10 overflow-hidden shadow-xl max-h-[760px]">
-          {/* Sub-Tabs */}
-          <div className="px-3 pt-2.5 bg-slate-950 border-b border-white/10 flex flex-wrap gap-1.5">
-            <button
-              type="button"
-              onClick={() => setEditorTab('SPLIT')}
-              className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
-                editorTab === 'SPLIT'
-                  ? 'bg-slate-900 text-emerald-400 border-emerald-400'
-                  : 'text-slate-400 hover:text-slate-200 border-transparent'
-              }`}
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              <span>1. Potong (Split)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setEditorTab('MERGE_ATTR')}
-              className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
-                editorTab === 'MERGE_ATTR'
-                  ? 'bg-slate-900 text-sky-400 border-sky-400'
-                  : 'text-slate-400 hover:text-slate-200 border-transparent'
-              }`}
-            >
-              <Combine className="w-3.5 h-3.5" />
-              <span>2. Atribut, Anotasi &amp; Gabung</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setEditorTab('TOOLBOX_NOMOR')}
-              className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
-                editorTab === 'TOOLBOX_NOMOR'
-                  ? 'bg-slate-900 text-amber-400 border-amber-400'
-                  : 'text-slate-400 hover:text-slate-200 border-transparent'
-              }`}
-            >
-              <Wand2 className="w-3.5 h-3.5" />
-              <span>3. Toolbox Nomor</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setEditorTab('HISTORY');
-                loadHistory();
-              }}
-              className={`px-3 py-2 rounded-t-xl text-xs font-black flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
-                editorTab === 'HISTORY'
-                  ? 'bg-slate-900 text-violet-400 border-violet-400'
-                  : 'text-slate-400 hover:text-slate-200 border-transparent'
-              }`}
-            >
-              <History className="w-3.5 h-3.5" />
-              <span>4. Riwayat ({editHistory.filter(h => !h.reverted_at).length})</span>
-            </button>
+        {/* RIGHT DOCK: Inspector & Tool Panel (Controlled from Top Ribbon Tabs) */}
+        {(!isFullscreenPro || isRightDockOpen) && (
+          <div className={isFullscreenPro ? 'h-[48vh] md:h-auto w-full md:w-[390px] 2xl:w-[430px] shrink-0 flex flex-col bg-[#1a1f28] border-t md:border-t-0 md:border-l border-white/10 overflow-hidden' : 'xl:col-span-5 flex flex-col rounded-2xl bg-slate-900 border border-white/10 overflow-hidden shadow-xl max-h-[760px]'}>
+          {/* Slim Single-Line Panel Header (Tabs moved to Top Ribbon) */}
+          <div className="px-3.5 py-2 bg-[#141820] border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 text-xs font-black tracking-wide">
+              {editorTab === 'SPLIT' && (
+                <>
+                  <Scissors className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-400">Potong</span>
+                </>
+              )}
+              {editorTab === 'MERGE_ATTR' && (
+                <>
+                  <Combine className="w-3.5 h-3.5 text-sky-400" />
+                  <span className="text-sky-400">Atribut &amp; Gabung</span>
+                </>
+              )}
+              {editorTab === 'TOOLBOX_NOMOR' && (
+                <>
+                  <Wand2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="text-amber-400">Toolbox Nomor</span>
+                </>
+              )}
+              {editorTab === 'HISTORY' && (
+                <>
+                  <History className="w-3.5 h-3.5 text-violet-400" />
+                  <span className="text-violet-400">Riwayat ({editHistory.filter(h => !h.reverted_at).length})</span>
+                </>
+              )}
+            </div>
+            {isFullscreenPro && (
+              <button
+                type="button"
+                onClick={() => setIsRightDockOpen(false)}
+                className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                title="Sembunyikan Panel Kanan"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
-          {feedback && (
+          {feedback && isFullscreenPro && !isRightDockOpen && (
             <div
               className={`mx-4 mt-3 px-3 py-2 rounded-xl border text-[11px] font-semibold flex items-start gap-2 ${
                 feedback.type === 'success'
@@ -3848,26 +4462,26 @@ export default function PostgisMapEditorPanel({
             {/* TAB 1: SPLIT */}
             {editorTab === 'SPLIT' && (
               <>
-                <div className="p-3.5 rounded-xl bg-slate-950/90 border border-amber-500/25 space-y-2.5">
-                  <h4 className="text-xs font-black text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
-                    <UploadCloud className="w-4 h-4" />
-                    <span>Upload GeoJSON (Garis + Anotasi dari DWG)</span>
+                <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-2.5">
+                  <h4 className="text-xs font-black text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                    <UploadCloud className="w-3.5 h-3.5 text-amber-400" />
+                    <span>GeoJSON CAD</span>
                   </h4>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={uploadEpsgHint}
                       onChange={(e) => setUploadEpsgHint(e.target.value)}
-                      className="flex-1 min-w-[170px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-semibold text-slate-200"
+                      className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-semibold text-slate-200"
                     >
                       {CRS_UPLOAD_OPTIONS.map(o => (
                         <option key={o.value} value={o.value}>{o.label}</option>
                       ))}
                     </select>
 
-                    <label className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer shadow">
+                    <label className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer">
                       <UploadCloud className="w-3.5 h-3.5" />
-                      <span>Upload .GeoJSON CAD</span>
+                      <span>Upload GeoJSON</span>
                       <input
                         type="file"
                         accept=".geojson,.json"
@@ -3878,7 +4492,7 @@ export default function PostgisMapEditorPanel({
                   </div>
 
                   {uploadInfoBanner && (
-                    <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-200">
+                    <div className="p-2 rounded-lg bg-slate-900 border border-white/10 text-[11px] text-amber-200">
                       {uploadInfoBanner}
                     </div>
                   )}
@@ -3888,16 +4502,16 @@ export default function PostgisMapEditorPanel({
                       <button
                         type="button"
                         onClick={() => setSelectedLineUids(new Set(uploadedLines.map(l => l.uid)))}
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-pink-300 border border-pink-500/30 text-[11px] font-bold cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-pink-300 border border-white/10 text-[11px] font-bold cursor-pointer"
                       >
-                        Pilih Semua Garis ({uploadedLines.length})
+                        Pilih Semua ({uploadedLines.length})
                       </button>
                       <button
                         type="button"
                         onClick={() => setSelectedLineUids(new Set())}
                         className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/10 text-[11px] font-bold cursor-pointer"
                       >
-                        Batal Pilih Garis
+                        Batal Pilih
                       </button>
                       <button
                         type="button"
@@ -3906,7 +4520,7 @@ export default function PostgisMapEditorPanel({
                           setSelectedLineUids(new Set());
                           setUploadInfoBanner(null);
                         }}
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 border border-rose-500/30 text-[11px] font-bold cursor-pointer ml-auto"
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 border border-white/10 text-[11px] font-bold cursor-pointer ml-auto"
                       >
                         Hapus Garis
                       </button>
@@ -3914,21 +4528,21 @@ export default function PostgisMapEditorPanel({
                   )}
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-950/80 border border-white/10 space-y-3">
+                <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-3">
                   <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="p-2.5 rounded-xl bg-slate-900 border border-emerald-500/25">
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-white/10">
                       <div className="text-[10px] text-slate-400 font-bold uppercase">Poligon Target</div>
                       <div className="text-sm font-black text-emerald-400 mt-0.5">{selectedPolyIds.size} Dipilih</div>
                       <div className="text-[10px] text-slate-400 truncate">
-                        {selectedPolygonsList.map(p => `No.${p.nobiddis || p.id}`).join(', ') || 'Klik poligon / pakai Query'}
+                        {selectedPolygonsList.map(p => `No.${p.nobiddis || p.id}`).join(', ') || 'Belum ada pilihan'}
                       </div>
                     </div>
 
-                    <div className="p-2.5 rounded-xl bg-slate-900 border border-pink-500/25">
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-white/10">
                       <div className="text-[10px] text-slate-400 font-bold uppercase">Garis Pemotong</div>
                       <div className="text-sm font-black text-pink-400 mt-0.5">{activeCutterCount} Aktif</div>
                       <div className="text-[10px] text-slate-400 truncate">
-                        {selectedLineUids.size} GeoJSON + {completedDrawnLines.length + (drawnLinePts.length >= 2 ? 1 : 0)} Manual
+                        {selectedLineUids.size} CAD + {completedDrawnLines.length + (drawnLinePts.length >= 2 ? 1 : 0)} Manual
                       </div>
                     </div>
                   </div>
@@ -3936,7 +4550,7 @@ export default function PostgisMapEditorPanel({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[10px] font-bold text-slate-300 mb-1">
-                        Perpanjang Ujung Garis: <span className="text-amber-300 font-mono">{extendMeters === 0 ? '0 m (Asli DWG)' : `${extendMeters} m`}</span>
+                        Extend Garis: <span className="text-amber-300 font-mono">{extendMeters === 0 ? '0 m' : `${extendMeters} m`}</span>
                       </label>
                       <input
                         type="range"
@@ -3950,7 +4564,7 @@ export default function PostgisMapEditorPanel({
                     </div>
                     <div>
                       <label className="block text-[10px] font-bold text-slate-300 mb-1">
-                        Toleransi Snap ke Batas: <span className="text-amber-300 font-mono">{snapMeters} m</span>
+                        Snap Batas: <span className="text-amber-300 font-mono">{snapMeters} m</span>
                       </label>
                       <input
                         type="range"
@@ -3968,10 +4582,10 @@ export default function PostgisMapEditorPanel({
                     type="button"
                     onClick={handlePreviewSplit}
                     disabled={isBusy || selectedPolyIds.size === 0 || activeCutterCount === 0}
-                    className="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-lg shadow-emerald-500/20"
+                    className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4" />}
-                    <span>1. Preview Hasil Potong (PostGIS ST_Split)</span>
+                    <span>Preview Potong</span>
                   </button>
                 </div>
 
@@ -3979,16 +4593,16 @@ export default function PostgisMapEditorPanel({
                   <div className="space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h4 className="text-xs font-black text-white">Hasil Preview ({splitPreviewPieces.length} Pecahan)</h4>
+                        <h4 className="text-xs font-black text-white">Preview ({splitPreviewPieces.length} Pecahan)</h4>
                         {splitStatsText && <p className="text-[11px] text-emerald-300">{splitStatsText}</p>}
                       </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() => setPreviewBatchOpen(v => !v)}
-                          className="px-2.5 py-1 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/35 text-[11px] font-bold cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-white/15 text-[11px] font-bold cursor-pointer"
                         >
-                          {previewBatchOpen ? 'Tutup Batch' : 'Isi Batch Pecahan'}
+                          {previewBatchOpen ? 'Tutup Batch' : 'Edit Batch'}
                         </button>
                         <button
                           type="button"
@@ -3998,20 +4612,16 @@ export default function PostgisMapEditorPanel({
                           }}
                           className="text-[11px] text-rose-400 hover:text-rose-300 underline cursor-pointer"
                         >
-                          Batal Preview
+                          Batal
                         </button>
                       </div>
                     </div>
 
-                    <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
-                      <b>Tips Cepat:</b> Klik langsung pecahan mana saja di peta untuk membuka <b>Popup Edit</b> pada bidang tsb, atau centang &amp; isi Batch di bawah.
-                    </div>
-
                     {previewBatchOpen && (
-                      <div className="p-3 rounded-xl bg-slate-950 border border-purple-500/35 space-y-2 text-[11px]">
+                      <div className="p-3 rounded-xl bg-slate-950 border border-white/15 space-y-2 text-[11px]">
                         <div className="flex items-center justify-between">
-                          <span className="font-black text-purple-300">
-                            Edit Batch ({selectedPreviewUids.size} Pecahan Dicentang)
+                          <span className="font-black text-slate-200">
+                            Batch ({selectedPreviewUids.size} Pecahan)
                           </span>
                           <button
                             type="button"
@@ -4045,7 +4655,7 @@ export default function PostgisMapEditorPanel({
                             type="text"
                             value={previewBatchSymbology}
                             onChange={(e) => setPreviewBatchSymbology(e.target.value)}
-                            placeholder="Symbology (1 / BANGUNAN)"
+                            placeholder="Symbology"
                             className="px-2 py-1 rounded bg-slate-900 border border-white/15 text-white"
                           />
                           <input
@@ -4059,9 +4669,9 @@ export default function PostgisMapEditorPanel({
                         <button
                           type="button"
                           onClick={handleApplyPreviewBatch}
-                          className="w-full py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-white font-black cursor-pointer"
+                          className="w-full py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-black cursor-pointer"
                         >
-                          Terapkan Batch ke Pecahan Tercentang
+                          Terapkan Batch
                         </button>
                       </div>
                     )}
@@ -4187,10 +4797,10 @@ export default function PostgisMapEditorPanel({
                       type="button"
                       onClick={handleCommitSplit}
                       disabled={isBusy}
-                      className="w-full py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:from-sky-400 hover:to-indigo-400 text-slate-950 text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 shadow-lg"
+                      className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-black flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
                     >
                       {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                      <span>2. Simpan {splitPreviewPieces.length} Pecahan ke PostGIS</span>
+                      <span>Simpan {splitPreviewPieces.length} Pecahan</span>
                     </button>
                   </div>
                 )}
@@ -4201,21 +4811,21 @@ export default function PostgisMapEditorPanel({
             {editorTab === 'MERGE_ATTR' && (
               <div className="space-y-4">
                 {/* A. Anotasi AutoCAD & Spatial Join Box */}
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-yellow-500/30 space-y-2.5">
+                <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-xs font-black text-yellow-300 flex items-center gap-1.5">
-                      <MessageSquare className="w-4 h-4" />
-                      <span>Anotasi Pemilik AutoCAD &amp; Auto-Isi (`Spatial Join`)</span>
+                    <h4 className="text-xs font-black text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5 text-yellow-400" />
+                      <span>Anotasi &amp; Spatial Join</span>
                     </h4>
                     <label className="px-2.5 py-1 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-slate-950 text-[11px] font-black cursor-pointer">
-                      <span>Upload .GeoJSON Anotasi</span>
+                      <span>Upload Anotasi</span>
                       <input type="file" accept=".geojson,.json" onChange={handleUploadAnnotationsOnly} className="hidden" />
                     </label>
                   </div>
 
                   {rawAnnotations.length === 0 ? (
-                    <p className="text-[11px] text-slate-400">
-                      Upload hasil export titik teks AutoCAD (`TEXT` / `MTEXT` → `.geojson`). Nanti teks nama pemilik tampil langsung di atas poligon dan bisa otomatis mengisi kolom <b>namaawal</b> via <i>Point-in-Polygon</i>!
+                    <p className="text-[11px] text-slate-500">
+                      Belum ada layer anotasi (.geojson).
                     </p>
                   ) : (
                     <div className="space-y-2.5 text-[11px]">
@@ -4315,9 +4925,9 @@ export default function PostgisMapEditorPanel({
                           type="button"
                           onClick={() => handleRunAnnotationSpatialJoin(true)}
                           disabled={isBusy}
-                          className="flex-1 py-1.5 rounded-lg bg-yellow-500 hover:bg-yellow-400 text-slate-950 font-black cursor-pointer disabled:opacity-40"
+                          className="flex-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-yellow-300 font-bold cursor-pointer disabled:opacity-40"
                         >
-                          1. Preview Spatial Join
+                          Preview Join
                         </button>
                         <button
                           type="button"
@@ -4325,7 +4935,7 @@ export default function PostgisMapEditorPanel({
                           disabled={isBusy}
                           className="flex-1 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black cursor-pointer disabled:opacity-40"
                         >
-                          2. Terapkan ke PostGIS
+                          Terapkan Join
                         </button>
                       </div>
 
@@ -4347,16 +4957,16 @@ export default function PostgisMapEditorPanel({
 
                 {/* B. Merge / Single & Batch Attribute Editor */}
                 {selectedPolygonsList.length === 0 ? (
-                  <div className="p-5 text-center rounded-xl bg-slate-950 border border-white/10 text-xs text-slate-400">
-                    Pilih <strong>1 poligon</strong> di peta untuk edit detail atribut (atau klik label Anotasi CAD untuk salin ke Nama Awal), atau pilih <strong>2+ poligon</strong> (pakai klik / <b>Query Poligon</b>) untuk edit massal atau gabung (Merge).
+                  <div className="p-4 text-center rounded-xl bg-slate-950/75 border border-white/10 text-xs text-slate-400">
+                    Pilih 1 poligon untuk edit atribut, atau 2+ poligon untuk edit massal / gabung.
                   </div>
                 ) : (
                   <div className="space-y-4">
                     {isBatchEditMode && (
-                      <div className="p-3.5 rounded-xl bg-slate-950 border border-sky-500/35 space-y-2.5">
+                      <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-2.5">
                         <h4 className="text-xs font-black text-sky-300 flex items-center gap-1.5">
                           <Combine className="w-4 h-4" />
-                          <span>Gabung {selectedPolygonsList.length} Poligon Terpilih (ST_UnaryUnion)</span>
+                          <span>Gabung {selectedPolygonsList.length} Poligon</span>
                         </h4>
                         <select
                           value={mergeInheritSourceId ?? selectedPolygonsList[0].id}
@@ -4376,17 +4986,17 @@ export default function PostgisMapEditorPanel({
                           className="w-full py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
                         >
                           <Combine className="w-4 h-4" />
-                          <span>Gabung Jadi 1 Poligon di PostGIS</span>
+                          <span>Gabung Poligon</span>
                         </button>
                       </div>
                     )}
 
-                    <div className="p-3.5 rounded-xl bg-slate-950 border border-white/15 space-y-2.5">
+                    <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <h4 className="text-xs font-black text-white">
                           {isBatchEditMode
-                            ? `Edit Massal (${selectedPolygonsList.length} Poligon — Centang Field yang Diubah)`
-                            : `Edit Atribut PG #${selectedPolygonsList[0].id}`}
+                            ? `Edit Massal (${selectedPolygonsList.length} Poligon)`
+                            : `Atribut PG #${selectedPolygonsList[0].id}`}
                         </h4>
                         <div className="flex items-center gap-1.5">
                           {!isBatchEditMode ? (
@@ -4399,7 +5009,7 @@ export default function PostgisMapEditorPanel({
                                   NOBIDDC: /^\d+(\.\d+)?$/.test(f.nobiddis.trim()) ? f.nobiddis.trim() : f.NOBIDDC
                                 }))
                               }
-                              className="px-2 py-1 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 text-[10.5px] font-bold cursor-pointer"
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-white/15 text-amber-300 text-[10.5px] font-bold cursor-pointer"
                             >
                               Auto DRIVEN
                             </button>
@@ -4408,10 +5018,10 @@ export default function PostgisMapEditorPanel({
                               type="button"
                               onClick={handleBatchRebuildDriven}
                               disabled={isBusy}
-                              className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/35 text-amber-300 text-[10.5px] font-bold cursor-pointer"
-                              title="Hitung ulang kolom DRIVEN (DESA_SPAN_NOBID) di setiap poligon terpilih tanpa menimpa field lain"
+                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-white/15 text-amber-300 text-[10.5px] font-bold cursor-pointer"
+                              title="Hitung ulang kolom DRIVEN pada seluruh poligon terpilih"
                             >
-                              Rebuild DRIVEN Semua Terpilih
+                              Rebuild DRIVEN
                             </button>
                           )}
                         </div>
@@ -4420,21 +5030,21 @@ export default function PostgisMapEditorPanel({
                       <div className="grid grid-cols-2 gap-2 text-xs">
                         {renderAttrFieldInput('desa', 'Desa', { upper: true })}
                         {renderAttrFieldInput('Nama_Span', 'Nama_Span', { upper: true })}
-                        {renderAttrFieldInput('nobiddis', 'nobiddis (Teks, mis. 9 / 9A)', { mono: true })}
-                        {renderAttrFieldInput('NOBIDDC', 'NOBIDDC (Angka)', { mono: true })}
+                        {renderAttrFieldInput('nobiddis', 'No. Bidang (nobiddis)', { mono: true })}
+                        {renderAttrFieldInput('NOBIDDC', 'NOBIDDC', { mono: true })}
                         {renderAttrFieldInput('DRIVEN', 'DRIVEN', { mono: true, colSpan2: true })}
-                        {renderAttrFieldInput('symbology', 'Symbology (1 / BANGUNAN LANTAI 1)', {})}
+                        {renderAttrFieldInput('symbology', 'Symbology', {})}
                         {renderAttrFieldInput('ROTATE', 'ROTATE', { mono: true })}
-                        {renderAttrFieldInput('namaawal', 'namaawal (Nama Awal)', {})}
-                        {renderAttrFieldInput('namafinal', 'namafinal (Nama Final)', {})}
-                        {renderAttrFieldInput('KECAMATAN', 'KECAMATAN', { upper: true })}
-                        {renderAttrFieldInput('KABUPATEN', 'KABUPATEN', { upper: true })}
+                        {renderAttrFieldInput('namaawal', 'Nama Awal', {})}
+                        {renderAttrFieldInput('namafinal', 'Nama Final', {})}
+                        {renderAttrFieldInput('KECAMATAN', 'Kecamatan', { upper: true })}
+                        {renderAttrFieldInput('KABUPATEN', 'Kabupaten', { upper: true })}
                         {renderAttrFieldInput('Bts_Utara', 'Batas Utara', {})}
                         {renderAttrFieldInput('Bts_Timur', 'Batas Timur', {})}
                         {renderAttrFieldInput('Bts_Selatn', 'Batas Selatan', {})}
                         {renderAttrFieldInput('Bts_Barat', 'Batas Barat', {})}
-                        {renderAttrFieldInput('jenisbang', 'jenisbang', {})}
-                        {renderAttrFieldInput('ket', 'ket (Keterangan)', {})}
+                        {renderAttrFieldInput('jenisbang', 'Jenis Bangunan', {})}
+                        {renderAttrFieldInput('ket', 'Keterangan', {})}
                       </div>
 
                       <div className="flex items-center gap-2 pt-1">
@@ -4447,8 +5057,8 @@ export default function PostgisMapEditorPanel({
                           <Save className="w-3.5 h-3.5" />
                           <span>
                             {isBatchEditMode
-                              ? `Terapkan (${batchCheckedFields.size} Kolom) ke ${selectedPolygonsList.length} Poligon`
-                              : 'Simpan Atribut ke PostGIS'}
+                              ? `Simpan (${batchCheckedFields.size} Kolom)`
+                              : 'Simpan Atribut'}
                           </span>
                         </button>
 
@@ -4471,23 +5081,24 @@ export default function PostgisMapEditorPanel({
             {/* TAB 3: TOOLBOX PENOMORAN KORIDOR & DRIVEN */}
             {editorTab === 'TOOLBOX_NOMOR' && (
               <div className="space-y-3">
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-amber-500/30 space-y-2.5">
-                  <div className="flex items-start gap-2">
-                    <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="text-[11px] text-slate-300 leading-relaxed space-y-1">
-                      <div>
-                        <strong className="text-amber-300">Toolbox Penomoran Koridor + Aturan BANGUNAN + DRIVEN:</strong> Mengurutkan bidang tanah sepanjang segmen titik As Tower per <code className="text-sky-300">(Nama_Span, desa)</code>; fitur dengan kata <code className="text-amber-300">BANGUNAN</code> otomatis mewarisi nomor bidang tanah overlap terluas (<code>A/0.1, B/0.2...</code>).
-                      </div>
-                      <div className="p-2 rounded-lg bg-slate-900/90 border border-white/10 text-[10.5px] text-slate-300">
-                        <b>Syarat &amp; Langkah Pakai:</b> (1) Pastikan <b>Desa</b> &amp; <b>Nama_Span</b> poligon sudah diisi, dan bangunan memakai symbology <code>BANGUNAN</code>. (2) Pastikan titik <b>As Tower</b> sudah terisi (&ge;2 titik). (3) Pilih <b>Cakupan Filter</b> (disarankan per Desa/Span) → klik <b>1. Preview Penomoran</b> → cek tabel → klik <b>2. Terapkan ke PostGIS</b>.
-                      </div>
-                    </div>
+                <div className="p-3.5 rounded-xl bg-slate-950/75 border border-white/10 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-black text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                      <Wand2 className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Penomoran Koridor</span>
+                    </h4>
+                    <span
+                      className="text-slate-400 hover:text-slate-200 cursor-help"
+                      title="Mengurutkan nomor bidang sepanjang titik As Tower per (Nama_Span, desa). Fitur BANGUNAN otomatis memakai format A/0.1, B/0.2 mengikuti bidang tanah overlap terluas."
+                    >
+                      <Info className="w-3.5 h-3.5" />
+                    </span>
                   </div>
 
                   <div className="p-2.5 rounded-lg bg-slate-900 border border-white/10 space-y-2">
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-slate-300 font-bold">Sumber Titik As Tower:</span>
-                      <span className="text-emerald-400 font-mono font-bold">{towerSourceInfo.points.length} titik siap</span>
+                      <span className="text-slate-300 font-bold">Titik As Tower</span>
+                      <span className="text-emerald-400 font-mono font-bold">{towerSourceInfo.points.length} titik</span>
                     </div>
                     <div className="text-[10.5px] text-slate-400 truncate">{towerSourceInfo.sourceLabel}</div>
 
@@ -4497,14 +5108,14 @@ export default function PostgisMapEditorPanel({
                         onChange={(e) => setTowerUrutField(e.target.value)}
                         className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-[11px] text-white"
                       >
-                        <option value="__AUTO__">Field Urut: Deteksi Otomatis</option>
+                        <option value="__AUTO__">Field Urut: Otomatis</option>
                         {towerSourceInfo.availableFields.map(f => (
                           <option key={f} value={f}>Field: {f}</option>
                         ))}
                       </select>
 
-                      <label className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 text-[11px] font-bold cursor-pointer">
-                        <span>Upload Tower .GeoJSON</span>
+                      <label className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-white/10 text-[11px] font-bold cursor-pointer">
+                        <span>Upload Tower</span>
                         <input type="file" accept=".geojson,.json" onChange={handleUploadTowerGeoJSON} className="hidden" />
                       </label>
                     </div>
@@ -4521,9 +5132,9 @@ export default function PostgisMapEditorPanel({
                             : 'bg-slate-900 text-slate-400 border-white/10'
                         }`}
                       >
-                        <span>Hanya Poligon Terpilih</span>
+                        <span>Poligon Terpilih</span>
                         <span className="px-1.5 py-0.5 rounded bg-black/30 text-[10px]">
-                          {selectedPolyIds.size} terpilih
+                          {selectedPolyIds.size}
                         </span>
                       </button>
                       <div className="flex items-center gap-1.5">
@@ -4536,7 +5147,7 @@ export default function PostgisMapEditorPanel({
                               : 'bg-slate-900 text-slate-400 border-white/10'
                           }`}
                         >
-                          Cakupan Filter ({desaFilter === '__ALL__' || desaFilter === EMPTY_DESA_TOKEN ? 'Semua Desa' : desaFilter} / {spanFilter === '__ALL__' || spanFilter === EMPTY_SPAN_TOKEN ? 'Semua Span' : spanFilter})
+                          Filter ({desaFilter === '__ALL__' || desaFilter === EMPTY_DESA_TOKEN ? 'Semua Desa' : desaFilter} / {spanFilter === '__ALL__' || spanFilter === EMPTY_SPAN_TOKEN ? 'Semua Span' : spanFilter})
                         </button>
                         <button
                           type="button"
@@ -4547,13 +5158,13 @@ export default function PostgisMapEditorPanel({
                               : 'bg-slate-900 text-slate-400 border-white/10'
                           }`}
                         >
-                          Seluruh Tabel
+                          Semua
                         </button>
                       </div>
                     </div>
                     {koridorScopeMode === 'SELECTED' && (
-                      <div className="text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2 py-1 leading-relaxed">
-                        Mode <b>Poligon Terpilih</b> menomori ulang mulai dari <b>1, 2, 3...</b> per grup (Span & Desa) hanya di antara poligon yang dipilih. Jika ingin menomori 1 span utuh, seleksi seluruh poligon tanah + bangunan pada span tersebut atau gunakan <b>Cakupan Filter</b>.
+                      <div className="text-[10.5px] text-slate-400 px-0.5">
+                        Penomoran ulang mulai 1, 2, 3... per grup pada poligon terpilih.
                       </div>
                     )}
 
@@ -4564,7 +5175,7 @@ export default function PostgisMapEditorPanel({
                         onChange={(e) => setKoridorAlsoDriven(e.target.checked)}
                         className="accent-amber-500"
                       />
-                      <span>Sekalian Generate DRIVEN (<code className="text-amber-300">DESA_SPAN_NOBIDDIS</code>)</span>
+                      <span>Generate DRIVEN otomatis</span>
                     </label>
                   </div>
 
@@ -4573,10 +5184,10 @@ export default function PostgisMapEditorPanel({
                       type="button"
                       onClick={() => handleRunKoridorToolbox(true)}
                       disabled={isBusy || towerSourceInfo.points.length < 2}
-                      className="flex-1 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                      className="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/15 text-amber-300 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
                     >
                       {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
-                      <span>1. Preview Penomoran</span>
+                      <span>Preview Nomor</span>
                     </button>
 
                     <button
@@ -4586,7 +5197,7 @@ export default function PostgisMapEditorPanel({
                       className="flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
                     >
                       <Save className="w-3.5 h-3.5" />
-                      <span>2. Terapkan ke PostGIS</span>
+                      <span>Terapkan Nomor</span>
                     </button>
                   </div>
                 </div>
@@ -4614,7 +5225,7 @@ export default function PostgisMapEditorPanel({
                           {koridorPreviewResult.changes.length === 0 ? (
                             <tr>
                               <td colSpan={3} className="py-6 text-center text-slate-500">
-                                Semua nomor bidang &amp; DRIVEN pada cakupan ini sudah sesuai urutan koridor!
+                                Sudah sesuai urutan koridor.
                               </td>
                             </tr>
                           ) : (
@@ -4695,6 +5306,7 @@ export default function PostgisMapEditorPanel({
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

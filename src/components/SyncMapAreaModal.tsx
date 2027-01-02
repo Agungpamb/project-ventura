@@ -1707,10 +1707,10 @@ export default function SyncMapAreaModal({
             </div>
             <div className="min-w-0">
               <h3 className="text-base font-black text-white truncate">
-                Sinkronisasi 2 Arah: Peta PostGIS ↔ Database Nominatif (Admin)
+                Sinkronisasi Peta PostGIS ↔ Danom
               </h3>
               <p className="text-xs text-slate-400 truncate">
-                Inject bidang hasil pemotongan baru ke DB web, suntik data custom (multi-kolom + pemisah) ke kolom SHP PostGIS, &amp; samakan luas dari peta.
+                Inject bidang baru, suntik kolom SHP, samakan luas &amp; nomor bidang.
               </p>
             </div>
           </div>
@@ -1751,7 +1751,7 @@ export default function SyncMapAreaModal({
             }`}
           >
             <PlusCircle className="w-4 h-4 shrink-0" />
-            <span>1. Inject Bidang Baru</span>
+            <span>1. Inject Bidang</span>
             <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-mono">
               {unmatchedFeatures.filter(c => c.hasValidIdentity).length}
             </span>
@@ -1767,7 +1767,7 @@ export default function SyncMapAreaModal({
             }`}
           >
             <UploadCloud className="w-4 h-4 shrink-0" />
-            <span>2. Suntik Data ke SHP PostGIS</span>
+            <span>2. Suntik ke SHP</span>
             <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 text-[10px] font-mono">
               {postgisSyncRows.filter(r => r.status === 'DIFF_VALUE').length}
             </span>
@@ -1783,7 +1783,7 @@ export default function SyncMapAreaModal({
             }`}
           >
             <Layers className="w-4 h-4 shrink-0" />
-            <span>3. Luas Danom ← Peta</span>
+            <span>3. Luas ← Peta</span>
             <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-mono">
               {areaRows.filter(r => r.status === 'DIFF' || r.status === 'FORMAT_ONLY').length}
             </span>
@@ -1799,7 +1799,7 @@ export default function SyncMapAreaModal({
             }`}
           >
             <ShieldCheck className="w-4 h-4 shrink-0" />
-            <span>4. Sinkron No. Bidang ← Peta</span>
+            <span>4. No. Bidang ← Peta</span>
             <span className="px-1.5 py-0.5 rounded-full bg-violet-500/20 text-violet-300 text-[10px] font-mono">
               {nobidSyncRows.filter(r => r.status === 'MISMATCH_BY_CODE' || r.status === 'SUGGESTED_RENAME').length}
             </span>
@@ -2006,10 +2006,10 @@ export default function SyncMapAreaModal({
                 </div>
               </div>
 
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-violet-500/10 border border-violet-500/25 text-violet-200 text-[11px] font-medium w-full">
-                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-950 border border-white/10 text-slate-300 text-[11px] w-full">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span>
-                  Hanya memperbarui <strong>No. Bidang (&amp; CODE)</strong> tanpa menghapus data pemilik/berkas. Baris sisipan alfabet manual (mis. <strong>9A / 1B</strong>, pemilik bangunan/tanaman saja) <strong>otomatis dilindungi</strong> dan tidak pernah diubah paksa.
+                  Sisipan alfabet manual (mis. 9A / 1B) otomatis dilindungi.
                 </span>
               </div>
             </div>
@@ -2074,13 +2074,11 @@ export default function SyncMapAreaModal({
           {/* Mode 1 Sub-header */}
           {modalMode === 'INJECT_NEW_PARCELS' && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-medium">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-950 border border-white/10 text-emerald-300 text-[11px]">
                 <Info className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  Menampilkan <strong>{scopedInjectRows.length}</strong> poligon bidang tanah yang belum masuk Database Web
-                  {scrappedBuildingCount > 0 && (
-                    <> (<strong className="text-amber-300">{scrappedBuildingCount}</strong> poligon symbology BANGUNAN / 9A otomatis di-scrap)</>
-                  )}.
+                  <strong>{scopedInjectRows.length}</strong> poligon belum masuk DB
+                  {scrappedBuildingCount > 0 && ` (${scrappedBuildingCount} bangunan di-skip)`}
                 </span>
               </div>
               {selectableInjectVisible.length > 0 && (
@@ -2134,15 +2132,10 @@ export default function SyncMapAreaModal({
           {modalMode === 'INJECT_CUSTOM_TO_POSTGIS' && !isPostgisPreviewConfirmed && (
             <div className="max-w-4xl mx-auto p-4 sm:p-5 rounded-2xl bg-slate-900 border border-sky-500/30 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-                <div>
-                  <h4 className="text-sm font-black text-white flex items-center gap-2">
-                    <SlidersHorizontal className="w-4 h-4 text-sky-400" />
-                    <span>Langkah 1: Pilih Kolom SHP Tujuan, Kolom DB Sumber &amp; Pemisah</span>
-                  </h4>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Preview daftar baris tidak langsung dibuka. Tentukan kombinasi kolom di bawah ini, lalu klik <strong>Oke, Tampilkan Preview</strong>.
-                  </p>
-                </div>
+                <h4 className="text-sm font-black text-white flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-sky-400" />
+                  <span>Pilih Kolom SHP &amp; Sumber Database</span>
+                </h4>
                 <button
                   type="button"
                   onClick={() => {
@@ -2151,16 +2144,15 @@ export default function SyncMapAreaModal({
                     setIncludeFieldLabels(false);
                   }}
                   className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 text-xs font-bold cursor-pointer"
-                  title="Preset cepat isi kolom namafinal dengan NAMA pemilik terbaru"
                 >
-                  Preset Cepat: namafinal ← NAMA
+                  Preset: namafinal ← NAMA
                 </button>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-[11px] font-extrabold text-sky-300 uppercase tracking-wider mb-1.5">
-                    1. Kolom Tujuan di SHP PostGIS (Non-Kunci)
+                    Kolom SHP Tujuan
                   </label>
                   <select
                     value={targetShpColumn}
@@ -2177,7 +2169,7 @@ export default function SyncMapAreaModal({
 
                 <div>
                   <label className="block text-[11px] font-extrabold text-sky-300 uppercase tracking-wider mb-1.5">
-                    2. Pemisah Antar Kolom (Separator)
+                    Pemisah Kolom
                   </label>
                   <div className="flex items-center gap-2">
                     <select
@@ -2225,7 +2217,7 @@ export default function SyncMapAreaModal({
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-extrabold text-slate-300 uppercase tracking-wider">
-                  <span>3. Pilih Kolom Database Sumber ({selectedDbFieldKeys.length} Dipilih — Klik Chip untuk Tambah/Hapus)</span>
+                  <span>Kolom DB Sumber ({selectedDbFieldKeys.length})</span>
                   {selectedDbFieldKeys.length > 0 && (
                     <button
                       type="button"

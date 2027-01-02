@@ -1559,13 +1559,13 @@ export default function FormInput({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto">
-            <label htmlFor="form_input_jalur_select" className="text-[10px] font-bold text-slate-400 uppercase shrink-0">Ganti Jalur:</label>
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <label htmlFor="form_input_jalur_select" className="text-[10px] font-bold text-slate-400 uppercase shrink-0">Jalur:</label>
             <select
               id="form_input_jalur_select"
               value={activeProjectId}
               onChange={(e) => onSwitchProject(e.target.value)}
-              className="px-3 py-2 bg-slate-950 border border-amber-500/50 hover:border-amber-400 text-amber-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 cursor-pointer max-w-[280px] sm:max-w-[360px] truncate shadow-inner"
+              className="flex-1 min-w-0 px-3 py-2 bg-slate-950 border border-amber-500/50 hover:border-amber-400 text-amber-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 cursor-pointer sm:max-w-[360px] truncate shadow-inner"
               title="Pilih Jalur Transmisi untuk input/edit data"
             >
               {projects.map(p => (

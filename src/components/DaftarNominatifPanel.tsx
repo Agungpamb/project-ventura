@@ -1196,13 +1196,13 @@ export default function DaftarNominatifPanel({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 self-start sm:self-auto">
-              <label htmlFor="nominatif_jalur_select" className="text-[10px] font-bold text-slate-400 uppercase shrink-0">Ganti Jalur:</label>
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <label htmlFor="nominatif_jalur_select" className="text-[10px] font-bold text-slate-400 uppercase shrink-0">Jalur:</label>
               <select
                 id="nominatif_jalur_select"
                 value={activeProjectId}
                 onChange={(e) => onSwitchProject(e.target.value)}
-                className="px-3 py-1.5 bg-slate-900 border border-emerald-500/40 hover:border-emerald-400 text-emerald-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer max-w-[280px] sm:max-w-[360px] truncate shadow-inner"
+                className="flex-1 min-w-0 px-3 py-1.5 bg-slate-900 border border-emerald-500/40 hover:border-emerald-400 text-emerald-200 rounded-xl text-xs font-bold focus:outline-none focus:ring-1 focus:ring-emerald-500 cursor-pointer sm:max-w-[360px] truncate shadow-inner"
                 title="Pilih Jalur Transmisi"
               >
                 {projects.map(p => (

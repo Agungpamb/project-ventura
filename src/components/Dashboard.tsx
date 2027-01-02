@@ -797,14 +797,14 @@ export default function Dashboard({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-3 w-full lg:w-auto">
             {/* Select Desa Filter */}
-            <div className="flex items-center gap-1.5">
-              <label className="text-[11px] text-slate-400 font-medium">Desa:</label>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 min-w-0">
+              <label className="text-[10px] sm:text-[11px] text-slate-400 font-medium">Desa:</label>
               <select
                 value={selectedDesa}
                 onChange={(e) => setSelectedDesa(e.target.value)}
-                className="bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-amber-500 font-sans"
+                className="w-full sm:w-auto bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-amber-500 font-sans truncate"
               >
                 <option value="ALL">Semua Desa ({uniqueDesaList.length})</option>
                 {uniqueDesaList.map(d => (
@@ -815,12 +815,12 @@ export default function Dashboard({
 
             {/* Select Span Filter */}
             {uniqueSpanList.length > 0 && (
-              <div className="flex items-center gap-1.5">
-                <label className="text-[11px] text-slate-400 font-medium">SPAN:</label>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 min-w-0">
+                <label className="text-[10px] sm:text-[11px] text-slate-400 font-medium">SPAN:</label>
                 <select
                   value={selectedSpan}
                   onChange={(e) => setSelectedSpan(e.target.value)}
-                  className="bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-amber-500 font-sans"
+                  className="w-full sm:w-auto bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-amber-500 font-sans truncate"
                 >
                   <option value="ALL">Semua SPAN</option>
                   {uniqueSpanList.map(s => (
@@ -848,55 +848,55 @@ export default function Dashboard({
       </div>
 
       {/* KPI Stats Cards */}
-      <div className={`grid grid-cols-1 sm:grid-cols-2 ${role === 'GUEST' ? '' : 'lg:grid-cols-4'} gap-5`}>
-        <div className="glass-card p-5 rounded-2xl shadow-lg flex items-center gap-4 hover:border-white/15 hover:scale-[1.02] transition-all duration-300">
-          <div className="p-3.5 rounded-xl bg-white/5 text-slate-300 border border-white/10 shadow-inner">
-            <MapIcon className="w-6 h-6" />
+      <div className={`grid grid-cols-2 ${role === 'GUEST' ? 'sm:grid-cols-2' : 'lg:grid-cols-4'} gap-3 sm:gap-5`}>
+        <div className="glass-card p-3.5 sm:p-5 rounded-2xl shadow-lg flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 hover:border-white/15 transition-all duration-300">
+          <div className="p-2.5 sm:p-3.5 rounded-xl bg-white/5 text-slate-300 border border-white/10 shadow-inner w-fit">
+            <MapIcon className="w-5 h-5 sm:w-6 sm:h-6" />
           </div>
-          <div>
-            <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">Total Bidang</p>
-            <h3 className="text-2xl font-bold text-white font-sans mt-0.5">{stats.total}</h3>
-            <p className="text-slate-400 text-xs mt-0.5">Lahan terdaftar</p>
+          <div className="min-w-0">
+            <p className="text-[10px] sm:text-xs font-medium text-slate-400 uppercase tracking-wider truncate">Total Bidang</p>
+            <h3 className="text-xl sm:text-2xl font-bold text-white font-sans mt-0.5">{stats.total}</h3>
+            <p className="text-slate-400 text-[10px] sm:text-xs mt-0.5 truncate">Lahan terdaftar</p>
           </div>
         </div>
 
-        <div className="glass-card p-5 rounded-2xl shadow-lg flex items-center gap-4 hover:border-white/15 hover:scale-[1.02] transition-all duration-300">
-          <div className="p-3.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shadow-inner">
-            <TrendingUp className="w-6 h-6" />
+        <div className="glass-card p-3.5 sm:p-5 rounded-2xl shadow-lg flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 hover:border-white/15 transition-all duration-300">
+          <div className="p-2.5 sm:p-3.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20 shadow-inner w-fit">
+            <TrendingUp className="w-5 h-5 sm:w-6 sm:h-6" />
           </div>
-          <div>
-            <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">Total Luas Bidang</p>
-            <h3 className="text-2xl font-bold text-white font-sans mt-0.5">
-              {stats.totalLuas.toLocaleString('id-ID')} <span className="text-sm font-normal text-slate-400">m²</span>
+          <div className="min-w-0">
+            <p className="text-[10px] sm:text-xs font-medium text-slate-400 uppercase tracking-wider truncate">Total Luas</p>
+            <h3 className="text-lg sm:text-2xl font-bold text-white font-sans mt-0.5 truncate">
+              {stats.totalLuas.toLocaleString('id-ID')} <span className="text-xs sm:text-sm font-normal text-slate-400">m²</span>
             </h3>
-            <p className="text-slate-400 text-xs mt-0.5">Total luas keseluruhan</p>
+            <p className="text-slate-400 text-[10px] sm:text-xs mt-0.5 truncate">Luas keseluruhan</p>
           </div>
         </div>
 
         {role !== 'GUEST' && (
           <>
-            <div className="glass-card p-5 rounded-2xl shadow-lg flex items-center gap-4 hover:border-white/15 hover:scale-[1.02] transition-all duration-300">
-              <div className="p-3.5 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-inner">
-                <CheckCircle2 className="w-6 h-6" />
+            <div className="glass-card p-3.5 sm:p-5 rounded-2xl shadow-lg flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 hover:border-white/15 transition-all duration-300">
+              <div className="p-2.5 sm:p-3.5 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-inner w-fit">
+                <CheckCircle2 className="w-5 h-5 sm:w-6 sm:h-6" />
               </div>
-              <div>
-                <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">Lolos QC (Approved)</p>
-                <h3 className="text-2xl font-bold text-white font-sans mt-0.5">{stats.approved}</h3>
-                <p className="text-emerald-400 text-xs font-semibold mt-0.5">
+              <div className="min-w-0">
+                <p className="text-[10px] sm:text-xs font-medium text-slate-400 uppercase tracking-wider truncate">Lolos QC</p>
+                <h3 className="text-xl sm:text-2xl font-bold text-white font-sans mt-0.5">{stats.approved}</h3>
+                <p className="text-emerald-400 text-[10px] sm:text-xs font-semibold mt-0.5 truncate">
                   {stats.total > 0 ? Math.round((stats.approved / stats.total) * 100) : 0}% Terverifikasi
                 </p>
               </div>
             </div>
 
-            <div className="glass-card p-5 rounded-2xl shadow-lg flex items-center gap-4 hover:border-white/15 hover:scale-[1.02] transition-all duration-300">
-              <div className="p-3.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20 shadow-inner">
-                <Clock className="w-6 h-6" />
+            <div className="glass-card p-3.5 sm:p-5 rounded-2xl shadow-lg flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-4 hover:border-white/15 transition-all duration-300">
+              <div className="p-2.5 sm:p-3.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20 shadow-inner w-fit">
+                <Clock className="w-5 h-5 sm:w-6 sm:h-6" />
               </div>
-              <div>
-                <p className="text-xs font-medium text-slate-400 uppercase tracking-wider">Menunggu QC (Pending)</p>
-                <h3 className="text-2xl font-bold text-white font-sans mt-0.5">{stats.pending}</h3>
-                <p className="text-slate-400 text-xs mt-0.5">
-                  {stats.rejected} Bidang ditolak (Reject)
+              <div className="min-w-0">
+                <p className="text-[10px] sm:text-xs font-medium text-slate-400 uppercase tracking-wider truncate">Pending QC</p>
+                <h3 className="text-xl sm:text-2xl font-bold text-white font-sans mt-0.5">{stats.pending}</h3>
+                <p className="text-slate-400 text-[10px] sm:text-xs mt-0.5 truncate">
+                  {stats.rejected} ditolak
                 </p>
               </div>
             </div>
@@ -1308,12 +1308,12 @@ export default function Dashboard({
           <div>
             <h2 className="text-lg font-bold text-white tracking-tight flex items-center gap-2">
               <CloudUpload className="w-5 h-5 text-blue-400" />
-              Seksi Upload TRABAS & Sistem Informasi
+              Upload TRABAS
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">Status digitalisasi dan publikasi berkas ke portal aplikasi sistem TRABAS pusat.</p>
+            <p className="text-xs text-slate-400 mt-0.5">Status sinkronisasi berkas ke portal TRABAS.</p>
           </div>
           <span className="text-xs bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2.5 py-1 rounded-full font-semibold">
-            Status: Integrasi Online
+            Aktif
           </span>
         </div>
 
@@ -1377,14 +1377,11 @@ export default function Dashboard({
 
       {/* SECTION C: DETAIL PROGRES KOMPARASI PER DESA (PEMBERKASAN VS TRABAS) */}
       <div className="glass-card p-6 rounded-2xl shadow-lg space-y-5">
-        <div className="space-y-1">
+        <div>
           <h2 className="text-sm font-bold text-slate-200 tracking-tight flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-amber-400" />
-            Grafik Komparasi Capaian per Desa (Pemberkasan vs Upload TRABAS)
+            Komparasi Progres per Desa (Pemberkasan vs TRABAS)
           </h2>
-          <p className="text-[11px] text-slate-400">
-            Perbandingan langsung dua indikator utama per desa: Pemberkasan (atas) dan Upload TRABAS (bawah) dengan lebar grafik 100% untuk mempermudah identifikasi wilayah minim progress.
-          </p>
         </div>
 
         {desaProgressData.length === 0 ? (
@@ -1502,7 +1499,7 @@ export default function Dashboard({
       <div className="space-y-4">
         <h2 className="text-base font-bold text-white tracking-tight flex items-center gap-2">
           <MapIcon className="w-5 h-5 text-amber-400" />
-          Metrik Penghitungan Fisik & Tanaman Lapangan
+          Metrik Fisik &amp; Tanaman
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
           <div className="glass-card p-5 rounded-2xl flex items-center justify-between shadow-lg hover:border-white/15 transition-all duration-300">
@@ -1511,8 +1508,8 @@ export default function Dashboard({
                 <Home className="w-5 h-5" />
               </div>
               <div>
-                <p className="text-sm font-medium text-slate-200">Total Bangunan Terdata</p>
-                <p className="text-xs text-slate-400">Jumlah bangunan berdiri di atas lahan proyek</p>
+                <p className="text-sm font-medium text-slate-200">Total Bangunan</p>
+                <p className="text-xs text-slate-400">Bangunan terdata di lahan</p>
               </div>
             </div>
             <span className="text-xl font-bold text-amber-300 bg-amber-500/15 border border-amber-500/25 px-3.5 py-1 rounded-xl shadow-inner font-mono">
@@ -1526,8 +1523,8 @@ export default function Dashboard({
                 <Sprout className="w-5 h-5" />
               </div>
               <div>
-                <p className="text-sm font-medium text-slate-200">Total Pohon & Tanaman</p>
-                <p className="text-xs text-slate-400">Jumlah tanaman produktif/belum menghasilkan</p>
+                <p className="text-sm font-medium text-slate-200">Total Tanaman</p>
+                <p className="text-xs text-slate-400">Pohon &amp; tanaman terdata</p>
               </div>
             </div>
             <span className="text-xl font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/25 px-3.5 py-1 rounded-xl shadow-inner font-mono">
@@ -1624,13 +1621,10 @@ export default function Dashboard({
       {role !== 'GUEST' && (
         <div className="glass-card p-6 rounded-2xl shadow-lg space-y-5">
           <div className="flex justify-between items-center">
-            <div>
-              <h2 className="text-lg font-bold text-white tracking-tight flex items-center gap-2">
-                <FileText className="w-5 h-5 text-slate-400" />
-                Kelengkapan Dokumen Lampiran (Google Drive)
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">Persentase berkas digital yang sudah terunggah.</p>
-            </div>
+            <h2 className="text-lg font-bold text-white tracking-tight flex items-center gap-2">
+              <FileText className="w-5 h-5 text-slate-400" />
+              Kelengkapan Lampiran Drive
+            </h2>
           </div>
 
           {records.length === 0 ? (
@@ -1674,14 +1668,9 @@ export default function Dashboard({
                     <FileDown className="w-5 h-5" />
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
-                      <h2 className="text-lg font-bold text-white tracking-tight">Studio Ekspor Laporan Eksekutif</h2>
-                      <span className="px-2 py-0.5 text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-full">
-                        3-in-1 Terpadu
-                      </span>
-                    </div>
+                    <h2 className="text-lg font-bold text-white tracking-tight">Ekspor Laporan Terpadu</h2>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Jalur: <span className="text-amber-400 font-semibold">{activeProjectName || 'Semua Jalur'}</span> · Siap Cetak & Distribusi Resmi
+                      Jalur: <span className="text-amber-400 font-semibold">{activeProjectName || 'Semua Jalur'}</span>
                     </p>
                   </div>
                 </div>
@@ -1707,7 +1696,7 @@ export default function Dashboard({
                   }`}
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  <span>1. Modul Data</span>
+                  <span>1. Modul</span>
                 </button>
 
                 <button
@@ -1720,7 +1709,7 @@ export default function Dashboard({
                   }`}
                 >
                   <Award className="w-3.5 h-3.5" />
-                  <span>2. Format Laporan</span>
+                  <span>2. Format</span>
                 </button>
 
                 <button
@@ -1733,7 +1722,7 @@ export default function Dashboard({
                   }`}
                 >
                   <Eye className="w-3.5 h-3.5" />
-                  <span>3. Pratinjau Struktur</span>
+                  <span>3. Pratinjau</span>
                 </button>
               </div>
             </div>
@@ -1763,29 +1752,24 @@ export default function Dashboard({
               {/* TAB 1: MODULES */}
               {exportModalTab === 'MODULES' && (
                 <div className="space-y-4">
-                  <div className="bg-gradient-to-r from-indigo-950/40 via-slate-800/40 to-emerald-950/30 border border-white/10 rounded-xl p-4">
-                    <p className="text-xs text-slate-300 leading-relaxed">
-                      Laporan terpadu menggabungkan seluruh tahapan teknis, yuridis, dan tata usaha dalam satu dokumen resmi berstandar korporat / BUMN:
-                    </p>
-                    <div className="grid grid-cols-3 gap-2.5 mt-3 pt-3 border-t border-white/10">
-                      <div className="text-center p-2 rounded-lg bg-slate-900/60 border border-white/5">
-                        <span className="text-[10px] text-slate-400 block">Data Lahan</span>
-                        <span className="text-sm font-bold text-white">{stats.total} Bidang</span>
-                      </div>
-                      <div className="text-center p-2 rounded-lg bg-slate-900/60 border border-white/5">
-                        <span className="text-[10px] text-slate-400 block">Resume Proyek</span>
-                        <span className="text-sm font-bold text-amber-400">{combinedVillageResumes.length} Desa</span>
-                      </div>
-                      <div className="text-center p-2 rounded-lg bg-slate-900/60 border border-white/5">
-                        <span className="text-[10px] text-slate-400 block">Surat Instansi</span>
-                        <span className="text-sm font-bold text-emerald-400">{agencyLetters.length} Surat</span>
-                      </div>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div className="text-center p-2.5 rounded-xl bg-slate-950/60 border border-white/10">
+                      <span className="text-[10px] text-slate-400 block">Data Lahan</span>
+                      <span className="text-sm font-bold text-white">{stats.total} Bidang</span>
+                    </div>
+                    <div className="text-center p-2.5 rounded-xl bg-slate-950/60 border border-white/10">
+                      <span className="text-[10px] text-slate-400 block">Resume Proyek</span>
+                      <span className="text-sm font-bold text-amber-400">{combinedVillageResumes.length} Desa</span>
+                    </div>
+                    <div className="text-center p-2.5 rounded-xl bg-slate-950/60 border border-white/10">
+                      <span className="text-[10px] text-slate-400 block">Surat Instansi</span>
+                      <span className="text-sm font-bold text-emerald-400">{agencyLetters.length} Surat</span>
                     </div>
                   </div>
 
                   <div>
                     <label className="text-xs font-bold text-slate-300 uppercase tracking-wider block mb-2.5">
-                      Pilih Modul yang Disertakan dalam Laporan:
+                      Modul Laporan
                     </label>
                     <div className="space-y-2.5">
                       {/* Module 1: Data Lahan */}
@@ -1806,13 +1790,13 @@ export default function Dashboard({
                         </div>
                         <div className="flex-1">
                           <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-200">Bab I - IV: Data Capaian Pertanahan & Nominatif</span>
+                            <span className="text-xs font-bold text-slate-200">Bab I - IV: Capaian Pertanahan &amp; Nominatif</span>
                             <span className="text-[10px] px-2 py-0.5 bg-indigo-500/20 text-indigo-300 rounded font-semibold">
                               {stats.total} Bidang ({stats.totalLuas.toLocaleString('id-ID')} m²)
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-400 mt-1 leading-normal">
-                            KPI Bidang/Luas/Tanaman/Bangunan, Verifikasi Pemberkasan, Integrasi TRABAS PLN, Grafik Komparasi per Desa, dan Diagram Klasifikasi 9 Alas Hak.
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            KPI, pemberkasan, TRABAS, komparasi desa, dan alas hak.
                           </p>
                         </div>
                       </div>
@@ -1835,13 +1819,13 @@ export default function Dashboard({
                         </div>
                         <div className="flex-1">
                           <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-200">Bab V: Resume Tahapan Proyek Kompensasi per Desa</span>
+                            <span className="text-xs font-bold text-slate-200">Bab V: Resume Tahapan Kompensasi</span>
                             <span className="text-[10px] px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded font-semibold">
-                              {combinedVillageResumes.length} Desa ({resumeSummary.avgProgress}% Capaian)
+                              {combinedVillageResumes.length} Desa ({resumeSummary.avgProgress}%)
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-400 mt-1 leading-normal">
-                            Rekapitulasi 6 tahapan kompensasi lapangan: Sosialisasi Awal, Pengumuman Inv., BAPT Register, Sos. Nilai, Pembayaran Kompensasi, dan Bush Clearing beserta tanggal legalitas.
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Rekap 6 tahapan kompensasi &amp; tanggal berita acara per desa.
                           </p>
                         </div>
                       </div>
@@ -1864,13 +1848,13 @@ export default function Dashboard({
                         </div>
                         <div className="flex-1">
                           <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-200">Bab VI: Agenda & Monitoring Surat Instansi Terkait</span>
+                            <span className="text-xs font-bold text-slate-200">Bab VI: Agenda Surat Instansi</span>
                             <span className="text-[10px] px-2 py-0.5 bg-emerald-500/20 text-emerald-300 rounded font-semibold">
-                              {agencyLetters.length} Surat Masuk/Keluar
+                              {agencyLetters.length} Surat
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-400 mt-1 leading-normal">
-                            Buku agenda koordinasi eksternal ke BPN, Pemda, Dinas Kehutanan, Balai Jalan dll., lengkap dengan no surat, perihal, status proses, dan catatan tindak lanjut PIC.
+                          <p className="text-[11px] text-slate-400 mt-1">
+                            Nomor surat, perihal, status proses, dan tindak lanjut PIC.
                           </p>
                         </div>
                       </div>
@@ -1974,15 +1958,10 @@ export default function Dashboard({
                     </div>
                   </div>
 
-                  {/* Pure Report Status Notice */}
-                  <div className="p-4 rounded-xl bg-slate-800/50 border border-white/10 space-y-2">
-                    <div className="flex items-center gap-2">
-                      <FileText className="w-4 h-4 text-emerald-400" />
-                      <span className="text-xs font-bold text-white">Status Dokumen: Murni Sebatas Laporan Monitoring</span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-normal">
-                      Dokumen diterbitkan murni sebagai laporan status dan monitoring progres eksekutif tanpa lembar tanda tangan basah. Dilengkapi nomor registrasi otomatis, ringkasan per desa kompak 2-kolom, dan segel verifikasi sistem.
-                    </p>
+                  {/* Format Dokumen */}
+                  <div className="p-3.5 rounded-xl bg-slate-800/50 border border-white/10 flex items-center gap-2.5 text-xs">
+                    <FileText className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-slate-300">Format: <strong className="text-white">Laporan Monitoring</strong> (tanpa lembar TTD basah).</span>
                   </div>
                 </div>
               )}
@@ -1992,7 +1971,7 @@ export default function Dashboard({
                 <div className="space-y-4 text-xs">
                   <div className="p-4 rounded-xl bg-slate-800/60 border border-white/10 space-y-3">
                     <div className="flex items-center justify-between pb-2 border-b border-white/10">
-                      <span className="font-bold text-white">Struktur Dokumen yang Akan Dihasilkan:</span>
+                      <span className="font-bold text-white">Struktur Dokumen</span>
                       <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
                         {exportOrientation.toUpperCase()} A4
                       </span>
@@ -2002,7 +1981,7 @@ export default function Dashboard({
                       <div className="flex items-center gap-2">
                         <Check className="w-4 h-4 text-emerald-400 shrink-0" />
                         <span className="text-slate-300">
-                          Kop Surat: <strong className="text-white">{exportReportStyle === 'BUMN_OFFICIAL' ? 'Resmi BUMN PNG (Danantara, IDSurvey, Surveyor)' : 'Modern Executive'}</strong>
+                          Kop: <strong className="text-white">{exportReportStyle === 'BUMN_OFFICIAL' ? 'Resmi BUMN (Danantara, IDSurvey, Surveyor)' : 'Modern Executive'}</strong>
                         </span>
                       </div>
 
@@ -2010,7 +1989,7 @@ export default function Dashboard({
                         <div className="flex items-center gap-2">
                           <Check className="w-4 h-4 text-emerald-400 shrink-0" />
                           <span className="text-slate-300">
-                            Bab I - IV: Ringkasan KPI, Progres Validasi & TRABAS, Komparasi Desa 2-Kolom ({stats.total} Bidang), Klasifikasi 9 Alas Hak
+                            Bab I - IV: KPI, Pemberkasan, TRABAS, Komparasi Desa ({stats.total} Bidang), Alas Hak
                           </span>
                         </div>
                       )}
@@ -2019,7 +1998,7 @@ export default function Dashboard({
                         <div className="flex items-center gap-2">
                           <Check className="w-4 h-4 text-emerald-400 shrink-0" />
                           <span className="text-slate-300">
-                            Bab V: Resume Tahapan Kompensasi per Desa ({combinedVillageResumes.length} Desa, 6 Tahap Lapangan Kompak)
+                            Bab V: Resume Tahapan Kompensasi ({combinedVillageResumes.length} Desa)
                           </span>
                         </div>
                       )}
@@ -2028,37 +2007,19 @@ export default function Dashboard({
                         <div className="flex items-center gap-2">
                           <Check className="w-4 h-4 text-emerald-400 shrink-0" />
                           <span className="text-slate-300">
-                            Bab VI: Agenda Surat Instansi Mitra ({agencyLetters.length} Berkas Surat)
+                            Bab VI: Agenda Surat Instansi ({agencyLetters.length} Surat)
                           </span>
                         </div>
                       )}
-
-                      <div className="flex items-center gap-2">
-                        <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <span className="text-slate-300">
-                          Format Dokumen: <strong>Murni Sebatas Laporan</strong> (Tanpa Lembar TTD, Dilengkapi Segel Sistem & Timestamp)
-                        </span>
-                      </div>
                     </div>
-                  </div>
-
-                  <div className="p-3 bg-indigo-500/10 border border-indigo-500/20 rounded-xl text-slate-300 flex items-start gap-2.5">
-                    <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
-                    <p className="text-[11px] leading-relaxed">
-                      Dokumen disusun secara otomatis dengan tata letak ringkas, penomoran bab berurutan, logo resmi PNG beresolusi tinggi, dan footer bertanda waktu real-time.
-                    </p>
                   </div>
                 </div>
               )}
             </div>
 
             {/* Modal Footer */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 border-t border-white/10 bg-slate-800/60">
-              <span className="text-[11px] text-slate-400 italic order-2 sm:order-1 text-center sm:text-left">
-                * Format tersinkronisasi otomatis dengan standar BUMN & Pemerintah
-              </span>
-
-              <div className="flex items-center gap-2.5 w-full sm:w-auto order-1 sm:order-2 justify-end">
+            <div className="flex flex-col sm:flex-row items-center justify-end gap-2.5 p-4 border-t border-white/10 bg-slate-800/60">
+              <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
                 <button
                   type="button"
                   onClick={() => setShowExportModal(false)}
