@@ -6141,11 +6141,12 @@ export default function App() {
 
           {/* Menu Sidebar (Mobile: slide-over drawer; Desktop: pinned card or auto-hide drawer) */}
           <aside 
+            id="app_sidebar"
             onMouseEnter={() => setIsSidebarHovered(true)}
             onMouseLeave={() => setIsSidebarHovered(false)}
             className={`
               transition-all duration-300 ease-in-out shadow-lg flex flex-col gap-1.5 shrink-0 overflow-y-auto
-              fixed top-0 left-0 h-full w-72 max-w-[85vw] p-5 z-50 bg-slate-950/98 backdrop-blur-md border-r border-amber-500/20 shadow-2xl
+              fixed top-0 left-0 h-full w-72 max-w-[85vw] p-5 z-50 bg-slate-950/95 backdrop-blur-md border-r border-amber-500/20 shadow-2xl
               ${mobileDrawerOpen ? 'translate-x-0' : '-translate-x-full'}
               ${isSidebarPinned 
                 ? 'md:static md:translate-x-0 md:w-64 md:max-w-none md:glass-card md:p-4 md:rounded-2xl md:h-fit md:border md:border-amber-500/15' 
@@ -10799,6 +10800,7 @@ export default function App() {
 
           {/* MOBILE STICKY BOTTOM NAVIGATION BAR (< 768px) */}
           <nav
+            id="app_mobile_bottom_nav"
             aria-label="Navigasi Cepat Mobile"
             className="md:hidden fixed bottom-0 inset-x-0 z-40 glass-card border-x-0 border-b-0 border-t border-white/15 bg-slate-950/95 backdrop-blur-md px-1 py-1.5 flex items-center justify-around shadow-2xl"
           >
