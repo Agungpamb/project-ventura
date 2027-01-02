@@ -3,12 +3,11 @@
 ArcGIS Pro Python Toolbox (.pyt)
 Konversi langsung file AutoCAD (.dwg / .dxf) menjadi GeoJSON siap upload ke Web GIS Editor (Project Ventura).
 
-Perbaikan v2:
-  - Memakai CopyFeatures ke in_memory + DefineProjection + SearchCursor(spatial_reference=out_sr)
-    sehingga Polyline 3D (Z), Curve/Arc AutoCAD, maupun DWG tanpa PRJ diproyeksikan 100% akurat!
-  - Otomatis mengonversi Polygon DWG (jika garis batas terdeteksi sebagai Polygon tertutup) menjadi LineString
-    saat mode "Hanya Garis" / "Gabungan", atau tetap mengekspor Polyline murni.
-  - Menampilkan ringkasan jumlah fitur & bounding box WGS84 di log ArcGIS Pro untuk cek instan.
+Pembaruan v3:
+  - Geometri 100% apa adanya sesuai DWG asli (TANPA Densify / penambahan vertex sintetis).
+  - Ekstraksi metadata Anotasi lengkap: Text, TxtMemo, Layer, Angle (rotasi), Height (tinggi teks meter),
+    Color, ScaleX, HorizAlign, VertAlign — plus fallback hitung tinggi teks native bila field Height kosong.
+  - Presisi koordinat 8 desimal WGS84 (~1 mm) atau 3 desimal projected meter.
 """
 
 import json
@@ -131,7 +130,7 @@ class DwgToGeoJsonTool(object):
 
     @staticmethod
     def _round_coord(x, y, is_wgs84):
-        digits = 7 if is_wgs84 else 3
+        digits = 8 if is_wgs84 else 4
         return [round(float(x), digits), round(float(y), digits)]
 
     @classmethod
@@ -249,13 +248,7 @@ class DwgToGeoJsonTool(object):
                 arcpy.management.DefineProjection(tmp_fc, in_sr)
                 messages.addMessage("     [{0}] CRS Unknown -> diterapkan CRS asal: {1}".format(sub_name, in_sr.name))
 
-            # Densify curves in native projected units BEFORE reprojecting to WGS84
-            if sub_name.lower() in ("polyline", "polygon"):
-                try:
-                    arcpy.edit.Densify(tmp_fc, "DISTANCE", "0.5 Meters")
-                except Exception:
-                    pass
-
+            # Biarkan geometri 100% apa adanya sesuai kondisi asli DWG (tanpa Densify / perubahan vertex)
             fields_obj = arcpy.ListFields(tmp_fc)
             usable_fields = [
                 f.name
@@ -265,24 +258,54 @@ class DwgToGeoJsonTool(object):
             ]
             preferred = [
                 "Layer", "Entity", "Handle", "TxtMemo", "Text", "TextString",
-                "RefName", "Color", "Linetype", "Elevation", "Angle", "Height"
+                "RefName", "Color", "Linetype", "Elevation", "Angle", "Height",
+                "ScaleX", "ScaleY", "HorizAlign", "VertAlign"
             ]
             selected_fields = [f for f in preferred if f in usable_fields]
             for f in usable_fields:
-                if f not in selected_fields and len(selected_fields) < 18:
+                if f not in selected_fields and len(selected_fields) < 22:
                     selected_fields.append(f)
 
-            cursor_fields = ["SHAPE@"] + selected_fields
             force_pt = sub_name.lower() == "annotation"
+
+            # Hitung fallback tinggi teks asli (meter) dari bounding box native bila atribut Height kosong/0
+            native_bbox_heights = {}
+            if force_pt:
+                try:
+                    sr_is_proj = getattr(desc.spatialReference, "type", "") == "Projected"
+                    with arcpy.da.SearchCursor(tmp_fc, ["OID@", "SHAPE@"]) as h_cur:
+                        for oid_val, n_geom in h_cur:
+                            if n_geom is None:
+                                continue
+                            ext = n_geom.extent
+                            dx_raw = abs(float(ext.XMax) - float(ext.XMin))
+                            dy_raw = abs(float(ext.YMax) - float(ext.YMin))
+                            raw_dim = min(dx_raw, dy_raw) if (dx_raw > 0 and dy_raw > 0) else max(dx_raw, dy_raw)
+                            if raw_dim > 0:
+                                h_m = raw_dim if sr_is_proj else raw_dim * 111320.0
+                                if 0.05 <= h_m <= 250.0:
+                                    native_bbox_heights[oid_val] = round(h_m, 3)
+                except Exception:
+                    pass
+
+            cursor_fields = (["OID@", "SHAPE@"] + selected_fields) if force_pt else (["SHAPE@"] + selected_fields)
 
             with arcpy.da.SearchCursor(tmp_fc, cursor_fields, spatial_reference=out_sr) as cur:
                 for row in cur:
-                    geom = row[0]
+                    if force_pt:
+                        oid_val = row[0]
+                        geom = row[1]
+                        attr_start_idx = 2
+                    else:
+                        oid_val = None
+                        geom = row[0]
+                        attr_start_idx = 1
+
                     if geom is None:
                         continue
 
                     props = {"_cad_sublayer": sub_name}
-                    for i, fname in enumerate(selected_fields, start=1):
+                    for i, fname in enumerate(selected_fields, start=attr_start_idx):
                         cval = cls._clean_prop_val(row[i])
                         if cval is not None:
                             props[fname] = cval
@@ -302,6 +325,23 @@ class DwgToGeoJsonTool(object):
                         if not txt:
                             continue
                         props["Text"] = str(txt).strip()
+
+                        raw_h = props.get("Height")
+                        try:
+                            h_num = float(raw_h) if raw_h is not None else 0.0
+                        except Exception:
+                            h_num = 0.0
+                        if h_num > 0:
+                            props["_cad_height_m"] = round(h_num, 3)
+                        elif oid_val in native_bbox_heights:
+                            props["_cad_height_m"] = native_bbox_heights[oid_val]
+
+                        raw_ang = props.get("Angle")
+                        try:
+                            if raw_ang is not None:
+                                props["_cad_angle_deg"] = round(float(raw_ang), 3)
+                        except Exception:
+                            pass
 
                     gj_geom = cls._geom_to_geojson(geom, is_wgs84, force_point=force_pt)
                     if gj_geom is None:

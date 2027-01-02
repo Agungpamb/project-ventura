@@ -31,7 +31,8 @@ import {
   X,
   Copy,
   Check,
-  ClipboardPaste
+  ClipboardPaste,
+  Magnet
 } from 'lucide-react';
 import { CogDriveGridLayer } from '../lib/cogDriveLayer';
 import {
@@ -99,6 +100,52 @@ interface EditableSplitPiece extends SplitPreviewPiece {
   kecamatan: string;
   kabupaten: string;
   rotate: string;
+}
+
+type ArcGisSnapKind = 'POINT' | 'END' | 'VERTEX' | 'EDGE' | 'INTERSECTION' | 'MIDPOINT';
+
+interface ArcGisSnapModes {
+  POINT: boolean;
+  END: boolean;
+  VERTEX: boolean;
+  EDGE: boolean;
+  INTERSECTION: boolean;
+  MIDPOINT: boolean;
+}
+
+interface SnapResult {
+  lat: number;
+  lng: number;
+  kind: ArcGisSnapKind | null;
+  label: string;
+}
+
+const SNAP_KIND_META: Record<ArcGisSnapKind, { label: string; glyph: string; color: string; bg: string }> = {
+  INTERSECTION: { label: 'Intersection', glyph: '✕', color: '#e879f9', bg: '#701a75' },
+  END: { label: 'Endpoint', glyph: '⊡', color: '#22d3ee', bg: '#164e63' },
+  POINT: { label: 'Point', glyph: '⊙', color: '#facc15', bg: '#713f12' },
+  MIDPOINT: { label: 'Midpoint', glyph: '△', color: '#fb923c', bg: '#7c2d12' },
+  VERTEX: { label: 'Vertex', glyph: '□', color: '#34d399', bg: '#064e3b' },
+  EDGE: { label: 'Edge', glyph: '╱', color: '#38bdf8', bg: '#0c4a6e' },
+};
+
+function parseFiniteNum(v: any): number | null {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function getPropNumCI(props: any, keys: string[]): number | null {
+  if (!props || typeof props !== 'object') return null;
+  const allKeys = Object.keys(props);
+  for (const k of keys) {
+    const match = allKeys.find(ak => ak.toLowerCase() === k.toLowerCase());
+    if (match) {
+      const n = parseFiniteNum(props[match]);
+      if (n !== null) return n;
+    }
+  }
+  return null;
 }
 
 interface UploadedLineItem {
@@ -405,6 +452,8 @@ export default function PostgisMapEditorPanel({
   const previewLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const drawLayerGroupRef = useRef<L.LayerGroup | null>(null);
   const lassoLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const snapLayerGroupRef = useRef<L.LayerGroup | null>(null);
+  const rubberbandLineRef = useRef<L.Polyline | null>(null);
   const towerLayerGroupRef = useRef<L.LayerGroup | null>(null);
 
   const [editorTab, setEditorTab] = useState<EditorTab>('SPLIT');
@@ -412,6 +461,8 @@ export default function PostgisMapEditorPanel({
   const [basemap, setBasemap] = useState<BasemapId>('GOOGLE_SAT');
   const [showLabels, setShowLabels] = useState<boolean>(true);
   const [showAnnotations, setShowAnnotations] = useState<boolean>(true);
+  const [annotationStyleMode, setAnnotationStyleMode] = useState<'DWG_TRUE' | 'BADGE'>('DWG_TRUE');
+  const [mapZoom, setMapZoom] = useState<number>(14);
   const [showCog, setShowCog] = useState<boolean>(true);
 
   // COG Streaming state
@@ -654,7 +705,14 @@ export default function PostgisMapEditorPanel({
             if (firstStr) textVal = String(firstStr[1]).trim();
           }
         }
-        return { ...a, text: textVal };
+        const heightRaw = getPropNumCI(a.props, ['_cad_height_m', 'Height', 'TxtHeight', 'TextHeight', 'Size']);
+        const angleRaw = getPropNumCI(a.props, ['_cad_angle_deg', 'Angle', 'Rotation', 'Rot', 'ROTATE']);
+        return {
+          ...a,
+          text: textVal,
+          heightMeters: heightRaw !== null && heightRaw > 0 ? heightRaw : null,
+          angleDeg: angleRaw !== null ? angleRaw : null,
+        };
       })
       .filter(a => {
         if (!a.text) return false;
@@ -663,10 +721,20 @@ export default function PostgisMapEditorPanel({
       });
   }, [rawAnnotations, annotationTextField, annotationLayerFilter, annotationSkipNumbers]);
 
-  // Manual Draw Line state ([lat, lng]) & Select-by-Drawn-Polygon (Lasso)
+  // Manual Draw Line state ([lat, lng]) & ArcGIS Pro Snapping state
   const [drawnLinePts, setDrawnLinePts] = useState<Array<[number, number]>>([]);
   const [completedDrawnLines, setCompletedDrawnLines] = useState<Array<Array<[number, number]>>>([]);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
+  const [snapPanelOpen, setSnapPanelOpen] = useState<boolean>(false);
+  const [snapTolerancePx, setSnapTolerancePx] = useState<number>(14);
+  const [snapModes, setSnapModes] = useState<ArcGisSnapModes>({
+    POINT: true,
+    END: true,
+    VERTEX: true,
+    EDGE: true,
+    INTERSECTION: true,
+    MIDPOINT: true,
+  });
   const [lassoPts, setLassoPts] = useState<Array<[number, number]>>([]);
 
   // Map Floating Popup & Preview Batch Edit states
@@ -706,9 +774,9 @@ export default function PostgisMapEditorPanel({
     return ok;
   }, []);
 
-  // Split parameters & Preview Pieces
-  const [extendMeters, setExtendMeters] = useState<number>(0.5);
-  const [snapMeters, setSnapMeters] = useState<number>(0.25);
+  // Split parameters & Preview Pieces (default 0m = exact line geometry without artificial extension)
+  const [extendMeters, setExtendMeters] = useState<number>(0);
+  const [snapMeters, setSnapMeters] = useState<number>(0);
   const [splitPreviewPieces, setSplitPreviewPieces] = useState<EditableSplitPiece[]>([]);
   const [splitStatsText, setSplitStatsText] = useState<string | null>(null);
 
@@ -864,59 +932,205 @@ export default function PostgisMapEditorPanel({
     return { sourceLabel, availableFields, points };
   }, [customTowerGeoJson, customTowerName, loadedGeoJSONs, towerUrutField]);
 
-  // Snap point helper
-  const findNearestPolygonSnapPoint = useCallback(
-    (latlng: L.LatLng): [number, number] => {
+  // ArcGIS Pro-style Snapping Engine (Point, End, Vertex, Edge, Intersection, Midpoint)
+  const findArcGisSnapPoint = useCallback(
+    (latlng: L.LatLng): SnapResult => {
       const map = mapRef.current;
-      if (!snapEnabled || !map) return [latlng.lat, latlng.lng];
-      const targetPx = map.latLngToLayerPoint(latlng);
-      let bestDistPx = 16;
-      let bestLatLng: [number, number] = [latlng.lat, latlng.lng];
+      const fallback: SnapResult = { lat: latlng.lat, lng: latlng.lng, kind: null, label: '' };
+      if (!snapEnabled || !map) return fallback;
 
-      const checkRing = (ring: any[]) => {
-        if (!Array.isArray(ring) || ring.length === 0) return;
-        for (let i = 0; i < ring.length; i++) {
-          const c = ring[i];
-          if (typeof c?.[0] !== 'number' || typeof c?.[1] !== 'number') continue;
-          const pLatLng = L.latLng(c[1], c[0]);
-          const pPx = map.latLngToLayerPoint(pLatLng);
-          const dVertex = targetPx.distanceTo(pPx);
-          if (dVertex < bestDistPx) {
-            bestDistPx = dVertex;
-            bestLatLng = [pLatLng.lat, pLatLng.lng];
+      const tol = Math.max(4, snapTolerancePx);
+      const targetPx = map.latLngToLayerPoint(latlng);
+      const viewBounds = map.getBounds().pad(0.2);
+
+      interface SegRec {
+        groupId: number;
+        segIdx: number;
+        ax: number; ay: number; aLat: number; aLng: number; aIsEnd: boolean;
+        bx: number; by: number; bLat: number; bLng: number; bIsEnd: boolean;
+      }
+
+      const nearbySegs: SegRec[] = [];
+      let nextGroupId = 1;
+
+      const collectRingOrPolyline = (ptsLngLat: Array<[number, number]>, isClosedRing: boolean) => {
+        if (!Array.isArray(ptsLngLat) || ptsLngLat.length < 2) return;
+        let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+        for (let i = 0; i < ptsLngLat.length; i++) {
+          const [lng, lat] = ptsLngLat[i];
+          if (lat < minLat) minLat = lat;
+          if (lat > maxLat) maxLat = lat;
+          if (lng < minLng) minLng = lng;
+          if (lng > maxLng) maxLng = lng;
+        }
+        if (
+          maxLat < viewBounds.getSouth() || minLat > viewBounds.getNorth() ||
+          maxLng < viewBounds.getWest() || minLng > viewBounds.getEast()
+        ) {
+          return;
+        }
+
+        const gid = nextGroupId++;
+        for (let i = 0; i < ptsLngLat.length - 1; i++) {
+          const c1 = ptsLngLat[i];
+          const c2 = ptsLngLat[i + 1];
+          const aLat = Number(c1?.[1]), aLng = Number(c1?.[0]);
+          const bLat = Number(c2?.[1]), bLng = Number(c2?.[0]);
+          if (!Number.isFinite(aLat) || !Number.isFinite(aLng) || !Number.isFinite(bLat) || !Number.isFinite(bLng)) continue;
+
+          const p1 = map.latLngToLayerPoint([aLat, aLng]);
+          const p2 = map.latLngToLayerPoint([bLat, bLng]);
+
+          const segMinX = Math.min(p1.x, p2.x) - tol - 4;
+          const segMaxX = Math.max(p1.x, p2.x) + tol + 4;
+          const segMinY = Math.min(p1.y, p2.y) - tol - 4;
+          const segMaxY = Math.max(p1.y, p2.y) + tol + 4;
+          if (targetPx.x < segMinX || targetPx.x > segMaxX || targetPx.y < segMinY || targetPx.y > segMaxY) {
+            continue;
           }
-          if (i < ring.length - 1) {
-            const c2 = ring[i + 1];
-            if (typeof c2?.[0] === 'number' && typeof c2?.[1] === 'number') {
-              const p2Px = map.latLngToLayerPoint(L.latLng(c2[1], c2[0]));
-              const dx = p2Px.x - pPx.x;
-              const dy = p2Px.y - pPx.y;
-              const lenSq = dx * dx + dy * dy;
-              if (lenSq > 0) {
-                const t = Math.max(0, Math.min(1, ((targetPx.x - pPx.x) * dx + (targetPx.y - pPx.y) * dy) / lenSq));
-                const projPx = L.point(pPx.x + t * dx, pPx.y + t * dy);
-                const dSeg = targetPx.distanceTo(projPx);
-                if (dSeg < bestDistPx) {
-                  bestDistPx = dSeg;
-                  const snappedLL = map.layerPointToLatLng(projPx);
-                  bestLatLng = [snappedLL.lat, snappedLL.lng];
-                }
+
+          nearbySegs.push({
+            groupId: gid,
+            segIdx: i,
+            ax: p1.x, ay: p1.y, aLat, aLng, aIsEnd: !isClosedRing && i === 0,
+            bx: p2.x, by: p2.y, bLat, bLng, bIsEnd: !isClosedRing && i === ptsLngLat.length - 2
+          });
+        }
+      };
+
+      // 1. Uploaded GeoJSON CAD Cutter Lines (LineString / MultiLineString)
+      uploadedLines.forEach((lineItem) => {
+        const g = lineItem.geometry;
+        if (!g) return;
+        if (g.type === 'LineString' && Array.isArray(g.coordinates)) {
+          collectRingOrPolyline(g.coordinates, false);
+        } else if (g.type === 'MultiLineString' && Array.isArray(g.coordinates)) {
+          g.coordinates.forEach((part: any[]) => collectRingOrPolyline(part, false));
+        }
+      });
+
+      // 2. Manual Completed Lines & Active Drawing Line
+      completedDrawnLines.forEach((pts) => {
+        collectRingOrPolyline(pts.map(([lt, ln]) => [ln, lt] as [number, number]), false);
+      });
+      if (drawnLinePts.length >= 2) {
+        collectRingOrPolyline(drawnLinePts.map(([lt, ln]) => [ln, lt] as [number, number]), false);
+      }
+
+      // 3. PostGIS Polygons
+      const polyList = selectedPolygonsList.length > 0 ? selectedPolygonsList : filteredPolygons;
+      polyList.forEach((p) => {
+        const g = p.feature?.geometry;
+        if (!g) return;
+        if (g.type === 'Polygon') {
+          (g.coordinates || []).forEach((ring: any[]) => collectRingOrPolyline(ring, true));
+        } else if (g.type === 'MultiPolygon') {
+          (g.coordinates || []).forEach((poly: any[]) => poly.forEach((ring: any[]) => collectRingOrPolyline(ring, true)));
+        }
+      });
+
+      const bestByKind: Partial<Record<ArcGisSnapKind, { dist: number; lat: number; lng: number }>> = {};
+      const recordCandidate = (kind: ArcGisSnapKind, dist: number, lat: number, lng: number) => {
+        if (dist > tol) return;
+        const curr = bestByKind[kind];
+        if (!curr || dist < curr.dist) {
+          bestByKind[kind] = { dist, lat, lng };
+        }
+      };
+
+      // Check END, VERTEX, MIDPOINT, EDGE on nearby segments
+      for (let i = 0; i < nearbySegs.length; i++) {
+        const s = nearbySegs[i];
+        const da = Math.hypot(targetPx.x - s.ax, targetPx.y - s.ay);
+        const db = Math.hypot(targetPx.x - s.bx, targetPx.y - s.by);
+
+        if (snapModes.END) {
+          if (s.aIsEnd) recordCandidate('END', da, s.aLat, s.aLng);
+          if (s.bIsEnd) recordCandidate('END', db, s.bLat, s.bLng);
+        }
+        if (snapModes.VERTEX) {
+          recordCandidate('VERTEX', da, s.aLat, s.aLng);
+          recordCandidate('VERTEX', db, s.bLat, s.bLng);
+        }
+        if (snapModes.MIDPOINT) {
+          const mx = (s.ax + s.bx) * 0.5;
+          const my = (s.ay + s.by) * 0.5;
+          const dm = Math.hypot(targetPx.x - mx, targetPx.y - my);
+          if (dm <= tol) {
+            const mLL = map.layerPointToLatLng(L.point(mx, my));
+            recordCandidate('MIDPOINT', dm, mLL.lat, mLL.lng);
+          }
+        }
+        if (snapModes.EDGE) {
+          const dx = s.bx - s.ax;
+          const dy = s.by - s.ay;
+          const lenSq = dx * dx + dy * dy;
+          if (lenSq > 0) {
+            const t = Math.max(0, Math.min(1, ((targetPx.x - s.ax) * dx + (targetPx.y - s.ay) * dy) / lenSq));
+            const px = s.ax + t * dx;
+            const py = s.ay + t * dy;
+            const dEdge = Math.hypot(targetPx.x - px, targetPx.y - py);
+            if (dEdge <= tol) {
+              const eLL = map.layerPointToLatLng(L.point(px, py));
+              recordCandidate('EDGE', dEdge, eLL.lat, eLL.lng);
+            }
+          }
+        }
+      }
+
+      // Check INTERSECTION among nearby segments (capped at 40 segs for microsecond responsiveness)
+      if (snapModes.INTERSECTION && nearbySegs.length >= 2) {
+        const cap = Math.min(nearbySegs.length, 40);
+        for (let i = 0; i < cap; i++) {
+          const s1 = nearbySegs[i];
+          for (let j = i + 1; j < cap; j++) {
+            const s2 = nearbySegs[j];
+            if (s1.groupId === s2.groupId && Math.abs(s1.segIdx - s2.segIdx) <= 1) continue;
+            const x1 = s1.ax, y1 = s1.ay, x2 = s1.bx, y2 = s1.by;
+            const x3 = s2.ax, y3 = s2.ay, x4 = s2.bx, y4 = s2.by;
+            const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+            if (Math.abs(denom) < 1e-6) continue;
+            const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
+            const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom;
+            if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+              const ix = x1 + t * (x2 - x1);
+              const iy = y1 + t * (y2 - y1);
+              const di = Math.hypot(targetPx.x - ix, targetPx.y - iy);
+              if (di <= tol) {
+                const iLL = map.layerPointToLatLng(L.point(ix, iy));
+                recordCandidate('INTERSECTION', di, iLL.lat, iLL.lng);
               }
             }
           }
         }
-      };
+      }
 
-      const scan = selectedPolygonsList.length > 0 ? selectedPolygonsList : filteredPolygons.slice(0, 120);
-      scan.forEach((p) => {
-        const g = p.feature?.geometry;
-        if (!g) return;
-        if (g.type === 'Polygon') (g.coordinates || []).forEach(checkRing);
-        else if (g.type === 'MultiPolygon') (g.coordinates || []).forEach((poly: any[]) => poly.forEach(checkRing));
-      });
-      return bestLatLng;
+      // Check POINT (Towers + CAD Annotations)
+      if (snapModes.POINT) {
+        towerSourceInfo.points.forEach((tp) => {
+          if (!viewBounds.contains([tp.lat, tp.lng])) return;
+          const pPx = map.latLngToLayerPoint([tp.lat, tp.lng]);
+          recordCandidate('POINT', Math.hypot(targetPx.x - pPx.x, targetPx.y - pPx.y), tp.lat, tp.lng);
+        });
+        resolvedAnnotations.slice(0, 400).forEach((ann) => {
+          if (!viewBounds.contains([ann.lat, ann.lng])) return;
+          const pPx = map.latLngToLayerPoint([ann.lat, ann.lng]);
+          recordCandidate('POINT', Math.hypot(targetPx.x - pPx.x, targetPx.y - pPx.y), ann.lat, ann.lng);
+        });
+      }
+
+      // ArcGIS Pro Snap Priority Order
+      const priority: ArcGisSnapKind[] = ['INTERSECTION', 'END', 'POINT', 'MIDPOINT', 'VERTEX', 'EDGE'];
+      for (const kind of priority) {
+        const hit = bestByKind[kind];
+        if (hit) {
+          return { lat: hit.lat, lng: hit.lng, kind, label: SNAP_KIND_META[kind].label };
+        }
+      }
+
+      return fallback;
     },
-    [snapEnabled, selectedPolygonsList, filteredPolygons]
+    [snapEnabled, snapTolerancePx, snapModes, uploadedLines, completedDrawnLines, drawnLinePts, selectedPolygonsList, filteredPolygons, towerSourceInfo.points, resolvedAnnotations]
   );
 
   // Initialize Leaflet Map once
@@ -938,8 +1152,13 @@ export default function PostgisMapEditorPanel({
     previewLayerGroupRef.current = L.layerGroup().addTo(map);
     drawLayerGroupRef.current = L.layerGroup().addTo(map);
     lassoLayerGroupRef.current = L.layerGroup().addTo(map);
+    snapLayerGroupRef.current = L.layerGroup().addTo(map);
+
+    const handleZoom = () => setMapZoom(map.getZoom());
+    map.on('zoomend', handleZoom);
 
     return () => {
+      map.off('zoomend', handleZoom);
       map.remove();
       mapRef.current = null;
     };
@@ -1080,17 +1299,79 @@ export default function PostgisMapEditorPanel({
     [uploadedLines]
   );
 
-  // Map Click handler for Manual Drawing & Select-by-Drawn-Polygon (Lasso)
+  // Map Click, Double-Click & Live Magnet Snap Preview handler for Manual Drawing & Lasso
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
+    const container = map.getContainer();
+    container.style.cursor = toolMode === 'DRAW_LINE' || toolMode === 'SELECT_BY_POLYGON' ? 'crosshair' : '';
+
+    const clearSnapVisuals = () => {
+      snapLayerGroupRef.current?.clearLayers();
+      if (rubberbandLineRef.current) {
+        try {
+          rubberbandLineRef.current.remove();
+        } catch {
+          // ignore
+        }
+        rubberbandLineRef.current = null;
+      }
+    };
+
+    if (toolMode !== 'DRAW_LINE' && toolMode !== 'SELECT_BY_POLYGON') {
+      clearSnapVisuals();
+    }
+
+    const handleMouseMove = (e: L.LeafletMouseEvent) => {
+      if (toolMode !== 'DRAW_LINE' && toolMode !== 'SELECT_BY_POLYGON') return;
+      const snap = findArcGisSnapPoint(e.latlng);
+      const sGroup = snapLayerGroupRef.current;
+      if (sGroup) {
+        sGroup.clearLayers();
+        if (snap.kind) {
+          const meta = SNAP_KIND_META[snap.kind];
+          L.marker([snap.lat, snap.lng], {
+            interactive: false,
+            icon: L.divIcon({
+              className: 'arcgis-snap-indicator',
+              html: `<div style="position:relative;transform:translate(-50%,-50%);pointer-events:none;">
+                <div style="width:14px;height:14px;border:2px solid ${meta.color};background:${meta.bg}cc;border-radius:${snap.kind === 'POINT' ? '999px' : '2px'};display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:900;box-shadow:0 0 8px ${meta.color};">${meta.glyph}</div>
+                <div style="position:absolute;left:16px;top:-4px;background:rgba(2,6,23,0.92);color:${meta.color};border:1px solid ${meta.color};border-radius:4px;padding:1px 5px;font-size:9.5px;font-weight:800;white-space:nowrap;">${meta.label}</div>
+              </div>`,
+              iconSize: [0, 0]
+            })
+          }).addTo(sGroup);
+        }
+      }
+
+      if (toolMode === 'DRAW_LINE' && drawnLinePts.length > 0) {
+        const lastPt = drawnLinePts[drawnLinePts.length - 1];
+        const nextPts: [number, number][] = [lastPt, [snap.lat, snap.lng]];
+        if (!rubberbandLineRef.current) {
+          rubberbandLineRef.current = L.polyline(nextPts, {
+            color: snap.kind ? '#22d3ee' : '#fda4af',
+            weight: 2.5,
+            dashArray: '4 4',
+            interactive: false
+          }).addTo(map);
+        } else {
+          rubberbandLineRef.current.setLatLngs(nextPts);
+          rubberbandLineRef.current.setStyle({ color: snap.kind ? '#22d3ee' : '#fda4af' });
+        }
+      } else if (rubberbandLineRef.current) {
+        rubberbandLineRef.current.remove();
+        rubberbandLineRef.current = null;
+      }
+    };
+
     const handleClick = (e: L.LeafletMouseEvent) => {
       if (toolMode === 'DRAW_LINE') {
-        const snapped = findNearestPolygonSnapPoint(e.latlng);
-        setDrawnLinePts(prev => [...prev, snapped]);
+        const snap = findArcGisSnapPoint(e.latlng);
+        setDrawnLinePts(prev => [...prev, [snap.lat, snap.lng]]);
       } else if (toolMode === 'SELECT_BY_POLYGON') {
-        setLassoPts(prev => [...prev, [e.latlng.lat, e.latlng.lng]]);
+        const snap = snapEnabled ? findArcGisSnapPoint(e.latlng) : { lat: e.latlng.lat, lng: e.latlng.lng };
+        setLassoPts(prev => [...prev, [snap.lat, snap.lng]]);
       }
     };
 
@@ -1116,13 +1397,19 @@ export default function PostgisMapEditorPanel({
       }
     };
 
+    map.on('mousemove', handleMouseMove);
+    map.on('mouseout', clearSnapVisuals);
     map.on('click', handleClick);
     map.on('dblclick', handleDblClick);
     return () => {
+      container.style.cursor = '';
+      clearSnapVisuals();
+      map.off('mousemove', handleMouseMove);
+      map.off('mouseout', clearSnapVisuals);
       map.off('click', handleClick);
       map.off('dblclick', handleDblClick);
     };
-  }, [toolMode, findNearestPolygonSnapPoint, applyLassoToPolygons]);
+  }, [toolMode, snapEnabled, drawnLinePts, findArcGisSnapPoint, applyLassoToPolygons]);
 
   // Render Lasso Selection Polygon on Map
   useEffect(() => {
@@ -1270,7 +1557,7 @@ export default function PostgisMapEditorPanel({
     });
   }, [towerSourceInfo.points]);
 
-  // Render CAD Annotation Labels on Map (clicking copies text into namaawal when 1 polygon is selected)
+  // Render CAD Annotation Labels on Map (supports True DWG Height + Rotation + Center, or Fixed Badge)
   useEffect(() => {
     const aGroup = annotationLayerGroupRef.current;
     if (!aGroup) return;
@@ -1281,11 +1568,25 @@ export default function PostgisMapEditorPanel({
     const displayList = resolvedAnnotations.slice(0, 600);
     displayList.forEach((ann) => {
       const escaped = ann.text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      let html = '';
+
+      if (annotationStyleMode === 'DWG_TRUE') {
+        const latRad = (ann.lat * Math.PI) / 180;
+        const metersPerPx = (156543.03392 * Math.cos(latRad)) / Math.pow(2, mapZoom);
+        const hMeters = ann.heightMeters || 2.0;
+        const fontPx = Math.max(4, Math.min(48, (hMeters / Math.max(0.01, metersPerPx)) * 1.15));
+        const cssRotate = ann.angleDeg ? -ann.angleDeg : 0;
+        const opacity = fontPx < 5.5 ? 0.55 : 0.96;
+        html = `<div style="transform:translate(-50%,-50%) rotate(${cssRotate.toFixed(2)}deg);transform-origin:center center;color:#fef08a;font-size:${fontPx.toFixed(1)}px;line-height:1.05;font-weight:700;font-family:Arial,sans-serif;white-space:nowrap;text-shadow:-1px -1px 0 rgba(0,0,0,0.92),1px -1px 0 rgba(0,0,0,0.92),-1px 1px 0 rgba(0,0,0,0.92),1px 1px 0 rgba(0,0,0,0.92);cursor:pointer;opacity:${opacity};user-select:none;">${escaped}</div>`;
+      } else {
+        html = `<div style="background:rgba(254,240,138,0.92);color:#422006;border:1px solid #eab308;border-radius:4px;padding:1px 4px;font-size:9.5px;font-weight:800;white-space:nowrap;transform:translate(-50%,-50%);box-shadow:0 1px 4px rgba(0,0,0,0.5);cursor:pointer;">${escaped}</div>`;
+      }
+
       const marker = L.marker([ann.lat, ann.lng], {
         interactive: toolMode !== 'DRAW_LINE',
         icon: L.divIcon({
           className: 'cad-annotation-label',
-          html: `<div style="background:rgba(254,240,138,0.92);color:#422006;border:1px solid #eab308;border-radius:4px;padding:1px 4px;font-size:9.5px;font-weight:800;white-space:nowrap;transform:translate(-50%,-115%);box-shadow:0 1px 4px rgba(0,0,0,0.5);cursor:pointer;">${escaped}</div>`,
+          html,
           iconSize: [0, 0]
         })
       });
@@ -1310,10 +1611,13 @@ export default function PostgisMapEditorPanel({
         }
       });
 
-      marker.bindTooltip(`Anotasi CAD (${ann.cadLayer || '-'}): <b>${escaped}</b><br/><i>Klik untuk copy nama ke clipboard</i>`);
+      const metaExtra = ann.heightMeters || ann.angleDeg
+        ? `<br/><span style="color:#94a3b8;font-size:10px;">Tinggi: ${ann.heightMeters ? `${ann.heightMeters} m` : '-'} | Rotasi: ${ann.angleDeg ?? 0}°</span>`
+        : '';
+      marker.bindTooltip(`Anotasi CAD (${ann.cadLayer || '-'}): <b>${escaped}</b>${metaExtra}<br/><i>Klik untuk copy nama ke clipboard</i>`);
       marker.addTo(aGroup);
     });
-  }, [resolvedAnnotations, showAnnotations, toolMode, selectedPolygonsList, activePopupPolyId, activePreviewPopupUid, handleCopyAnnotationText]);
+  }, [resolvedAnnotations, showAnnotations, annotationStyleMode, mapZoom, toolMode, selectedPolygonsList, activePopupPolyId, activePreviewPopupUid, handleCopyAnnotationText]);
 
   // Render Uploaded GeoJSON Cutter Lines
   useEffect(() => {
@@ -2695,17 +2999,29 @@ export default function PostgisMapEditorPanel({
               )}
 
               {rawAnnotations.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAnnotations(v => !v)}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1 cursor-pointer ${
-                    showAnnotations ? 'bg-yellow-500/20 text-yellow-300 border-yellow-500/40' : 'bg-slate-900 text-slate-400 border-white/10'
-                  }`}
-                  title="Tampilkan / Sembunyikan Label Anotasi AutoCAD"
-                >
-                  <Tag className="w-3.5 h-3.5" />
-                  <span>Anotasi ({resolvedAnnotations.length})</span>
-                </button>
+                <div className="inline-flex items-center rounded-xl overflow-hidden border border-yellow-500/40">
+                  <button
+                    type="button"
+                    onClick={() => setShowAnnotations(v => !v)}
+                    className={`px-2.5 py-1.5 text-xs font-bold flex items-center gap-1 cursor-pointer ${
+                      showAnnotations ? 'bg-yellow-500/20 text-yellow-300' : 'bg-slate-900 text-slate-400'
+                    }`}
+                    title="Tampilkan / Sembunyikan Label Anotasi AutoCAD"
+                  >
+                    <Tag className="w-3.5 h-3.5" />
+                    <span>Anotasi ({resolvedAnnotations.length})</span>
+                  </button>
+                  {showAnnotations && (
+                    <button
+                      type="button"
+                      onClick={() => setAnnotationStyleMode(m => (m === 'DWG_TRUE' ? 'BADGE' : 'DWG_TRUE'))}
+                      className="px-2 py-1.5 bg-slate-900 hover:bg-slate-800 border-l border-yellow-500/30 text-[10.5px] font-bold text-yellow-200 cursor-pointer"
+                      title="Ganti gaya Anotasi: Sesuai DWG (ukuran & rotasi asli ikut zoom) vs Badge Label"
+                    >
+                      {annotationStyleMode === 'DWG_TRUE' ? 'Skala DWG' : 'Badge'}
+                    </button>
+                  )}
+                </div>
               )}
 
               <button
@@ -2789,17 +3105,22 @@ export default function PostgisMapEditorPanel({
                 <span>Gambar Garis Potong</span>
               </button>
 
+              <button
+                type="button"
+                onClick={() => setSnapPanelOpen(v => !v)}
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black flex items-center gap-1 border transition cursor-pointer ${
+                  snapEnabled
+                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                    : 'bg-slate-900 text-slate-400 border-white/15'
+                }`}
+                title="Pengaturan Snapping ala ArcGIS Pro (Point, End, Vertex, Edge, Intersection, Midpoint)"
+              >
+                <Magnet className="w-3.5 h-3.5" />
+                <span>Snapping {snapEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+
               {toolMode === 'DRAW_LINE' && (
                 <div className="flex items-center gap-1.5 ml-auto">
-                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-300 font-semibold cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={snapEnabled}
-                      onChange={(e) => setSnapEnabled(e.target.checked)}
-                      className="accent-emerald-500"
-                    />
-                    <span>Snap Batas</span>
-                  </label>
                   {drawnLinePts.length >= 2 && (
                     <button
                       type="button"
@@ -2887,6 +3208,60 @@ export default function PostgisMapEditorPanel({
                 </button>
               )}
             </div>
+            {(snapPanelOpen || toolMode === 'DRAW_LINE') && (
+              <div className="pt-1.5 border-t border-white/10 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                <button
+                  type="button"
+                  onClick={() => setSnapEnabled(v => !v)}
+                  className={`px-2 py-1 rounded-lg font-black border inline-flex items-center gap-1 cursor-pointer ${
+                    snapEnabled
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+                      : 'bg-slate-900 text-slate-400 border-white/15'
+                  }`}
+                  title="Aktif/Nonaktifkan Magnet Snapping (ArcGIS Pro)"
+                >
+                  <Magnet className="w-3 h-3" />
+                  <span>{snapEnabled ? 'Magnet: ON' : 'Magnet: OFF'}</span>
+                </button>
+
+                {(['POINT', 'END', 'VERTEX', 'EDGE', 'INTERSECTION', 'MIDPOINT'] as ArcGisSnapKind[]).map((k) => {
+                  const meta = SNAP_KIND_META[k];
+                  const active = snapModes[k];
+                  return (
+                    <button
+                      key={k}
+                      type="button"
+                      disabled={!snapEnabled}
+                      onClick={() => setSnapModes(prev => ({ ...prev, [k]: !prev[k] }))}
+                      className={`px-2 py-1 rounded-lg font-bold border inline-flex items-center gap-1 cursor-pointer transition disabled:opacity-40 ${
+                        active && snapEnabled
+                          ? 'bg-slate-800 text-white border-white/30 shadow-inner'
+                          : 'bg-slate-950 text-slate-500 border-white/10 hover:text-slate-300'
+                      }`}
+                      style={active && snapEnabled ? { borderColor: meta.color, color: meta.color } : undefined}
+                      title={`Snap ${meta.label} (${k})`}
+                    >
+                      <span className="font-mono font-black">{meta.glyph}</span>
+                      <span>{meta.label}</span>
+                    </button>
+                  );
+                })}
+
+                <div className="flex items-center gap-1.5 ml-auto bg-slate-900 border border-white/10 rounded-lg px-2 py-0.5">
+                  <span className="text-[10px] text-slate-400 font-semibold">Toleransi:</span>
+                  <input
+                    type="range"
+                    min={6}
+                    max={30}
+                    step={2}
+                    value={snapTolerancePx}
+                    onChange={(e) => setSnapTolerancePx(parseInt(e.target.value, 10) || 14)}
+                    className="w-16 accent-cyan-400 cursor-pointer"
+                  />
+                  <span className="text-[10px] font-mono text-cyan-300 font-bold w-8">{snapTolerancePx}px</span>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Map Viewport */}
@@ -3561,7 +3936,7 @@ export default function PostgisMapEditorPanel({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[10px] font-bold text-slate-300 mb-1">
-                        Auto-Extend Ujung Garis: <span className="text-amber-300 font-mono">{extendMeters} m</span>
+                        Perpanjang Ujung Garis: <span className="text-amber-300 font-mono">{extendMeters === 0 ? '0 m (Asli DWG)' : `${extendMeters} m`}</span>
                       </label>
                       <input
                         type="range"
